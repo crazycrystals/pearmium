@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Separate bundle ID from the browser so it cannot collide with org.chromium.Chromium. -->
+	<key>CFBundleIdentifier</key>
+	<string>com.pear.pearmium.updater</string>
+	<!-- The name shown in Login Items, Notifications and privacy prompts. -->
+	<key>CFBundleName</key>
+	<string>Pearmium Updater</string>
+	<key>CFBundleDisplayName</key>
+	<string>Pearmium Updater</string>
+	<key>CFBundleExecutable</key>
+	<string>Pearmium Updater</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<!-- Stamped by build.sh. -->
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<!-- No Dock icon, no menu bar: it has no windows. -->
+	<key>LSUIElement</key>
+	<true/>
+	<!-- Preferred alert style for older macOS; UNUserNotificationCenter lets the user choose in System Settings. -->
+	<key>NSUserNotificationAlertStyle</key>
+	<string>alert</string>
+	<!-- Shown if macOS asks before we may quit Pearmium for Restart & Update. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Pearmium Updater quits Pearmium when you click Restart &amp; Update, so the update can be installed. It reopens Pearmium straight afterwards.</string>
+	<!-- Browser-to-updater hand-over protocol version (pearmium-staged-update-relaunch-mac.patch). -->
+	<key>PearmiumRelaunchProtocol</key>
+	<integer>1</integer>
+</dict>
+</plist>

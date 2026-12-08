@@ -1,0 +1,367 @@
+Pearmium: "Relaunch to update" for an update that is staged but not installed.
+
+OURS. Applies AFTER pearmium-upgrade-detector-mac.patch, whose
+updater_no_updater_mac.mm it extends. Rebase targets on a version bump:
+chrome/browser/first_run/upgrade_util_mac.cc (a three-line upstream file) and
+the mac branch of chrome/browser/first_run/BUILD.gn.
+
+WHAT THIS GIVES YOU
+
+When pear-updater.sh has downloaded and verified an update but cannot install
+it because the browser is running, the browser says so itself:
+chrome://settings/help offers "Relaunch", and an hour later (upstream's own
+"very low" annoyance threshold) the 3-dot menu shows the "Relaunch to update"
+chip. Relaunching -- from either of those, or chrome://restart -- installs the
+update and reopens with the same windows and tabs.
+
+HOW
+
+1. pear-updater.sh writes the verified version to
+     ~/Library/Application Support/PearChromium/stage/update-ready
+   and touches the installed .app. Upstream's DirectoryMonitor already watches
+   that directory, so the poller re-reads within ~10 s instead of at its
+   2-hourly poll.
+2. updater::CurrentlyInstalledVersion() (our file) reports the newer of the
+   bundle on disk and the staged version. Its only caller in this
+   configuration is the InstalledVersionPoller, so BuildState, UpgradeDetector,
+   the chip and the About page all follow, unmodified.
+3. At the end of shutdown for a relaunch, RelaunchChromeBrowserImpl() first
+   offers the relaunch to Pearmium Updater. It is started only if its signature
+   satisfies our identity, with
+     --install-after-exit --pid <us> --app <bundle> --version <v> -- <argv>
+   It waits for us to exit, runs pear-updater.sh (which re-verifies everything,
+   swaps, smoke-tests and rolls back on failure), and reopens the browser with
+   exactly the arguments the stock relauncher would have used. With no staged
+   update, or no genuine updater, nothing changes: mac_relauncher runs as
+   before.
+
+WHY NOT SWAP THE BUNDLE UNDER THE RUNNING BROWSER INSTEAD
+
+That would light up the stock chip with no browser patch at all, but the
+artifact roughly doubles (the running version's Versions/<old>/ must be
+grafted in before signing), the box would have to know which version each Mac
+is running, and signing a multi-version framework with rcodesign is untested.
+
+TRUST
+
+The marker is untrusted input. The worst a forged one can do is make the
+browser offer a relaunch, and that relaunch hands over to Pearmium Updater,
+which installs nothing that fails `codesign --verify -R` against the pinned
+designated requirement. Pearmium Updater lives in a user-writable directory, so
+it is started only if its own signature satisfies
+  identifier "com.pear.pearmium.updater" and certificate leaf = H"26f714..."
+
+diff --git a/chrome/browser/first_run/BUILD.gn b/chrome/browser/first_run/BUILD.gn
+--- a/chrome/browser/first_run/BUILD.gn
++++ b/chrome/browser/first_run/BUILD.gn
+@@ -106,7 +106,12 @@
+         "first_run_internal_mac.mm",
+         "upgrade_util_mac.cc",
+       ]
+-      deps += [ "//chrome/browser/mac" ]
++      deps += [
++        "//chrome/browser/mac",
++
++        # Pearmium: RelaunchViaUpdater (pearmium_staged_update_mac.h).
++        "//chrome/browser/updater",
++      ]
+     }
+ 
+     if (is_linux) {
+diff --git a/chrome/browser/first_run/upgrade_util_mac.cc b/chrome/browser/first_run/upgrade_util_mac.cc
+--- a/chrome/browser/first_run/upgrade_util_mac.cc
++++ b/chrome/browser/first_run/upgrade_util_mac.cc
+@@ -4,10 +4,17 @@
+ 
+ #include "base/command_line.h"
+ #include "chrome/browser/mac/relauncher.h"
++#include "chrome/browser/updater/pearmium_staged_update_mac.h"
+ 
+ namespace upgrade_util {
+ 
+ bool RelaunchChromeBrowserImpl(const base::CommandLine& command_line) {
++  // Pearmium: with a verified update staged, a relaunch hands over to Pearmium
++  // Updater, which installs it while we are down and reopens us with the same
++  // arguments. Without this, "Relaunch to update" restarts the old build.
++  if (pearmium::RelaunchViaUpdater(command_line.argv())) {
++    return true;
++  }
+   return mac_relauncher::RelaunchApp(command_line.argv());
+ }
+ 
+diff --git a/chrome/browser/updater/BUILD.gn b/chrome/browser/updater/BUILD.gn
+--- a/chrome/browser/updater/BUILD.gn
++++ b/chrome/browser/updater/BUILD.gn
+@@ -101,6 +101,13 @@
+       # patches/pearmium-upgrade-detector-mac.patch.
+       sources += [ "updater_no_updater_mac.mm" ]
+       deps += [ "//base" ]
++
++      # Pearmium: an update pear-updater.sh has verified but cannot install
++      # while the browser runs. See
++      # patches/pearmium-staged-update-relaunch-mac.patch.
++      public += [ "pearmium_staged_update_mac.h" ]
++      sources += [ "pearmium_staged_update_mac.mm" ]
++      frameworks = [ "Security.framework" ]
+     }
+   }
+ }
+diff --git a/chrome/browser/updater/pearmium_staged_update_mac.h b/chrome/browser/updater/pearmium_staged_update_mac.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/updater/pearmium_staged_update_mac.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UPDATER_PEARMIUM_STAGED_UPDATE_MAC_H_
++#define CHROME_BROWSER_UPDATER_PEARMIUM_STAGED_UPDATE_MAC_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/version.h"
++
++// Pearmium: the browser's half of "an update is downloaded, verified and only
++// waiting for a restart".
++//
++// pear-updater.sh does ALL of the updating. When it has verified an update but
++// cannot install it because the browser is running, it writes the version, one
++// line, to
++//   ~/Library/Application Support/PearChromium/stage/update-ready
++// and removes it the moment that stops being true. This code only reads it.
++//
++// The marker is untrusted input and is treated that way: the worst it can do is
++// make the browser offer a relaunch, and the relaunch hands over to Pearmium
++// Updater, which verifies everything again before it installs anything.
++namespace pearmium {
++
++// The version named by the marker, or nullopt if there is no marker or it is
++// not a well-formed four-part version. May block (one small file read).
++std::optional<base::Version> GetStagedUpdateVersion();
++
++// Called at the very end of shutdown for a relaunch, in place of the stock
++// relauncher. If an update newer than the running version is staged and
++// Pearmium Updater is present and signed by our identity, starts it to wait for
++// this process to exit, install the update, and reopen the browser with `args`
++// (argv-style; args[0] is ignored). Otherwise does nothing and returns false,
++// and the caller relaunches as it always has.
++bool RelaunchViaUpdater(const std::vector<std::string>& args);
++
++}  // namespace pearmium
++
++#endif  // CHROME_BROWSER_UPDATER_PEARMIUM_STAGED_UPDATE_MAC_H_
+diff --git a/chrome/browser/updater/pearmium_staged_update_mac.mm b/chrome/browser/updater/pearmium_staged_update_mac.mm
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/updater/pearmium_staged_update_mac.mm
+@@ -0,0 +1,163 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/updater/pearmium_staged_update_mac.h"
++
++#import <Foundation/Foundation.h>
++#include <Security/Security.h>
++#include <unistd.h>
++
++#include "base/apple/bundle_locations.h"
++#include "base/apple/foundation_util.h"
++#include "base/apple/scoped_cftyperef.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/logging.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/version_info/version_info.h"
++
++namespace pearmium {
++
++namespace {
++
++// pear-updater.sh's directory. These names are a contract with pear-updater.sh,
++// updater-app/main.swift and 09-setup-autoupdate.sh in the Pearmium repo.
++constexpr char kStateDir[] = "Application Support/PearChromium";
++constexpr char kMarker[] = "stage/update-ready";
++constexpr char kUpdaterApp[] = "Pearmium Updater.app";
++constexpr char kUpdaterExecutable[] = "Pearmium Updater";
++
++// 09-setup-autoupdate.sh builds Pearmium Updater on this Mac and signs it with
++// the same identity as the browser. That directory is user-writable, so nothing
++// else found there is started.
++constexpr char kUpdaterRequirement[] =
++    "identifier \"com.pear.pearmium.updater\" and certificate leaf = "
++    "H\"26f714531624b1b35f859bfc19188c2ece6608c8\"";
++
++// The hand-over this browser speaks. Pearmium Updater declares the version it
++// understands in its Info.plist. One built before --install-after-exit existed
++// would print its usage and exit, leaving the browser closed, so an updater that
++// does not declare it is not used.
++constexpr int kRelaunchProtocol = 1;
++
++base::FilePath StateDir() {
++  return base::apple::GetUserLibraryPath().Append(kStateDir);
++}
++
++bool IsGenuineUpdater(const base::FilePath& app) {
++  base::apple::ScopedCFTypeRef<CFURLRef> url =
++      base::apple::FilePathToCFURL(app);
++  if (!url) {
++    return false;
++  }
++  base::apple::ScopedCFTypeRef<SecStaticCodeRef> code;
++  if (SecStaticCodeCreateWithPath(url.get(), kSecCSDefaultFlags,
++                                  code.InitializeInto()) != errSecSuccess) {
++    return false;
++  }
++  base::apple::ScopedCFTypeRef<SecRequirementRef> requirement;
++  if (SecRequirementCreateWithString(
++          base::SysUTF8ToCFStringRef(kUpdaterRequirement).get(),
++          kSecCSDefaultFlags, requirement.InitializeInto()) != errSecSuccess) {
++    return false;
++  }
++  const OSStatus status = SecStaticCodeCheckValidity(
++      code.get(),
++      static_cast<SecCSFlags>(kSecCSStrictValidate |
++                              kSecCSCheckAllArchitectures),
++      requirement.get());
++  if (status != errSecSuccess) {
++    LOG(WARNING) << "Pearmium: " << app.value()
++                 << " is not the updater we signed (OSStatus " << status
++                 << "), not starting it";
++    return false;
++  }
++  return true;
++}
++
++// Only meaningful after IsGenuineUpdater(): the signature seals Info.plist.
++bool SpeaksRelaunchProtocol(const base::FilePath& app) {
++  NSDictionary* info = [NSDictionary
++      dictionaryWithContentsOfFile:base::apple::FilePathToNSString(
++                                       app.Append("Contents").Append(
++                                           "Info.plist"))];
++  NSNumber* protocol =
++      base::apple::ObjCCast<NSNumber>(info[@"PearmiumRelaunchProtocol"]);
++  return protocol && protocol.intValue >= kRelaunchProtocol;
++}
++
++}  // namespace
++
++std::optional<base::Version> GetStagedUpdateVersion() {
++  base::ScopedBlockingCall blocks(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  std::string contents;
++  // A version is under 20 bytes. Anything bigger is not ours.
++  if (!base::ReadFileToStringWithMaxSize(StateDir().Append(kMarker), &contents,
++                                         64)) {
++    return std::nullopt;
++  }
++  base::Version version(base::TrimWhitespaceASCII(contents, base::TRIM_ALL));
++  if (!version.IsValid() || version.components().size() != 4) {
++    return std::nullopt;
++  }
++  return version;
++}
++
++bool RelaunchViaUpdater(const std::vector<std::string>& args) {
++  const std::optional<base::Version> staged = GetStagedUpdateVersion();
++  if (!staged || *staged <= version_info::GetVersion()) {
++    return false;
++  }
++
++  const base::FilePath app = StateDir().Append(kUpdaterApp);
++  const base::FilePath exe =
++      app.Append("Contents").Append("MacOS").Append(kUpdaterExecutable);
++  if (!base::PathExists(exe) || !IsGenuineUpdater(app) ||
++      !SpeaksRelaunchProtocol(app)) {
++    LOG(WARNING) << "Pearmium: " << staged->GetString()
++                 << " is staged but no usable Pearmium Updater was found, "
++                    "relaunching without installing it";
++    return false;
++  }
++
++  std::vector<std::string> argv = {
++      exe.value(),
++      "--install-after-exit",
++      "--pid",
++      base::NumberToString(getpid()),
++      "--app",
++      base::apple::OuterBundlePath().value(),
++      "--version",
++      staged->GetString(),
++      "--",
++  };
++  for (size_t i = 1; i < args.size(); ++i) {
++    // A process serial number belongs to this process only. The stock
++    // relauncher strips it as well.
++    if (base::StartsWith(args[i], "-psn_") ||
++        base::StartsWith(args[i], "--psn_")) {
++      continue;
++    }
++    argv.push_back(args[i]);
++  }
++
++  base::LaunchOptions options;
++  // It outlives us, so it answers for itself to TCC rather than inheriting a
++  // responsible process that is about to exit.
++  options.disclaim_responsibility = true;
++  options.new_process_group = true;
++  if (!base::LaunchProcess(argv, options).IsValid()) {
++    LOG(ERROR) << "Pearmium: could not start " << exe.value()
++               << ", relaunching without installing the update";
++    return false;
++  }
++  return true;
++}
++
++}  // namespace pearmium
+diff --git a/chrome/browser/updater/updater_no_updater_mac.mm b/chrome/browser/updater/updater_no_updater_mac.mm
+--- a/chrome/browser/updater/updater_no_updater_mac.mm
++++ b/chrome/browser/updater/updater_no_updater_mac.mm
+@@ -14,12 +14,15 @@
+ 
+ #import <Foundation/Foundation.h>
+ 
++#include <optional>
++
+ #include "base/apple/bundle_locations.h"
+ #include "base/apple/foundation_util.h"
+ #include "base/files/file_path.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/threading/scoped_blocking_call.h"
+ #include "base/version.h"
++#include "chrome/browser/updater/pearmium_staged_update_mac.h"
+ #include "chrome/browser/updater/updater.h"
+ 
+ namespace updater {
+@@ -31,8 +34,22 @@
+       outer_bundle.Append("Contents").Append("Info.plist");
+   NSDictionary* info_plist = [NSDictionary
+       dictionaryWithContentsOfFile:base::apple::FilePathToNSString(plist_path)];
+-  return base::Version(base::SysNSStringToUTF8(base::apple::ObjCCast<NSString>(
+-      info_plist[@"CFBundleShortVersionString"])));
++  base::Version installed(
++      base::SysNSStringToUTF8(base::apple::ObjCCast<NSString>(
++          info_plist[@"CFBundleShortVersionString"])));
++
++  // Pearmium: an update that pear-updater.sh has verified and is holding back
++  // only because the browser is running counts as installed. That is what
++  // lights up "Relaunch to update" without swapping the bundle underneath us,
++  // and the relaunch then installs it (pearmium_staged_update_mac.h).
++  // CurrentlyInstalledVersion() has exactly one caller in this configuration,
++  // the InstalledVersionPoller (get_installed_version_mac.mm).
++  const std::optional<base::Version> staged =
++      pearmium::GetStagedUpdateVersion();
++  if (staged && (!installed.IsValid() || *staged > installed)) {
++    return *staged;
++  }
++  return installed;
+ }
+ 
+ }  // namespace updater

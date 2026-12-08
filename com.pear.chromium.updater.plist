@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.pear.chromium.updater</string>
+
+	<!-- Program filled in by installer/09-setup-autoupdate.sh (Pearmium Updater.app or named wrapper, never /bin/bash). -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>PEAR_PROGRAM_PATH</string>
+		<string>--scheduled</string>
+	</array>
+
+	<key>StartInterval</key>
+	<!-- Check hourly so security updates and deferred-update prompts arrive promptly. -->
+	<integer>3600</integer>
+
+	<!-- Also check shortly after login / load. -->
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!-- Never hold the machine awake for this. -->
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>10</integer>
+
+	<key>StandardOutPath</key>
+	<string>PEAR_LOG_PATH</string>
+	<key>StandardErrorPath</key>
+	<string>PEAR_LOG_PATH</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>

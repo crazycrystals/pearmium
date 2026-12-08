@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="Pearmium - custom Chromium fork">
+<meta name="viewport" content="width=device-width">
+<style>
+table {
+  font-family: arial, sans-serif;
+  border-collapse: collapse;
+}
+
+td, th {
+  border: 1px solid #dddddd;
+  text-align: left;
+  padding: 8px;
+}
+</style>
+
+<title>Pearmium</title>
+</head>
+
+<body>
+<h1>Pearmium</h1>
+
+<h2>What's a Pearmium?</h2>
+<p>Pearmium is my deranged Chromium fork based off of <a href="https://github.com/secureblue/Trivalent">Trivalent</a> and <a href="https://github.com/GrapheneOS/Vanadium">Vanadium</a> patches. It is not currently open source, but that will change as soon as I can clean things.</p>
+
+<h3>What patches does Pearmium make?</h3>
+<p>Many. These violate what the maintainers of Trivalent and Vanadium intended, and may annoy people. This is a browser specialized to what I want:</p>
+
+<table>
+  <tr>
+    <td>Pearmium: Enable Manifest V2 extensions</td>
+    <td>Chromium disabled Manifest V2 extensions, and Trivalent kept that for security. This reduces security, but at least you get a good adblock.</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Create chrome://pearmium-faq</td>
+    <td>Replaces Trivalent FAQ patch with a page specialized to Pearmium</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Bundle Widevine anyway</td>
+    <td>This is not a DMCA violation because that would be bad.</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Remove settings updater</td>
+    <td>Rips out updater from chrome://settings/help that is broken</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Upgrade detector</td>
+    <td>Detects when an upgrade is staged, and allows the user to simply press three dots --&gt; relaunch</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Relaunch</td>
+    <td>Passes over to the separate updater app, gets updated, relaunches Pearmium</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Network sandbox fix</td>
+    <td>Guard network sandbox patch to not apply to macos, because it causes build failures</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Win filepath fix</td>
+    <td>Use NUL instead of /dev/null for a cache dir, to keep intended behavior</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Exclude debugger DLLs in compilation</td>
+    <td>Fix build failure by not bundling unneeded DLLs</td>
+  </tr>
+  <tr>
+    <td>Trivalent list:</td>
+    <td><a href="/patches-trivalent.txt">/patches-trivalent.txt</a></td>
+  </tr>
+  <tr>
+    <td>Vanadium list:</td>
+    <td><a href="/patches-vanadium.txt">/patches-vanadium.txt</a></td>
+  </tr>
+</table>
+
+<h3>Should I really use pearmium?</h3>
+<p>Probably not. You are trusting me with your browser, to constantly keep up to date (though I do have auto builds), and using a custom compiled build of Chromium (this will ruin your fraud score on any financial transactions.)</p>
+
+<h2>Installation</h2>
+
+<table>
+  <tr>
+    <td>Windows (PowerShell, auto updates, recommended)</td>
+    <td>irm https://pearmium.blobfox.org/win/install.ps1 | iex</td>
+  </tr>
+  <tr>
+    <td>Windows (Standalone Installer, auto updates, unrecommended)</td>
+    <td><a href="https://pearmium.blobfox.org/win/PearmiumSetup.exe">pearmium.blobfox.org/win/PearmiumSetup.exe</a></td>
+  </tr>
+  <tr>
+    <td>macos (curl|sh, auto updates, recommended)</td>
+    <td>curl -fsSL https://pearmium.blobfox.org/install.sh | sh</td>
+  </tr>
+  <tr>
+    <td>Windows (portable, x86_64, no updates)</td>
+    <td><a href="https://pearmium.blobfox.org/win/Pearmium-win-x64.zip">pearmium.blobfox.org/win/Pearmium-win-x64.zip</a></td>
+  </tr>
+  <tr>
+    <td>macos (portable, Apple Silicon, no updates)</td>
+    <td><a href="https://pearmium.blobfox.org/Pearmium-arm64.app.zip">pearmium.blobfox.org/Pearmium-arm64.app.zip</a></td>
+  </tr>
+  <tr>
+    <td>macos (portable, x86_64/Intel, no updates)</td>
+    <td><a href="https://pearmium.blobfox.org/Pearmium-x64.app.zip">pearmium.blobfox.org/Pearmium-x64.app.zip</a></td>
+  </tr>
+</table>
+
+</body>
+</html>

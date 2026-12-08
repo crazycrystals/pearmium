@@ -1,0 +1,163 @@
+Pearmium: stop chrome://settings/help reporting a fake error on macOS.
+
+OURS, not Trivalent's. Rebase target on a version bump:
+chrome/browser/ui/webui/help/.
+
+WHAT THIS FIXES
+
+chrome://settings/help currently says:
+
+    An error occurred while checking for updates: 0
+
+That "0" is not an error code from anything. It is an unset field.
+
+WHY
+
+chrome/browser/ui/webui/help/BUILD.gn compiles version_updater_mac.mm on macOS
+with NO enable_updater guard. VersionUpdaterMac::CheckForUpdate() calls
+updater::CheckForUpdate(), and in a build without the Chromium Updater
+(enable_updater=false, which is the default because it derives from
+is_chrome_branded) that resolves to the stub in
+chrome/browser/updater/updater_no_updater.cc:
+
+    void CheckForUpdate(...) {
+      mojom::UpdateState state;
+      state.state = mojom::UpdateState::State::kUpdateError;   // unconditional
+      ...post it...
+    }
+
+state.error_code is never assigned, so it prints as 0.
+
+macOS is the ONLY desktop platform with no fallback for this. In the same
+BUILD.gn, is_linux unconditionally uses version_updater_basic.cc, and is_win
+uses it whenever !is_chrome_branded. Our situation is exactly Linux's -- an
+external updater (pear-updater.sh) owns installs -- so we use what Linux uses.
+
+WHAT YOU GET INSTEAD
+
+version_updater_basic.cc is upstream code, unmodified in substance:
+
+    const Status status = UpgradeDetector::GetInstance()->is_upgrade_available()
+                              ? NEARLY_UPDATED
+                              : DISABLED;
+
+  - DISABLED       -> a neutral "up to date" style state, no error.
+  - NEARLY_UPDATED -> "Nearly up to date! Relaunch to finish updating" WITH a
+                      working Relaunch button.
+
+is_upgrade_available() is driven by InstalledVersionPoller, which
+patches/pearmium-upgrade-detector-mac.patch already makes work on macOS by
+supplying a real updater::CurrentlyInstalledVersion(). So the two patches are
+complementary: that one lets the browser notice a newer bundle on disk, this
+one lets the About page act on it.
+
+HONEST LIMITATION
+
+Under the current deferral model pear-updater.sh refuses to
+swap the bundle while the browser is running, so a newer version only reaches
+disk after you quit -- by which time you relaunch straight into it. In practice
+this page will therefore almost always show DISABLED. That is fine: the point of
+this patch is that it stops LYING. Making NEARLY_UPDATED routinely reachable
+needs swap-while-running, which is a separate piece of work.
+
+THE NON-OBVIOUS PART
+
+VersionUpdater declares, in version_updater.h:
+
+    #if BUILDFLAG(IS_MAC)
+      virtual void PromoteUpdater() = 0;
+    #endif
+
+It is pure virtual and mac-only, and VersionUpdaterBasic does not implement it
+(it never needed to -- it only ever built for Linux and Windows). Simply
+switching the source file therefore makes the class abstract and
+VersionUpdater::Create()'s std::make_unique fail to compile. So this patch also
+adds a no-op override, guarded to macOS so Linux and Windows are unaffected.
+
+A no-op is the correct behaviour, not a placeholder: "promote" means installing
+the updater at system scope for all users, and there is no updater to promote.
+VersionUpdaterBasic::CheckForUpdate also ignores its PromoteCallback, so
+AboutHandler::SetPromotionState is never invoked and the promotion UI stays
+hidden.
+
+WHAT THIS DELIBERATELY DOES NOT DO
+
+It does not add an updater, a server, CRX3 packaging or an in-browser download.
+Applying updates is still pear-updater.sh's job. If enable_updater is ever
+turned on, this patch becomes a no-op by construction: the if/else restores the
+original mac branch verbatim.
+
+diff --git a/chrome/browser/ui/webui/help/BUILD.gn b/chrome/browser/ui/webui/help/BUILD.gn
+--- a/chrome/browser/ui/webui/help/BUILD.gn
++++ b/chrome/browser/ui/webui/help/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//chrome/common/features.gni")
++import("//chrome/browser/buildflags.gni")
+ 
+ source_set("help") {
+   public = [ "version_updater.h" ]
+@@ -36,16 +37,26 @@
+   }
+ 
+   if (is_mac) {
+-    sources = [ "version_updater_mac.mm" ]
+-    deps += [
+-      "//base:i18n",
+-      "//chrome/app:branded_strings",
+-      "//chrome/app:generated_resources_grit",
+-      "//chrome/browser/updater",
+-      "//chrome/updater:browser_sources",
+-      "//ui/base",
+-    ]
+-    frameworks = [ "Foundation.framework" ]
++    if (enable_updater) {
++      sources = [ "version_updater_mac.mm" ]
++      deps += [
++        "//base:i18n",
++        "//chrome/app:branded_strings",
++        "//chrome/app:generated_resources_grit",
++        "//chrome/browser/updater",
++        "//chrome/updater:browser_sources",
++        "//ui/base",
++      ]
++      frameworks = [ "Foundation.framework" ]
++    } else {
++      # Pearmium: without the Chromium Updater, version_updater_mac.mm calls
++      # updater::CheckForUpdate(), whose no-updater stub posts a hardcoded
++      # kUpdateError with error_code left at 0 -- that is the literal
++      # "error occurred while checking for updates: 0" on chrome://settings/help.
++      # macOS is the only desktop platform with no fallback; Linux always uses
++      # version_updater_basic.cc and Windows uses it when unbranded. Do the same.
++      sources = [ "version_updater_basic.cc" ]
++    }
+   }
+ 
+   if (is_win) {
+diff --git a/chrome/browser/ui/webui/help/version_updater_basic.cc b/chrome/browser/ui/webui/help/version_updater_basic.cc
+--- a/chrome/browser/ui/webui/help/version_updater_basic.cc
++++ b/chrome/browser/ui/webui/help/version_updater_basic.cc
+@@ -5,6 +5,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/webui/help/version_updater.h"
+ #include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ 
+@@ -25,6 +26,14 @@
+                               : DISABLED;
+     callback.Run(status, 0, false, false, std::string(), 0, std::u16string());
+   }
++
++#if BUILDFLAG(IS_MAC)
++  // Pearmium: VersionUpdater declares this pure virtual on macOS, so without an
++  // override this class is abstract and VersionUpdater::Create() fails to
++  // compile. There is nothing to promote without an updater, so it is a no-op
++  // and the promote callback is never run, leaving the button hidden.
++  void PromoteUpdater() override {}
++#endif
+ };
+ 
+ }  // namespace

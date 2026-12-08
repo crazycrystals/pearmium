@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Sign the macOS .app bundle from Linux using rcodesign (apple-codesign).
+# Ref: https://gregoryszorc.com/docs/apple-codesign/main/apple_codesign_gatekeeper.html
+# Keeps Apple-style `certificate leaf = H"<sha1>"` designated requirement via
+# signing/pearmium-designated.csreq so the macOS keychain ACL survives updates.
+set -euo pipefail
+
+# shellcheck source=lib/common.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+PEAR_SRC="${PEAR_SRC:-$PEAR_ROOT/chromium/src-trivalent}"
+PEAR_MAC_CPU="${PEAR_MAC_CPU:-arm64}"
+case "$PEAR_MAC_CPU" in arm64|x64) ;; *) echo "PEAR_MAC_CPU must be arm64 or x64" >&2; exit 2 ;; esac
+
+# Accept PEAR_OUT as absolute or relative to $PEAR_SRC.
+if [ -n "${PEAR_OUT:-}" ]; then
+  case "$PEAR_OUT" in
+    /*) : ;;
+    *)  PEAR_OUT="$PEAR_SRC/$PEAR_OUT" ;;
+  esac
+else
+  PEAR_OUT="$PEAR_SRC/out/PearMac_${PEAR_MAC_CPU}"
+fi
+if [ -z "${PEAR_DIST:-}" ]; then
+  if [ "$PEAR_MAC_CPU" = "arm64" ]; then
+    PEAR_DIST="$PEAR_ROOT/dist"
+  else
+    PEAR_DIST="$PEAR_ROOT/dist/$PEAR_MAC_CPU"
+  fi
+fi
+PEAR_SIGNDIR="$PEAR_ROOT/signing"
+PEAR_P12="$PEAR_SIGNDIR/pearsign.p12"
+PEAR_P12_PASS="${PEAR_P12_PASS:-pear}"
+PEAR_CSREQ="$PEAR_SIGNDIR/pearmium-designated.csreq"
+PEAR_ENT="${PEAR_ENT:-$PEAR_DIST/entitlements}"
+
+# The certificate we expect. If the key on the box is ever replaced, this is the
+# tripwire: a different leaf hash means every saved password would be orphaned,
+# so fail loudly rather than silently re-keying the user's keychain ACL.
+PEAR_WANT_SHA1="${PEAR_WANT_SHA1:-26f714531624b1b35f859bfc19188c2ece6608c8}"
+
+pear_fail() { die "SIGNING FAILED: $*"; }
+
+command -v rcodesign >/dev/null || pear_fail "rcodesign not installed (cargo install apple-codesign, or the musl static release)"
+[ -f "$PEAR_P12" ]   || pear_fail "no signing key at $PEAR_P12"
+[ -f "$PEAR_CSREQ" ] || pear_fail "no designated-requirement blob at $PEAR_CSREQ - generate it on the Mac with csreq -r=... -b"
+
+# Discover bundle name & version without early-exiting consumers under pipefail.
+PEAR_BRAND=$(awk -F= '/^PRODUCT_FULLNAME=/{v=$2} END{print v}' "$PEAR_SRC/chrome/app/theme/chromium/BRANDING" 2>/dev/null)
+[ -n "$PEAR_BRAND" ] || pear_fail "could not read PRODUCT_FULLNAME from BRANDING"
+PEAR_APP="$PEAR_OUT/$PEAR_BRAND.app"
+[ -d "$PEAR_APP" ] || pear_fail "no bundle at $PEAR_APP"
+
+PEAR_VERSION=$(awk -F= '
+  /^MAJOR=/{a=$2} /^MINOR=/{b=$2} /^BUILD=/{c=$2} /^PATCH=/{d=$2}
+  END{printf "%s.%s.%s.%s", a, b, c, d}' "$PEAR_SRC/chrome/VERSION")
+case "$PEAR_VERSION" in
+  [0-9]*.[0-9]*.[0-9]*.[0-9]*) : ;;
+  *) pear_fail "could not parse a sane version (got '$PEAR_VERSION')" ;;
+esac
+pear_say "bundle: $PEAR_BRAND.app   version: $PEAR_VERSION   arch: $PEAR_MAC_CPU"
+PEAR_WANT_FILE_ARCH="arm64"
+[ "$PEAR_MAC_CPU" = "x64" ] && PEAR_WANT_FILE_ARCH="x86_64"
+file "$PEAR_APP/Contents/MacOS/$PEAR_BRAND" 2>/dev/null | grep -q "$PEAR_WANT_FILE_ARCH" \
+  || pear_fail "$PEAR_APP/Contents/MacOS/$PEAR_BRAND is not $PEAR_WANT_FILE_ARCH Mach-O"
+
+# ---------------------------------------------------------------- key check
+PEAR_GOT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_P12" --p12-password "$PEAR_P12_PASS" 2>/dev/null \
+  | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
+[ -n "$PEAR_GOT_SHA1" ] || pear_fail "could not read the certificate fingerprint (wrong p12 password?)"
+if [ "$PEAR_GOT_SHA1" != "$PEAR_WANT_SHA1" ]; then
+  pear_fail "certificate mismatch.
+  expected leaf sha1: $PEAR_WANT_SHA1
+  got:                $PEAR_GOT_SHA1
+  A different certificate changes the designated requirement, which orphans
+  every password in the login keychain. Refusing. If this is intentional, set
+  PEAR_WANT_SHA1 and regenerate signing/pearmium-designated.csreq on the Mac."
+fi
+pear_say "certificate leaf sha1 matches: $PEAR_GOT_SHA1"
+
+# ---------------------------------------------------------------- entitlements
+# The plists are regenerated from chrome/app/ by 07-package.sh step [4].
+for pear_e in app-entitlements.plist helper-renderer-entitlements.plist \
+              helper-gpu-entitlements.plist; do
+  [ -f "$PEAR_ENT/$pear_e" ] || pear_fail "missing $PEAR_ENT/$pear_e (run 07-package.sh's entitlement collection first)"
+done
+
+# Bundle-relative paths. Use the REAL version directory, not Versions/Current:
+# that is a symlink, and scoping wants the actual path.
+PEAR_HELPERS="Contents/Frameworks/$PEAR_BRAND Framework.framework/Versions/$PEAR_VERSION/Helpers"
+
+# Classify helpers by role substring so multi-variant Chromium helper families (e.g. Aperitif) get entitlements.
+PEAR_ENT_ARGS=()
+PEAR_N_RENDERER=0
+PEAR_N_GPU=0
+PEAR_N_BARE=0
+PEAR_N_TOTAL=0
+pear_say "classifying helpers in $PEAR_HELPERS"
+for pear_h in "$PEAR_APP/$PEAR_HELPERS"/*.app; do
+  [ -d "$pear_h" ] || continue
+  pear_hb=$(basename "$pear_h")
+  PEAR_N_TOTAL=$((PEAR_N_TOTAL + 1))
+  case "$pear_hb" in
+    *Renderer*)
+      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_ENT/helper-renderer-entitlements.plist" )
+      PEAR_N_RENDERER=$((PEAR_N_RENDERER + 1))
+      printf '    %-44s -> helper-renderer-entitlements\n' "$pear_hb"
+      ;;
+    *GPU*)
+      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_ENT/helper-gpu-entitlements.plist" )
+      PEAR_N_GPU=$((PEAR_N_GPU + 1))
+      printf '    %-44s -> helper-gpu-entitlements\n' "$pear_hb"
+      ;;
+    *)
+      PEAR_N_BARE=$((PEAR_N_BARE + 1))
+      printf '    %-44s -> (none, by design)\n' "$pear_hb"
+      ;;
+  esac
+done
+pear_say "helpers: $PEAR_N_TOTAL total, $PEAR_N_RENDERER renderer, $PEAR_N_GPU gpu, $PEAR_N_BARE bare"
+
+[ "$PEAR_N_TOTAL"    -gt 0 ] || pear_fail "no helper .app bundles found under $PEAR_HELPERS"
+[ "$PEAR_N_RENDERER" -gt 0 ] || pear_fail "no Renderer helper matched - upstream renamed it? refusing to sign renderers without allow-jit"
+[ "$PEAR_N_GPU"      -gt 0 ] || pear_fail "no GPU helper matched - upstream renamed it? refusing to sign"
+
+# Pin CrProductDirName before signing so rebranding keeps ~/Library/Application Support/Chromium.
+PEAR_PROFILE_DIR="${PEAR_PROFILE_DIR:-Chromium}"
+pear_say "pinning CrProductDirName=$PEAR_PROFILE_DIR (before signing, since this edits Info.plist)"
+python3 - "$PEAR_APP/Contents/Info.plist" "$PEAR_PROFILE_DIR" <<'PYEOF' || pear_fail "could not pin CrProductDirName"
+import plistlib, sys
+path, want = sys.argv[1], sys.argv[2]
+with open(path, "rb") as fh:
+    d = plistlib.load(fh)
+if d.get("CrProductDirName") != want:
+    d["CrProductDirName"] = want
+    with open(path, "wb") as fh:
+        plistlib.dump(d, fh)
+    print(f"    set CrProductDirName={want}")
+else:
+    print(f"    already {want}")
+PYEOF
+
+# ---------------------------------------------------------------- sign
+pear_say "signing (recursive, inside-out, hardened runtime OFF)"
+rcodesign sign \
+  --p12-file "$PEAR_P12" --p12-password "$PEAR_P12_PASS" \
+  --code-requirements-file "$PEAR_CSREQ" \
+  -e "$PEAR_ENT/app-entitlements.plist" \
+  "${PEAR_ENT_ARGS[@]}" \
+  "$PEAR_APP" 2>&1 | tail -5
+
+# Local structure/DR sanity check only; authoritative check is `codesign --verify --deep --strict` on macOS.
+pear_say "verifying (weak, local: structure + DR only)"
+rcodesign print-signature-info "$PEAR_APP" >/dev/null 2>&1 \
+  || pear_fail "signature does not parse back"
+
+PEAR_DR=$(rcodesign print-signature-info "$PEAR_APP" 2>/dev/null \
+  | awk '/[Dd]esignated/{v=$0} END{print v}' || true)
+[ -n "$PEAR_DR" ] && echo "    $PEAR_DR"
+
+pear_say "signed OK - the authoritative verification happens on the Mac"

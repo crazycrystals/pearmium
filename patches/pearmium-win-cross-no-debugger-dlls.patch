@@ -1,0 +1,15 @@
+--- a/build/vs_toolchain.py
++++ b/build/vs_toolchain.py
+@@ -492,6 +492,12 @@
+     msdia140.dll is needed for tools like symupload.exe and dump_syms.exe. In
+     SDK version 10.0.28000+, it's also needed for dbghelp.dll.
+     """
++    # Pearmium: when cross-compiling from Linux these DLLs are only a convenience
++    # for running binaries straight out of the build directory, which cannot
++    # happen on this host, and none of them is shipped. The Debugging Tools are
++    # not in the VS manifest that a non-Windows host can package the SDK from.
++    if not _HostIsWindows():
++        return
+     win_sdk_dir = SetEnvironmentAndGetSDKDir()
+     if not win_sdk_dir:
+         return

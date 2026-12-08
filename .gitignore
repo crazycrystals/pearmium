@@ -1,0 +1,57 @@
+# Build artifacts live under $PEAR_ROOT (repo root by default) and are never committed.
+pear.conf
+
+# Build tree and outputs
+chromium/
+out/
+dist/
+dist-win/
+dist-backup-*/
+logs/
+state/
+stage/
+tarball/
+depot_tools/
+trivalent/
+winsdk/
+widevine/
+widevine-win/
+pear-channel-ensure.sh
+
+# hermetic toolchain / extracted SDK
+toolchain/
+sdk/
+*.sdk/
+Xcode*.xip
+
+# Generated updater mirror inside site/ (copied from repo root by 16-deploy-to-box.sh)
+site/updater/
+
+# Local Python bytecode
+__pycache__/
+*.pyc
+
+# --- artifacts ---
+*.tar.zst
+*.tar.gz
+*.dmg
+*.app/
+*.7z
+
+# --- patch application debris (04-apply-patches.sh purges these; never commit) ---
+*.rej
+*.orig
+
+# Keys and signing secrets
+id_*
+!id_*.md
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.cer
+known_hosts
+signing/win/
+
+# --- macOS noise ---
+.DS_Store

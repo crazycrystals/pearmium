@@ -1,0 +1,22 @@
+# Local build, hosting, and deployment overrides (copy to pear.conf; gitignored).
+# Any setting here can also be passed via environment variables.
+
+# SSH destination used by 16-deploy-to-box.sh (e.g. user@buildbox)
+# PEAR_BOX="user@buildbox"
+# PEAR_REMOTE="/path/to/pearbuild"
+
+# Local workspace root on the build host (defaults to the repo checkout directory)
+# PEAR_ROOT="/path/to/pearbuild"
+
+# Update channel domain / origin and nginx server_name
+# PEAR_DOMAIN="pearmium.example.com"
+# PEAR_BASEURL="https://pearmium.example.com"
+# PEAR_SERVER_NAME="pearmium.example.com"
+
+# Parallelism & systemd service overrides (auto-detected from host CPUs/RAM by default)
+# PEAR_JOBS="16"
+# PEAR_THINLTO_JOBS="16"
+# PEAR_ACTION_POOL="4"
+# PEAR_SYSTEMD_MEM_HIGH="31G"
+# PEAR_SYSTEMD_MEM_MAX="34G"
+# PEAR_SYSTEMD_USER="0"

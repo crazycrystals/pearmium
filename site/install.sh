@@ -1,0 +1,353 @@
+#!/bin/sh
+# Standalone Pearmium installer for stock macOS (no git, Homebrew, zstd, or Xcode CLT).
+# Usage:
+#   curl -fsSL https://pearmium.blobfox.org/install.sh | sh
+#
+# Environment overrides (optional):
+#   PEAR_BASEURL      Update/download origin (default: https://pearmium.blobfox.org)
+#   PEAR_ARCH         Force "arm64" or "x64" (default: auto-detect native CPU)
+#   PEAR_INSTALL_DIR  Destination directory (default: /Applications)
+#   PEAR_NO_UPDATER=1 Install Pearmium.app only; skip LaunchAgent setup
+set -eu
+
+PEAR_BASEURL="${PEAR_BASEURL:-https://pearmium.blobfox.org}"
+PEAR_BASEURL="${PEAR_BASEURL%/}"
+PEAR_INSTALL_DIR="${PEAR_INSTALL_DIR:-/Applications}"
+PEAR_LOCAL="${PEAR_LOCAL:-$HOME/Library/Application Support/PearChromium}"
+PEAR_AGENT_DIR="$HOME/Library/LaunchAgents"
+PEAR_PLIST="$PEAR_AGENT_DIR/com.pear.chromium.updater.plist"
+PEAR_PROFILE_DIR="${PEAR_PROFILE_DIR:-Chromium}"
+
+PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
+PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
+PEAR_CSREQ_EXPR='identifier "org.chromium.Chromium" and certificate leaf = H"26f714531624b1b35f859bfc19188c2ece6608c8"'
+
+if [ -t 1 ]; then
+  say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+  warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
+  die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+else
+  say()  { printf '==> %s\n' "$*"; }
+  warn() { printf '[!] %s\n' "$*"; }
+  die()  { printf '[x] %s\n' "$*" >&2; exit 1; }
+fi
+
+[ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS only (got $(uname -s))"
+
+for pear_tool in \
+  /usr/bin/curl \
+  /usr/bin/ditto \
+  /usr/bin/shasum \
+  /usr/bin/codesign \
+  /usr/bin/csreq \
+  /usr/bin/defaults \
+  /usr/bin/osascript \
+  /usr/bin/plutil \
+  /usr/bin/xattr \
+  /usr/libexec/PlistBuddy \
+  /bin/launchctl
+do
+  [ -x "$pear_tool" ] || die "required stock macOS utility missing: $pear_tool"
+done
+
+if [ -z "${PEAR_ARCH:-}" ]; then
+  if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+    PEAR_ARCH="arm64"
+  else
+    case "$(uname -m)" in
+      arm64)  PEAR_ARCH="arm64" ;;
+      x86_64) PEAR_ARCH="x64" ;;
+      *)      die "unsupported macOS architecture: $(uname -m)" ;;
+    esac
+  fi
+fi
+
+case "$PEAR_ARCH" in
+  arm64) PEAR_CHANNEL_PREFIX="" ; PEAR_DEF_MIN_MACOS="13.0" ;;
+  x64)   PEAR_CHANNEL_PREFIX="/x64" ; PEAR_DEF_MIN_MACOS="12.0" ;;
+  *)     die "PEAR_ARCH must be arm64 or x64 (got '$PEAR_ARCH')" ;;
+esac
+
+# Numeric dotted version comparison: returns 0 iff $1 < $2.
+pear_ver_lt() {
+  /usr/bin/osascript -l JavaScript - "$1" "$2" >/dev/null 2>&1 <<'PEARJXA'
+function run(argv) {
+  function parse(s) {
+    var parts = String(s || "").trim().split(".");
+    if (!parts.length) return null;
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!/^[0-9]+$/.test(parts[i])) return null;
+      out.push(parseInt(parts[i], 10));
+    }
+    return out;
+  }
+  var a = parse(argv[0]), b = parse(argv[1]);
+  if (!a || !b) $.exit(1);
+  var n = Math.min(a.length, b.length);
+  for (var i = 0; i < n; i++) {
+    if (a[i] < b[i]) $.exit(0);
+    if (a[i] > b[i]) $.exit(1);
+  }
+  $.exit(a.length < b.length ? 0 : 1);
+}
+PEARJXA
+}
+
+pear_json_get() {
+  PEAR_JSON="$1" /usr/bin/osascript -l JavaScript - "$2" "${3:-}" 2>/dev/null <<'PEARJXA'
+ObjC.import("Foundation");
+function run(argv) {
+  var raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PEAR_JSON")) || "";
+  var obj = JSON.parse(raw);
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) $.exit(1);
+  var val = obj[String(argv[0])];
+  var fb = argv.length > 1 ? String(argv[1]) : "";
+  if (val === undefined || val === null) {
+    if (fb === "__REQ__") $.exit(1);
+    return fb;
+  }
+  if (typeof val === "boolean") return val ? "1" : "0";
+  return String(val);
+}
+PEARJXA
+}
+
+pear_valid() {
+  case "$1" in
+    *"$PEAR_NL"*|'') return 1 ;;
+  esac
+  printf '%s' "$1" | /usr/bin/grep -Eq "$2"
+}
+PEAR_NL=$(printf '\n_')
+PEAR_NL="${PEAR_NL%_}"
+
+say "Pearmium installer ($PEAR_ARCH, source: $PEAR_BASEURL)"
+
+say "[1/6] fetching manifest"
+PEAR_MANIFEST=$(/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
+  || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json"
+
+PEAR_VERSION=$(pear_json_get "$PEAR_MANIFEST" version __REQ__) \
+  || die "manifest is missing version"
+PEAR_ZIP=$(pear_json_get "$PEAR_MANIFEST" zip_filename "")
+PEAR_WANT_SHA=$(pear_json_get "$PEAR_MANIFEST" zip_sha256 "")
+PEAR_APP_NAME=$(pear_json_get "$PEAR_MANIFEST" app_name "")
+[ -n "$PEAR_APP_NAME" ] || PEAR_APP_NAME="Pearmium.app"
+PEAR_MANIFEST_ARCH=$(pear_json_get "$PEAR_MANIFEST" arch "")
+PEAR_IS_SIGNED=$(pear_json_get "$PEAR_MANIFEST" signed 0)
+PEAR_MIN_MACOS=$(pear_json_get "$PEAR_MANIFEST" min_macos "$PEAR_DEF_MIN_MACOS")
+
+[ -n "$PEAR_ZIP" ] && [ -n "$PEAR_WANT_SHA" ] \
+  || die "channel does not publish a .app.zip archive yet (zip_filename missing from manifest)"
+
+pear_valid "$PEAR_VERSION" '^[0-9]+(\.[0-9]+){1,3}$' \
+  || die "manifest version is invalid: '$PEAR_VERSION'"
+pear_valid "$PEAR_ZIP" '^[A-Za-z0-9][A-Za-z0-9._+-]*\.app\.zip$' \
+  || die "manifest zip_filename is invalid: '$PEAR_ZIP'"
+pear_valid "$PEAR_WANT_SHA" '^[0-9a-f]{64}$' \
+  || die "manifest zip_sha256 is invalid: '$PEAR_WANT_SHA'"
+pear_valid "$PEAR_APP_NAME" '^[A-Za-z0-9][A-Za-z0-9 ._+()-]*\.app$' \
+  || die "manifest app_name is invalid: '$PEAR_APP_NAME'"
+
+if [ -n "$PEAR_MANIFEST_ARCH" ] && [ "$PEAR_MANIFEST_ARCH" != "$PEAR_ARCH" ]; then
+  die "manifest arch is '$PEAR_MANIFEST_ARCH', expected '$PEAR_ARCH'"
+fi
+[ "$PEAR_IS_SIGNED" = "1" ] \
+  || die "manifest indicates an unsigned artifact - refusing"
+
+PEAR_OS_VER=$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "")
+if [ -n "$PEAR_OS_VER" ] && pear_ver_lt "$PEAR_OS_VER" "$PEAR_MIN_MACOS"; then
+  die "macOS $PEAR_MIN_MACOS or newer is required for $PEAR_ARCH builds (detected $PEAR_OS_VER)"
+fi
+
+mkdir -p "$PEAR_INSTALL_DIR" 2>/dev/null || true
+[ -d "$PEAR_INSTALL_DIR" ] && [ -w "$PEAR_INSTALL_DIR" ] \
+  || die "cannot write to $PEAR_INSTALL_DIR (check permissions)"
+
+PEAR_INSTALLED_APP="$PEAR_INSTALL_DIR/$PEAR_APP_NAME"
+PEAR_EXEC="${PEAR_APP_NAME%.app}"
+if [ -d "$PEAR_INSTALLED_APP" ]; then
+  PEAR_HAVE=$(/usr/bin/defaults read "$PEAR_INSTALLED_APP/Contents/Info" \
+    CFBundleShortVersionString 2>/dev/null || echo "unknown")
+  if pear_ver_lt "$PEAR_VERSION" "$PEAR_HAVE"; then
+    die "refusing downgrade: installed $PEAR_HAVE is newer than offered $PEAR_VERSION"
+  fi
+  say "    installed=$PEAR_HAVE -> available=$PEAR_VERSION"
+else
+  say "    available=$PEAR_VERSION"
+fi
+
+if /usr/bin/pgrep -x "$PEAR_EXEC" >/dev/null 2>&1; then
+  die "$PEAR_EXEC is currently running; quit it and re-run this installer"
+fi
+
+PEAR_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-install.XXXXXX")
+trap 'rm -rf "$PEAR_TMP"' EXIT INT TERM
+
+say "[2/6] downloading $PEAR_ZIP"
+PEAR_CURL_UI="-sS"
+if [ -t 2 ]; then
+  PEAR_CURL_UI="--progress-bar"
+fi
+/usr/bin/curl -fL "$PEAR_CURL_UI" --max-time 1800 --retry 2 --retry-delay 3 \
+  -o "$PEAR_TMP/$PEAR_ZIP" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$PEAR_ZIP" \
+  || die "download failed"
+
+PEAR_GOT_SHA=$(/usr/bin/shasum -a 256 "$PEAR_TMP/$PEAR_ZIP" | /usr/bin/awk '{print $1}')
+[ "$PEAR_GOT_SHA" = "$PEAR_WANT_SHA" ] \
+  || die "SHA256 mismatch (want=$PEAR_WANT_SHA got=$PEAR_GOT_SHA)"
+say "    sha256 verified"
+
+say "[3/6] extracting and verifying code signature"
+mkdir -p "$PEAR_TMP/unpack"
+/usr/bin/ditto -xk "$PEAR_TMP/$PEAR_ZIP" "$PEAR_TMP/unpack" \
+  || die "extraction with ditto failed"
+PEAR_STAGE_APP="$PEAR_TMP/unpack/$PEAR_APP_NAME"
+[ -d "$PEAR_STAGE_APP" ] || die "archive did not contain $PEAR_APP_NAME"
+
+mkdir -p "$PEAR_LOCAL" "$PEAR_LOCAL/stage"
+chmod 700 "$PEAR_LOCAL"
+PEAR_CSREQ="$PEAR_LOCAL/pearmium-designated.csreq"
+/usr/bin/csreq -r="$PEAR_CSREQ_EXPR" -b "$PEAR_CSREQ.tmp" \
+  || die "failed to compile designated requirement"
+pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ.tmp" -t 2>/dev/null) \
+  || die "failed to inspect compiled designated requirement"
+case "$pear_req" in *"$PEAR_EXPECT_ID"*) ;; *) die "csreq mismatch (id)" ;; esac
+case "$pear_req" in *"$PEAR_EXPECT_LEAF"*) ;; *) die "csreq mismatch (leaf)" ;; esac
+mv -f "$PEAR_CSREQ.tmp" "$PEAR_CSREQ"
+chmod 600 "$PEAR_CSREQ"
+
+/usr/bin/codesign --verify --deep --strict "$PEAR_STAGE_APP" >/dev/null \
+  || die "codesign --verify --deep --strict failed"
+/usr/bin/codesign --verify -R "$PEAR_CSREQ" "$PEAR_STAGE_APP" >/dev/null \
+  || die "bundle does not satisfy pinned designated requirement"
+
+PEAR_JIT_MISSING=""
+PEAR_JIT_OK=0
+while IFS= read -r pear_helper; do
+  [ -n "$pear_helper" ] || continue
+  case "$(basename "$pear_helper")" in
+    *Renderer*|*GPU*) ;;
+    *) continue ;;
+  esac
+  pear_helper_base=$(basename "$pear_helper")
+  pear_exec_path="$pear_helper/Contents/MacOS/${pear_helper_base%.app}"
+  [ -f "$pear_exec_path" ] || pear_exec_path="$pear_helper"
+  if /usr/bin/codesign -d --entitlements - --xml "$pear_exec_path" 2>/dev/null \
+       | /usr/bin/grep -q 'com.apple.security.cs.allow-jit'; then
+    PEAR_JIT_OK=$((PEAR_JIT_OK + 1))
+  else
+    PEAR_JIT_MISSING="${PEAR_JIT_MISSING}${pear_helper_base}; "
+  fi
+done <<PEARHELPERS
+$(/usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
+PEARHELPERS
+[ -z "$PEAR_JIT_MISSING" ] \
+  || die "renderer/GPU helpers missing allow-jit entitlement: $PEAR_JIT_MISSING"
+[ "$PEAR_JIT_OK" -gt 0 ] \
+  || die "no renderer/GPU helpers found under Frameworks"
+
+PEAR_GOT_PROFILE=$(/usr/bin/defaults read "$PEAR_STAGE_APP/Contents/Info" CrProductDirName 2>/dev/null || echo "")
+[ "$PEAR_GOT_PROFILE" = "$PEAR_PROFILE_DIR" ] \
+  || die "CrProductDirName is '$PEAR_GOT_PROFILE', expected '$PEAR_PROFILE_DIR'"
+say "    signature, designated requirement, $PEAR_JIT_OK JIT helpers, and profile pin verified"
+
+say "[4/6] installing into $PEAR_INSTALLED_APP"
+if [ -d "$PEAR_INSTALLED_APP" ]; then
+  rm -rf "$PEAR_INSTALLED_APP.pear-old"
+  mv "$PEAR_INSTALLED_APP" "$PEAR_INSTALLED_APP.pear-old" \
+    || die "could not move existing $PEAR_INSTALLED_APP aside"
+fi
+if ! mv "$PEAR_STAGE_APP" "$PEAR_INSTALLED_APP"; then
+  [ -d "$PEAR_INSTALLED_APP.pear-old" ] && mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"
+  die "failed to install $PEAR_INSTALLED_APP"
+fi
+
+/usr/bin/xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null || true
+
+PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1 || true)
+if [ -z "$PEAR_SMOKE" ] || ! printf '%s' "$PEAR_SMOKE" | /usr/bin/grep -qF "$PEAR_VERSION"; then
+  warn "smoke test failed (${PEAR_SMOKE:-no output}) - rolling back"
+  rm -rf "$PEAR_INSTALLED_APP"
+  [ -d "$PEAR_INSTALLED_APP.pear-old" ] && mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"
+  die "smoke test failed for $PEAR_VERSION"
+fi
+rm -rf "$PEAR_INSTALLED_APP.pear-old"
+say "    smoke test OK: $PEAR_SMOKE"
+
+if [ "${PEAR_NO_UPDATER:-0}" = "1" ]; then
+  say "[5/6] auto-updater skipped (PEAR_NO_UPDATER=1)"
+  say "[6/6] done"
+  echo
+  say "PEARMIUM $PEAR_VERSION INSTALLED: $PEAR_INSTALLED_APP"
+  exit 0
+fi
+
+say "[5/6] installing standalone auto-updater"
+/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/pear-updater.sh" \
+  -o "$PEAR_TMP/pear-updater.sh" || die "failed to fetch pear-updater.sh"
+/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/pear-codesign.sh" \
+  -o "$PEAR_TMP/pear-codesign.sh" || die "failed to fetch pear-codesign.sh"
+/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/com.pear.chromium.updater.plist" \
+  -o "$PEAR_TMP/com.pear.chromium.updater.plist" || die "failed to fetch updater LaunchAgent plist"
+
+/usr/bin/head -n1 "$PEAR_TMP/pear-updater.sh" | /usr/bin/grep -q '^#!' \
+  || die "fetched pear-updater.sh is invalid"
+/usr/bin/head -n1 "$PEAR_TMP/pear-codesign.sh" | /usr/bin/grep -q '^#!' \
+  || die "fetched pear-codesign.sh is invalid"
+/usr/bin/plutil -lint "$PEAR_TMP/com.pear.chromium.updater.plist" >/dev/null \
+  || die "fetched LaunchAgent plist template is invalid"
+
+cp -f "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh"
+cp -f "$PEAR_TMP/pear-codesign.sh" "$PEAR_LOCAL/pear-codesign.sh"
+chmod 700 "$PEAR_LOCAL/pear-updater.sh" "$PEAR_LOCAL/pear-codesign.sh"
+
+PEAR_IDENTITY=""
+if [ -f "$PEAR_LOCAL/updater.conf" ]; then
+  PEAR_IDENTITY=$(/usr/bin/sed -n 's/^PEAR_IDENTITY="\(.*\)"$/\1/p' "$PEAR_LOCAL/updater.conf" | tail -1)
+fi
+cat > "$PEAR_LOCAL/updater.conf" <<PEARCONF
+# Configuration for pear-updater.sh
+PEAR_BASEURL="$PEAR_BASEURL"
+PEAR_IDENTITY="$PEAR_IDENTITY"
+PEARCONF
+chmod 600 "$PEAR_LOCAL/updater.conf"
+
+PEAR_LAUNCHER="$PEAR_LOCAL/Pearmium Updater"
+cat > "$PEAR_LAUNCHER" <<'PEARLAUNCH'
+#!/bin/bash
+# Pearmium Updater - run hourly by ~/Library/LaunchAgents/com.pear.chromium.updater.plist
+exec /bin/bash "$(dirname "$0")/pear-updater.sh"
+PEARLAUNCH
+chmod 700 "$PEAR_LAUNCHER"
+
+PEAR_HELPER="$PEAR_LOCAL/Pearmium Updater.app"
+PEAR_HELPER_EXE="$PEAR_HELPER/Contents/MacOS/Pearmium Updater"
+PEAR_HELPER_ID="com.pear.pearmium.updater"
+if [ -x "$PEAR_HELPER_EXE" ] && /usr/bin/codesign --verify --strict "$PEAR_HELPER" >/dev/null 2>&1; then
+  PEAR_PROGRAM="$PEAR_HELPER_EXE"
+else
+  PEAR_PROGRAM="$PEAR_LAUNCHER"
+fi
+
+say "[6/6] registering hourly LaunchAgent"
+mkdir -p "$PEAR_AGENT_DIR"
+/usr/bin/sed \
+  -e "s|PEAR_PROGRAM_PATH|$PEAR_PROGRAM|g" \
+  -e "s|PEAR_LOG_PATH|$PEAR_LOCAL/launchd.log|g" \
+  "$PEAR_TMP/com.pear.chromium.updater.plist" > "$PEAR_PLIST"
+if [ "$PEAR_PROGRAM" = "$PEAR_HELPER_EXE" ]; then
+  /usr/libexec/PlistBuddy -c "Add :AssociatedBundleIdentifiers array" \
+    -c "Add :AssociatedBundleIdentifiers:0 string $PEAR_HELPER_ID" "$PEAR_PLIST" >/dev/null 2>&1 || true
+fi
+/usr/bin/plutil -lint "$PEAR_PLIST" >/dev/null || die "generated LaunchAgent plist invalid"
+/bin/launchctl unload "$PEAR_PLIST" >/dev/null 2>&1 || true
+/bin/launchctl load "$PEAR_PLIST" || warn "launchctl load failed (expected in headless SSH/sandbox)"
+
+echo
+say "PEARMIUM $PEAR_VERSION INSTALLED"
+echo "  app     : $PEAR_INSTALLED_APP"
+echo "  updater : $PEAR_LOCAL/pear-updater.sh"
+echo "  agent   : $PEAR_PLIST"
+echo "  log     : $PEAR_LOCAL/updater.log"

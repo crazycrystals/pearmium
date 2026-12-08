@@ -1,0 +1,23 @@
+Force BUNDLE_WIDEVINE_CDM=true so that a build which does not itself ship the
+CDM at compile time still resolves the *bundled* CDM location at runtime.
+
+This is the portable half of Fedora's chromium-117-widevine-other-locations.patch.
+Fedora's other hunk patches chrome/common/chrome_paths.cc to probe
+~/.config/chromium/WidevineCdm and a hardcoded
+/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so.
+That hunk is Linux-only and is deliberately NOT applied here: on macOS
+GetComponentDirectory() already resolves to the framework's Libraries directory
+inside the .app bundle, which is exactly where we install WidevineCdm during
+packaging. So the stock macOS path logic is correct as-is.
+
+--- a/third_party/widevine/cdm/BUILD.gn
++++ b/third_party/widevine/cdm/BUILD.gn
+@@ -20,7 +20,7 @@
+ 
+   flags = [
+     "ENABLE_WIDEVINE=$enable_widevine",
+-    "BUNDLE_WIDEVINE_CDM=$bundle_widevine_cdm",
++    "BUNDLE_WIDEVINE_CDM=true",
+     "ENABLE_WIDEVINE_CDM_COMPONENT=$enable_widevine_cdm_component",
+     "ENABLE_MEDIA_FOUNDATION_WIDEVINE_CDM=$enable_media_foundation_widevine_cdm",
+   ]

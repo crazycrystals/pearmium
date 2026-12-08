@@ -1,0 +1,141 @@
+Pearmium: make the "Relaunch to update" alert work without an auto-updater.
+
+OURS, not Fedora's. Rebase target on a version bump: chrome/browser/updater/.
+
+WHAT THIS GIVES YOU
+
+The native Chromium upgrade indicator -- the coloured chip on the 3-dots menu
+that says "Relaunch to update" -- once the updater has swapped a newer .app into
+place underneath the running browser.
+
+WHY IT DOES NOT WORK OUT OF THE BOX
+
+The mechanism is entirely present and unbranded:
+
+  InstalledVersionPoller  (polls the installed version every few hours)
+    -> BuildState
+      -> UpgradeDetectorImpl        (a BuildStateObserver)
+        -> UpgradeDetected(UPGRADE_AVAILABLE_REGULAR)
+          -> the menu chip
+
+Two independent things disable it for a non-Chrome-branded build:
+
+1. The poller is only constructed under BUILDFLAG(ENABLE_UPDATE_NOTIFICATIONS)
+   (upgrade_detector_impl.cc), and chrome/browser/buildflags.gni defaults
+   `enable_update_notifications = is_chrome_branded`. That one is a declared GN
+   arg, so we set it in args.gn -- NOT in this patch, and emphatically NOT by
+   touching is_chrome_branded, which would rename the keychain item and orphan
+   every saved password.
+
+2. Even with the poller running, on macOS GetInstalledVersion() calls
+   updater::CurrentlyInstalledVersion(). The real implementation
+   (browser_updater_client_util_mac.mm) reads the outer bundle's Info.plist off
+   disk -- no Omaha involvement at all -- but it is only compiled when
+   `enable_updater` is true. Otherwise updater_no_updater.cc supplies a stub
+   returning version_info::GetVersion(), which is the RUNNING version and a
+   compile-time constant. So "installed" always equals "running", the poller
+   never sees a change, and the chip can never appear.
+
+This patch fixes (2) only.
+
+WHY A SEPARATE .mm FILE
+
+updater_no_updater.cc is shared across platforms and is C++, so it cannot use
+NSDictionary. Rather than reimplement plist reading with CoreFoundation -- for
+which there is no precedent anywhere in base/ or chrome/ -- this adds a small
+Objective-C++ file whose body is copied verbatim from upstream's own
+browser_updater_client_util_mac.mm. Reusing proven upstream code is the point:
+if upstream changes how it reads the installed version, the diff will show up in
+the file we copied from.
+
+The .cc definition is guarded out on macOS so there is exactly one definition.
+
+WHAT THIS DELIBERATELY DOES NOT DO
+
+It does not add an updater, a server, CRX3 packaging or a privileged helper. It
+only lets the browser notice that its own bundle on disk has changed version.
+Applying the update is still pear-updater.sh's job.
+
+diff --git a/chrome/browser/updater/updater_no_updater.cc b/chrome/browser/updater/updater_no_updater.cc
+--- a/chrome/browser/updater/updater_no_updater.cc
++++ b/chrome/browser/updater/updater_no_updater.cc
+@@ -12,13 +12,20 @@
+ #include "base/task/task_traits.h"
+ #include "base/version.h"
+ #include "base/version_info/version_info.h"
++#include "build/build_config.h"
+ #include "chrome/updater/mojom/updater_service.mojom.h"
+ 
+ namespace updater {
+ 
++#if !BUILDFLAG(IS_MAC)
++// On macOS this is defined in updater_no_updater_mac.mm, which reads the version
++// from the bundle ON DISK so that UpgradeDetector can notice an update that
++// pear-updater.sh swapped in underneath the running browser. Returning the
++// compile-time version here would make installed == running forever.
+ base::Version CurrentlyInstalledVersion() {
+   return version_info::GetVersion();
+ }
++#endif  // !BUILDFLAG(IS_MAC)
+ 
+ void EnsureUpdater(base::TaskPriority /*priority*/,
+                    base::OnceClosure /*prompt*/,
+diff --git a/chrome/browser/updater/updater_no_updater_mac.mm b/chrome/browser/updater/updater_no_updater_mac.mm
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/updater/updater_no_updater_mac.mm
+@@ -0,0 +1,38 @@
++// Copyright 2025 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Pearmium: supplies updater::CurrentlyInstalledVersion() for builds WITHOUT
++// the Chromium Updater (enable_updater=false), so that UpgradeDetector can
++// still notice that a newer .app has been installed underneath the running
++// process and offer "Relaunch to update".
++//
++// The body is copied verbatim from upstream's
++// chrome/browser/updater/browser_updater_client_util_mac.mm, which is the
++// implementation used when enable_updater=true. It reads the outer bundle's
++// Info.plist directly and does not talk to any updater.
++
++#import <Foundation/Foundation.h>
++
++#include "base/apple/bundle_locations.h"
++#include "base/apple/foundation_util.h"
++#include "base/files/file_path.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/version.h"
++#include "chrome/browser/updater/updater.h"
++
++namespace updater {
++
++base::Version CurrentlyInstalledVersion() {
++  base::ScopedBlockingCall blocks(FROM_HERE, base::BlockingType::WILL_BLOCK);
++  base::FilePath outer_bundle = base::apple::OuterBundlePath();
++  base::FilePath plist_path =
++      outer_bundle.Append("Contents").Append("Info.plist");
++  NSDictionary* info_plist = [NSDictionary
++      dictionaryWithContentsOfFile:base::apple::FilePathToNSString(plist_path)];
++  return base::Version(base::SysNSStringToUTF8(base::apple::ObjCCast<NSString>(
++      info_plist[@"CFBundleShortVersionString"])));
++}
++
++}  // namespace updater
+diff --git a/chrome/browser/updater/BUILD.gn b/chrome/browser/updater/BUILD.gn
+--- a/chrome/browser/updater/BUILD.gn
++++ b/chrome/browser/updater/BUILD.gn
+@@ -95,5 +95,12 @@
+   } else {
+     sources = [ "updater_no_updater.cc" ]
+     deps = [ "//components/version_info" ]
++    if (is_mac) {
++      # Pearmium: read the installed version from the bundle on disk so the
++      # "Relaunch to update" chip works without an auto-updater. See
++      # patches/pearmium-upgrade-detector-mac.patch.
++      sources += [ "updater_no_updater_mac.mm" ]
++      deps += [ "//base" ]
++    }
+   }
+ }

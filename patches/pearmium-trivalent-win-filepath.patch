@@ -1,0 +1,30 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1619,7 +1619,16 @@
+ // static
+ void ChromeContentBrowserClient::RegisterLocalStatePrefs(
+     PrefRegistrySimple* registry) {
++  // Pearmium: Trivalent disables the disk cache by defaulting its directory to
++  // a path nothing can be created under. On Windows "/dev/null" would mean
++  // \dev\null on the current drive, an ordinary creatable directory, so the
++  // cache would silently come back. NUL is the Windows equivalent.
++#if BUILDFLAG(IS_WIN)
++  registry->RegisterFilePathPref(prefs::kDiskCacheDir,
++                                 base::FilePath(FILE_PATH_LITERAL("NUL")));
++#else
+   registry->RegisterFilePathPref(prefs::kDiskCacheDir, base::FilePath("/dev/null"));
++#endif
+   registry->RegisterIntegerPref(prefs::kDiskCacheSize, 0);
+   registry->RegisterStringPref(prefs::kIsolateOrigins, std::string());
+   registry->RegisterBooleanPref(prefs::kSitePerProcess, false);
+--- a/chrome/browser/prefs/incognito_mode_prefs.cc
++++ b/chrome/browser/prefs/incognito_mode_prefs.cc
+@@ -211,7 +211,7 @@
+   bool incognito_launch = pref_service->GetBoolean(prefs::kIncognitoLaunch) &&
+          (pref_service->GetBoolean(prefs::kIncognitoStartup) ||
+          StartupTabProviderImpl().
+-             HasCommandLineTabs(command_line, base::FilePath("")) ==
++             HasCommandLineTabs(command_line, base::FilePath()) ==
+                  CommandLineTabsPresent::kYes) &&
+          (!for_subsequent_browsers || browser_defaults::
+             kAlwaysOpenIncognitoBrowserIfStartedWithIncognitoSwitch) &&

@@ -1,0 +1,16 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -230,8 +230,13 @@
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kDisableExtensions] =
+       settings_api::PrefType::kBoolean;
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
++  // Upstream gates this pref on WIN||LINUX (chrome/common/pref_names.h).
++  // Trivalent's ui/add-new-prefs.patch references it unguarded, which is fine
++  // for them because they only ever build for Linux. On macOS it does not exist.
+   (*s_allowlist)[::prefs::kNetworkServiceSandboxEnabled] =
+       settings_api::PrefType::kBoolean;
++#endif
+   (*s_allowlist)[::prefs::kIncognitoLaunch] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kIncognitoStartup] =

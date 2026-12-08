@@ -1,0 +1,37 @@
+--- a/extensions/browser/manifest_v2_handler.cc
++++ b/extensions/browser/manifest_v2_handler.cc
+@@ -108,13 +108,33 @@
+ }
+ 
+ // Returns true if legacy extensions should be disabled.
++//
++// Pearmium: Manifest V2 stays supported. Upstream hard-codes `true` here, and
++// this single function is the ONLY runtime gate -- all five call sites in this
++// file funnel through it, and chrome/browser/extensions/
++// standard_management_policy_provider.cc reaches MV2 solely via
++// ManifestV2Handler::ShouldBlockExtensionEnable(), which checks it too.
++//
++// Nothing else has to change: extensions/common/extension.cc still defines
++// kMinimumSupportedManifestVersion = 2, so an MV2 extension already PARSES in
++// 153 and merely earns a deprecation warning. The deprecation is enforcement,
++// not removal.
++//
++// Returning false here also un-disables extensions Chrome previously
++// soft-disabled, because CheckDisabledExtensions() calls
++// RemoveDisableReasonAndMaybeEnable() on that path.
++//
++// The g_allow_mv2_for_testing branch is deliberately LEFT IN PLACE. Deleting it
++// would leave that global written by ScopedTestMV2Enabler but never read, which
++// risks -Wunused-but-set-variable. Keeping it costs one dead branch and keeps
++// the diff to a single semantic line.
+ bool ShouldDisableLegacyExtensions() {
+   if (g_allow_mv2_for_testing) {
+     // We allow legacy MV2 extensions for testing purposes.
+     return false;
+   }
+ 
+-  return true;
++  return false;
+ }
+ 
+ }  // namespace
