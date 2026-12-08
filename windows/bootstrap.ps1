@@ -27,8 +27,8 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  # x64 builds run on ARM64 Windows under emulation; prefer a native build if
-  # one is ever published.
+  # x64 builds run on ARM64 Windows under emulation; prefer the native arm64
+  # build when published, and fall back to x64.
   $cpu = 'x64'
   if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
     try { [void](Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$PEAR_BASEURL/win/arm64/manifest.json"); $cpu = 'arm64' } catch { }

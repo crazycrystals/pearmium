@@ -80,8 +80,10 @@ if x64_zip:
     mac_lines.append(redirect_block("/latest/Pearmium-x64.app.zip", f"/x64/{x64_zip}"))
 
 win_lines = ["# Managed by 18-setup-nginx.sh (--update-redirects). Do not edit by hand.\n"]
+win_zips = {}
 for cpu in ("x64", "arm64"):
     wzip = load_win_zip(os.path.join(dist_win, cpu, "manifest.json"), os.path.join(dist_win, cpu))
+    win_zips[cpu] = wzip
     if wzip:
         win_lines.append(redirect_block(f"/win/Pearmium-win-{cpu}.zip", f"/win/{cpu}/{wzip}"))
         win_lines.append(redirect_block(f"/win/{cpu}/Pearmium-win-{cpu}.zip", f"/win/{cpu}/{wzip}"))
@@ -93,7 +95,10 @@ for path, lines in ((out_mac, mac_lines), (out_win, win_lines)):
     os.replace(tmp, path)
     os.chmod(path, 0o644)
 
-print(f"  redirects: mac_arm64={arm_zip or 'none'} mac_x64={x64_zip or 'none'}")
+print(
+    f"  redirects: mac_arm64={arm_zip or 'none'} mac_x64={x64_zip or 'none'} "
+    f"win_x64={win_zips['x64'] or 'none'} win_arm64={win_zips['arm64'] or 'none'}"
+)
 PEARPY
 }
 
@@ -319,11 +324,18 @@ if [ -n "$art_x64" ]; then
   code=$(curl -s -o /dev/null -w '%{http_code}' -r 0-1023 "http://127.0.0.1/x64/$art_x64" || echo ERR)
   printf "  %-24s -> %s (ranged probe x64)\n" "artifact-x64" "$code"
 fi
-for path in /win/x64/manifest.json /win/install.ps1 /win/PearmiumSetup.exe /win/Pearmium-win-x64.zip /win/ /win/x64/; do
+for path in /win/x64/manifest.json /win/arm64/manifest.json /win/install.ps1 /win/PearmiumSetup.exe /win/Pearmium-win-x64.zip /win/Pearmium-win-arm64.zip /win/ /win/x64/ /win/arm64/; do
   code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1$path" || echo ERR)
   printf "  %-24s -> %s\n" "$path" "$code"
 done
-echo "  expect: 200 200 [200] 200 [200] 404 [302] [302/404] 206 [206], then 200 200 200 [302] 404 404"
+for cpu in x64 arm64; do
+  art_win=$(python3 -c "import json;print(json.load(open('$PEAR_DIST_WIN/$cpu/manifest.json'))['filename'])" 2>/dev/null || echo '')
+  if [ -n "$art_win" ]; then
+    code=$(curl -s -o /dev/null -w '%{http_code}' -r 0-1023 "http://127.0.0.1/win/$cpu/$art_win" || echo ERR)
+    printf "  %-24s -> %s (ranged probe win-%s)\n" "artifact-win-$cpu" "$code" "$cpu"
+  fi
+done
+echo "  expect: 200 200 [200] 200 [200] 404 [302] [302/404] 206 [206], then 200 [200] 200 200 [302] [302] 404 404 404 [206] [206]"
 echo
 echo "=== NGINX SETUP COMPLETE ==="
 echo "  point $PEAR_SERVER_NAME at this box, terminate TLS in front of it,"
