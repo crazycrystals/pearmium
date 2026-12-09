@@ -1,60 +1,49 @@
-# Upstream Trivalent patch inventory (policy exclusions live in 04-apply-patches.sh).
-# Order matches copr_script.sh: vanadium first, then trivalent, sorted by basename.
-#
-# Regenerate after classifying changes:
-#   ssh $PEAR_BOX 'bash /root/pearbuild/04-apply-patches.sh --list' > patches/trivalent-known-patches.txt
-#
-# snapshot taken against Trivalent tag 158.0.8127.107-449040-x86_64 @ 803798c
-# total: 123 (47 vanadium + 76 trivalent)
-#
-# Changes from 158.0.8127.88 (124 patches):
-#   REMOVED trivalent default-disable-3d-apis.patch (upstream PR #996: enable WebGL by default for Cloudflare CAPTCHAs; disable_3d_apis toggle and disable-webgpu.patch remain)
-#
-vanadium 0075-disable-navigation-error-correction-by-default.patch
-vanadium 0077-disable-network-prediction-by-default.patch
-vanadium 0079-disable-hyperlink-auditing-by-default.patch
-vanadium 0080-disable-showing-popular-sites-by-default.patch
-vanadium 0081-disable-article-suggestions-feature-by-default.patch
-vanadium 0082-disable-content-feed-suggestions-by-default.patch
-vanadium 0083-disable-sensors-access-by-default.patch
-vanadium 0085-disable-third-party-cookies-by-default.patch
-vanadium 0086-disable-background-sync-by-default.patch
-vanadium 0087-disable-payment-support-by-default.patch
-vanadium 0088-disable-media-router-media-remoting-by-default.patch
-vanadium 0089-disable-media-router-by-default.patch
-vanadium 0091-disable-browser-sign-in-feature-by-default.patch
-vanadium 0092-disable-safe-browsing-reporting-opt-in-by-default.patch
-vanadium 0093-disable-unused-safe-browsing-option-by-default.patch
-vanadium 0094-disable-media-DRM-preprovisioning-by-default.patch
-vanadium 0095-disable-autofill-server-communication-by-default.patch
-vanadium 0096-disable-component-updater-pings-by-default.patch
-vanadium 0098-disable-trivial-subdomain-hiding.patch
-vanadium 0101-disable-GaiaAuthFetcher-code-due-to-upstream-bug.patch
-vanadium 0103-Disable-newer-privacy-sandbox-features-by-default.patch
-vanadium 0107-mark-non-secure-origins-as-dangerous.patch
-vanadium 0109-stub-out-the-battery-status-API.patch
-vanadium 0112-disable-trials-of-privacy-aware-analytics-advertisin.patch
-vanadium 0114-disable-appending-variations-header.patch
-vanadium 0115-Disable-detailed-language-settings-by-default.patch
-vanadium 0116-disable-fetching-optimization-guides-by-default.patch
-vanadium 0118-disable-fetching-optimization-hints-by-default.patch
-vanadium 0119-disable-more-optimization-guides-features-by-default.patch
-vanadium 0126-require-HTTPS-for-component-updates.patch
-vanadium 0129-enable-split-cache-by-default.patch
-vanadium 0130-enable-partitioning-connections-by-default.patch
-vanadium 0131-enable-dubious-Do-Not-Track-feature-by-default.patch
-vanadium 0133-Enable-strict-origin-isolation-by-default.patch
-vanadium 0134-Enable-reduce-accept-language-header-by-default.patch
-vanadium 0135-use-Google-Chrome-branding-for-client-hints.patch
-vanadium 0167-Derive-high-entropy-client-hints-with-reduced-user-a.patch
-vanadium 0172-Use-local-list-of-supported-languages-for-Language-s.patch
-vanadium 0204-enable-subresource-filter-on-all-sites.patch
+vanadium 0076-disable-navigation-error-correction-by-default.patch
+vanadium 0078-disable-network-prediction-by-default.patch
+vanadium 0080-disable-hyperlink-auditing-by-default.patch
+vanadium 0081-disable-showing-popular-sites-by-default.patch
+vanadium 0082-disable-article-suggestions-feature-by-default.patch
+vanadium 0083-disable-content-feed-suggestions-by-default.patch
+vanadium 0084-disable-sensors-access-by-default.patch
+vanadium 0086-disable-third-party-cookies-by-default.patch
+vanadium 0087-disable-background-sync-by-default.patch
+vanadium 0088-disable-payment-support-by-default.patch
+vanadium 0089-disable-media-router-media-remoting-by-default.patch
+vanadium 0090-disable-media-router-by-default.patch
+vanadium 0092-disable-browser-sign-in-feature-by-default.patch
+vanadium 0093-disable-safe-browsing-reporting-opt-in-by-default.patch
+vanadium 0094-disable-unused-safe-browsing-option-by-default.patch
+vanadium 0095-disable-media-DRM-preprovisioning-by-default.patch
+vanadium 0096-disable-autofill-server-communication-by-default.patch
+vanadium 0097-disable-component-updater-pings-by-default.patch
+vanadium 0099-disable-trivial-subdomain-hiding.patch
+vanadium 0102-disable-GaiaAuthFetcher-code-due-to-upstream-bug.patch
+vanadium 0104-Disable-newer-privacy-sandbox-features-by-default.patch
+vanadium 0108-mark-non-secure-origins-as-dangerous.patch
+vanadium 0110-stub-out-the-battery-status-API.patch
+vanadium 0113-disable-trials-of-privacy-aware-analytics-advertisin.patch
+vanadium 0115-disable-appending-variations-header.patch
+vanadium 0116-Disable-detailed-language-settings-by-default.patch
+vanadium 0117-disable-fetching-optimization-guides-by-default.patch
+vanadium 0119-disable-fetching-optimization-hints-by-default.patch
+vanadium 0120-disable-more-optimization-guides-features-by-default.patch
+vanadium 0127-require-HTTPS-for-component-updates.patch
+vanadium 0130-enable-split-cache-by-default.patch
+vanadium 0131-enable-partitioning-connections-by-default.patch
+vanadium 0132-enable-dubious-Do-Not-Track-feature-by-default.patch
+vanadium 0134-Enable-strict-origin-isolation-by-default.patch
+vanadium 0135-Enable-reduce-accept-language-header-by-default.patch
+vanadium 0136-use-Google-Chrome-branding-for-client-hints.patch
+vanadium 0168-Derive-high-entropy-client-hints-with-reduced-user-a.patch
+vanadium 0173-Use-local-list-of-supported-languages-for-Language-s.patch
+vanadium 0205-enable-subresource-filter-on-all-sites.patch
 vanadium 0233-Support-restriction-of-dynamic-code.patch
 vanadium 0238-Enable-HSTS-upgrades-for-top-level-navigation-only-b.patch
 vanadium 0247-Further-disable-password-leak-detection-checks.patch
 vanadium 0248-enable-certificate-transparency-feature-by-default-f.patch
 vanadium 0249-enable-more-Local-Network-Access-coverage-checks-by-.patch
 vanadium 0251-Enable-origin-keyed-process-isolation-by-default.patch
+vanadium 0313-Cap-navigator.languages-at-the-MaxAcceptLanguage-set.patch
 vanadium modified-Restriction-of-dynamic-code-execution-via-seccomp-bp.patch
 vanadium modified-block-playing-protected-media-by-default.patch
 trivalent add-cross-origin-referrer-clearing-feature.patch
@@ -109,6 +98,7 @@ trivalent extension-access-hardening.patch
 trivalent fix-singleton-hostname.patch
 trivalent force-disable-safe-browsing.patch
 trivalent force-third-party-ntp.patch
+trivalent hide-enterprise-release-notes.patch
 trivalent hide-privacy-intrusive-prefs.patch
 trivalent hide-ui-popup-text.patch
 trivalent hide-useless-prefs.patch
@@ -131,5 +121,3 @@ trivalent trivalent-etc-dir.patch
 trivalent trivalent-faq-page.patch
 trivalent trivalent-help-url.patch
 trivalent use-cwd-for-gclient-path.patch
-trivalent v8-wasm-interpreter-fix-build-after-SharedFunctionInfo-flags-move.patch
-trivalent v8-wasm-interpreter-fix-build-after-TrustedCast-raw-hardening.patch
