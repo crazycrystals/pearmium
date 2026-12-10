@@ -160,6 +160,14 @@ while read -r pear_group pear_base; do
     pear_fail=$((pear_fail+1)); pear_failed_list="$pear_failed_list $pear_base(missing)"
     continue
   fi
+  if [ "$pear_base" = "0313-Cap-navigator.languages-at-the-MaxAcceptLanguage-set.patch" ] \
+     && [ ! -f "$PEAR_SRC/third_party/blink/tools/blinkpy/presubmit/audit_non_blink_usage.py" ]; then
+    pear_tmp=$(mktemp /tmp/pear-patch.XXXXXX)
+    awk '/^diff --git a\/third_party\/blink\/tools\//{skip=1} skip && /^diff --git / && !/^diff --git a\/third_party\/blink\/tools\//{skip=0} !skip' "$pear_path" > "$pear_tmp"
+    apply_pear_patch "$pear_tmp"
+    rm -f "$pear_tmp"
+    continue
+  fi
   apply_pear_patch "$pear_path"
 done <<< "$pear_have"
 
