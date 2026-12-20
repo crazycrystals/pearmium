@@ -67,10 +67,15 @@ function Pear-Register {
   if (-not (Test-Path -LiteralPath "$c\shell\open\command")) { New-Item -Path "$c\shell\open\command" -Force | Out-Null }
   Set-ItemProperty -LiteralPath $c -Name '(default)' -Value 'URL:Pearmium Updater'
   Set-ItemProperty -LiteralPath $c -Name 'URL Protocol' -Value ''
-  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $launch = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-launch.exe'
   $me = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-notify.ps1'
-  Set-ItemProperty -LiteralPath "$c\shell\open\command" -Name '(default)' `
-    -Value ('"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" -Action "%1"' -f $ps, $me)
+  if (Test-Path -LiteralPath $launch) {
+    $cmd = '"{0}" "%1"' -f $launch
+  } else {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $cmd = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" -Action "%1"' -f $ps, $me
+  }
+  Set-ItemProperty -LiteralPath "$c\shell\open\command" -Name '(default)' -Value $cmd
 }
 
 # ------------------------------------------------------------------ toasts
@@ -171,6 +176,33 @@ function Pear-Browser {
     })
 }
 
+function Pear-DrainUpdaterLog([long]$offset) {
+  if (-not (Test-Path -LiteralPath $PEAR_SYSLOG)) { return $offset }
+  try {
+    $len = (Get-Item -LiteralPath $PEAR_SYSLOG).Length
+    if ($len -lt $offset) { $offset = 0L }
+    if ($len -le $offset) { return $offset }
+    $fs = [IO.File]::Open($PEAR_SYSLOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+      [void]$fs.Seek($offset, [IO.SeekOrigin]::Begin)
+      $bytes = New-Object byte[] ([int]($len - $offset))
+      $read = $fs.Read($bytes, 0, $bytes.Length)
+      if ($read -le 0) { return $offset }
+      $txt = [Text.Encoding]::ASCII.GetString($bytes, 0, $read)
+      $lastNl = $txt.LastIndexOf("`n")
+      if ($lastNl -lt 0) { return $offset }
+      $chunk = $txt.Substring(0, $lastNl + 1)
+      foreach ($ln in ($chunk -split "`r?`n")) {
+        if ($ln) { Write-Host ('  ' + $ln) }
+      }
+      return ($offset + [long]$lastNl + 1L)
+    } finally {
+      $fs.Dispose()
+    }
+  } catch { }
+  return $offset
+}
+
 function Pear-Restart([string]$nonce) {
   $want = Pear-Get 'restart-nonce'
   if (-not $want -or $nonce -ne $want) { return }   # not from our notification
@@ -179,46 +211,108 @@ function Pear-Restart([string]$nonce) {
   $staged = [string](Pear-S $s 'staged')
   if ((Pear-S $s 'state') -ne 'update-ready' -or -not $staged) { return }
 
+  # Hand off to a visible console window so the user sees live updater progress and logs.
+  $uiToken = -join ((1..16) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+  Pear-Set 'ui-token' $uiToken
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  Start-Process -FilePath $ps -WindowStyle Normal -ArgumentList @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-Action', ('install-ui:' + $uiToken)
+  ) | Out-Null
+}
+
+function Pear-InstallUi([string]$uiToken) {
+  $want = Pear-Get 'ui-token'
+  if (-not $want -or $uiToken -ne $want) { return }
+  Pear-Set 'ui-token' ''
+  $s = Pear-ReadState
+  $staged = [string](Pear-S $s 'staged')
+  if ((Pear-S $s 'state') -ne 'update-ready' -or -not $staged) { return }
+
+  try { $Host.UI.RawUI.WindowTitle = "Pearmium Updater - Installing $staged" } catch { }
+  Write-Host "============================================================"
+  Write-Host "Pearmium Updater: installing version $staged"
+  Write-Host "============================================================"
+
   # 1. Close politely via WM_CLOSE (never /F) so profile/downloads flush cleanly.
+  Write-Host '[1/3] Closing Pearmium cleanly...'
   $main = @(Pear-Browser | Where-Object { $_.CommandLine -notmatch '--type=' })
   foreach ($m in $main) { & taskkill.exe /PID $m.ProcessId | Out-Null }
   $deadline = (Get-Date).AddSeconds(90)
-  while (@(Pear-Browser).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+  $announcedSlow = $false
+  while (@(Pear-Browser).Count -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 1
+    if (-not $announcedSlow -and $deadline.AddSeconds(-82) -lt (Get-Date)) {
+      Write-Host '  Waiting for Pearmium windows/background processes to exit...'
+      $announcedSlow = $true
+    }
+  }
   if (@(Pear-Browser).Count -gt 0) {
+    Write-Host '  Pearmium is still open (open dialog or background app). Close it to proceed...'
     Pear-Toast 'Quit Pearmium to finish updating' 'Pearmium did not close (an open dialog, or it keeps running in the background). The update installs as soon as it is closed.' 'update'
     $deadline = (Get-Date).AddMinutes(10)
     while (@(Pear-Browser).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-    if (@(Pear-Browser).Count -gt 0) { return }
+    if (@(Pear-Browser).Count -gt 0) {
+      Write-Host '[FAILED] Timed out waiting for Pearmium to close.'
+      if ([Environment]::UserInteractive) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
+      return
+    }
   }
 
-  # 2. Ask the SYSTEM task to install. The task grants Authenticated Users
-  #    read+execute, so a user can START it; what it runs is fixed.
+  # 2. Ask the SYSTEM task to install and stream updater.log in real time.
+  $logOffset = 0L
+  if (Test-Path -LiteralPath $PEAR_SYSLOG) { $logOffset = (Get-Item -LiteralPath $PEAR_SYSLOG).Length }
   $before = Pear-S (Pear-ReadState) 'updated_at'
+  Write-Host '[2/3] Starting SYSTEM updater task and streaming updater.log...'
   try { Start-ScheduledTask -TaskPath $PEAR_TASK_PATH -TaskName $PEAR_TASK } catch {
+    Write-Host "[FAILED] Could not start updater task: $($_.Exception.Message)"
     Pear-Toast 'Pearmium could not start its updater' $_.Exception.Message 'problem'
+    if ([Environment]::UserInteractive) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
+    return
   }
   $deadline = (Get-Date).AddMinutes(15)
+  $lastPoke = Get-Date
   $s = Pear-ReadState
   while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 2
+    Start-Sleep -Milliseconds 300
+    $logOffset = Pear-DrainUpdaterLog $logOffset
     $s = Pear-ReadState
     if ((Pear-S $s 'updated_at') -ne $before -and (Pear-S $s 'state') -ne 'update-ready') { break }
+    if (((Get-Date) - $lastPoke).TotalSeconds -ge 5 -and (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+      $lastPoke = Get-Date
+      try {
+        $t = Get-ScheduledTask -TaskPath $PEAR_TASK_PATH -TaskName $PEAR_TASK -ErrorAction SilentlyContinue
+        if ($t -and $t.State -ne 'Running' -and (Pear-S $s 'state') -eq 'update-ready') {
+          Write-Host '  Starting Pearmium Updater task...'
+          Start-ScheduledTask -TaskPath $PEAR_TASK_PATH -TaskName $PEAR_TASK
+        }
+      } catch { }
+    }
   }
+  $logOffset = Pear-DrainUpdaterLog $logOffset
 
   # 3. Always reopen Pearmium after shutdown even if the update failed.
+  Write-Host '[3/3] Relaunching Pearmium...'
   if (Test-Path -LiteralPath $PEAR_EXE) { Start-Process -FilePath $PEAR_EXE -ArgumentList '--restore-last-session' }
   if ((Pear-S $s 'state') -eq 'installed') {
-    Pear-Set 'last-installed' ("{0}`t{1}" -f (Pear-S $s 'installed'), (Pear-Epoch))
-    Pear-Toast "Pearmium updated to $(Pear-S $s 'installed')" 'You are on the latest version.' 'update'
+    $v = Pear-S $s 'installed'
+    Write-Host "[OK] Pearmium updated to $v."
+    Pear-Set 'last-installed' ("{0}`t{1}" -f $v, (Pear-Epoch))
+    Pear-Toast "Pearmium updated to $v" 'You are on the latest version.' 'update'
+    Start-Sleep -Seconds 2
   } else {
     $f = Pear-S $s 'failure'
     $why = if ($f) { [string]$f.reason } elseif (Pear-S $s 'last_error') { [string](Pear-S $s 'last_error') } else { 'the updater did not finish in time' }
+    Write-Host "[FAILED] Restarted without updating: $why"
+    Write-Host "Log file: $PEAR_SYSLOG"
     Pear-Toast 'Pearmium restarted without updating' ("The update did not install: {0}" -f $why) 'update'
+    if ([Environment]::UserInteractive) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
   }
 }
 
 if ($Action -match '^pearmium-update:restart\?n=([0-9a-f]{32})/?$') {
   Pear-Restart $Matches[1]
+} elseif ($Action -match '^install-ui:([0-9a-f]{32})$') {
+  Pear-InstallUi $Matches[1]
 } elseif ($Action -eq 'check') {
   Pear-Check
 }

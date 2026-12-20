@@ -1,0 +1,519 @@
+Pearmium: Enable Windows Isolated Browser with token ACL lock and sanitized env.
+
+OURS. Applied AFTER Trivalent's patches.
+- Enables features::kIsolatedProcess by default and honors HKLM
+  SOFTWARE\Policies\Chromium\ProcessIsolationEnabled = 1 directly at early
+  Stub startup (so HKCU\Software\Chromium\IsolationState cannot disable it
+  and isolation activates on the very first launch).
+- Implements open-source CreateIsolationPrimaryToken and
+  LockIsolatedProcessPostLaunch under !BUILDFLAG(GOOGLE_CHROME_BRANDING) in
+  elevation_service: attaches a non-inheritable random
+  CHROMIUM://ISOLATION token attribute (using SeTcbPrivilege), locks the
+  primary token DefaultDacl + launched Process, Initial Thread, and Process
+  Token DACLs with a conditional ACE requiring CHROMIUM://ISOLATION (and
+  OWNER_RIGHTS = READ_CONTROL) so same-user unisolated processes only obtain
+  PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE and
+  TOKEN_QUERY | READ_CONTROL.
+- Sanitizes the environment block passed from LocalSystem CreateEnvironmentBlock
+  to an allowlist with canonical OS Path/SystemRoot/ProgramFiles values.
+
+diff --git a/chrome/browser/browser_features.cc b/chrome/browser/browser_features.cc
+--- a/chrome/browser/browser_features.cc
++++ b/chrome/browser/browser_features.cc
+@@ -170,7 +170,7 @@
+ 
+ // When enabled, the browser will run with isolation enabled on the next
+ // restart.
+-BASE_FEATURE(kIsolatedProcess, base::FEATURE_DISABLED_BY_DEFAULT);
++BASE_FEATURE(kIsolatedProcess, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ // The Chrome DLL can be pre-read with ::PrefetchVirtualMemory() from the
+ // browser or a child process. Pre-reading is supposed to bring the whole DLL in
+diff --git a/chrome/browser/win/isolated_browser/isolated_browser_support.cc b/chrome/browser/win/isolated_browser/isolated_browser_support.cc
+--- a/chrome/browser/win/isolated_browser/isolated_browser_support.cc
++++ b/chrome/browser/win/isolated_browser/isolated_browser_support.cc
+@@ -35,6 +35,7 @@
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/elevation_service/elevation_service_idl.h"
+ #include "chrome/elevation_service/elevator.h"
++#include "chrome/install_static/install_details.h"
+ #include "chrome/install_static/install_util.h"
+ #include "chrome/installer/util/isolation_support.h"
+ #include "components/keep_alive_registry/keep_alive_registry.h"
+@@ -373,6 +374,22 @@
+     }
+   }
+ 
++  // Honor machine-level policy at early Stub startup so HKCU IsolationState
++  // tampering cannot force an unisolated fallback.
++  std::wstring policies_path = L"SOFTWARE\\Policies\\";
++  install_static::AppendChromeInstallSubDirectory(
++      install_static::InstallDetails::Get().mode(),
++      /*include_suffix=*/false, &policies_path);
++  base::win::RegKey hklm_policy;
++  DWORD policy_value = 0;
++  if (hklm_policy.Open(HKEY_LOCAL_MACHINE, policies_path.c_str(),
++                       KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      hklm_policy.ReadValueDW(L"ProcessIsolationEnabled", &policy_value) ==
++          ERROR_SUCCESS &&
++      policy_value == 1) {
++    return true;
++  }
++
+   auto regkey = GetIsolatedBrowserRegistryKey(KEY_READ);
+   if (!regkey.has_value()) {
+     return false;
+diff --git a/chrome/elevation_service/elevation_service_test_child.cc b/chrome/elevation_service/elevation_service_test_child.cc
+--- a/chrome/elevation_service/elevation_service_test_child.cc
++++ b/chrome/elevation_service/elevation_service_test_child.cc
+@@ -29,11 +29,7 @@
+   auto sa = process_token->GetSecurityAttribute(
+       installer::GetIsolationAttributeName());
+ 
+-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   const bool expect_sa = true;
+-#else
+-  const bool expect_sa = false;
+-#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   if (sa.has_value() != expect_sa) {
+     return -2;
+   }
+diff --git a/chrome/elevation_service/elevation_service_unittest.cc b/chrome/elevation_service/elevation_service_unittest.cc
+--- a/chrome/elevation_service/elevation_service_unittest.cc
++++ b/chrome/elevation_service/elevation_service_unittest.cc
+@@ -45,11 +45,7 @@
+   return path.AppendASCII("elevated_recovery_unittest").AppendASCII(file);
+ }
+ 
+-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ inline constexpr bool kExpectFullIsolation = true;
+-#else
+-inline constexpr bool kExpectFullIsolation = false;
+-#endif
+ 
+ // Relaunches the test process de-elevated; using the multi-process test
+ // facilitied to run the named function.
+diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -9,8 +9,13 @@
+ #include <stdint.h>
+ #include <userenv.h>
+ 
++#include <algorithm>
++#include <array>
++#include <map>
+ #include <string>
++#include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/command_line.h"
+ #include "base/compiler_specific.h"
+@@ -18,23 +23,33 @@
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/numerics/byte_conversions.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/path_service.h"
+ #include "base/process/process.h"
++#include "base/rand_util.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/synchronization/lock.h"
++#include "base/types/expected.h"
+ #include "base/version_info/version_info.h"
++#include "base/win/access_control_list.h"
+ #include "base/win/access_token.h"
+ #include "base/win/scoped_localalloc.h"
+ #include "base/win/scoped_process_information.h"
++#include "base/win/security_descriptor.h"
++#include "base/win/sid.h"
+ #include "base/win/startup_information.h"
+ #include "base/win/windows_handle_util.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/elevation_service/caller_validation.h"
+ #include "chrome/elevation_service/elevated_recovery_impl.h"
+ #include "chrome/install_static/install_util.h"
++#include "chrome/installer/util/isolation_support.h"
+ #include "chrome/installer/util/util_constants.h"
+ #include "chrome/windows_services/service_program/get_calling_process.h"
+ #include "chrome/windows_services/service_program/scoped_client_impersonation.h"
+@@ -56,6 +71,312 @@
+       internal::ExtractProtectionLevel(protection_level));
+ }
+ 
++struct CaseInsensitiveEnvLess {
++  bool operator()(std::wstring_view a, std::wstring_view b) const {
++    return ::CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
++                                  b.data(), static_cast<int>(b.size()),
++                                  /*bIgnoreCase=*/TRUE) == CSTR_LESS_THAN;
++  }
++};
++
++bool IsAllowedUserEnvVar(std::wstring_view name) {
++  static constexpr auto kAllowedVars = std::to_array<std::wstring_view>({
++      L"ALLUSERSPROFILE",
++      L"APPDATA",
++      L"CommonProgramFiles",
++      L"CommonProgramFiles(x86)",
++      L"CommonProgramW6432",
++      L"COMPUTERNAME",
++      L"HOMEDRIVE",
++      L"HOMEPATH",
++      L"LOCALAPPDATA",
++      L"LOGONSERVER",
++      L"NUMBER_OF_PROCESSORS",
++      L"OneDrive",
++      L"OS",
++      L"PATHEXT",
++      L"PROCESSOR_ARCHITECTURE",
++      L"PROCESSOR_IDENTIFIER",
++      L"PROCESSOR_LEVEL",
++      L"PROCESSOR_REVISION",
++      L"ProgramData",
++      L"ProgramFiles",
++      L"ProgramFiles(x86)",
++      L"ProgramW6432",
++      L"PUBLIC",
++      L"SESSIONNAME",
++      L"TEMP",
++      L"TMP",
++      L"USERDNSDOMAIN",
++      L"USERDOMAIN",
++      L"USERDOMAIN_ROAMINGPROFILE",
++      L"USERNAME",
++      L"USERPROFILE",
++  });
++  return std::ranges::any_of(kAllowedVars, [name](std::wstring_view allowed) {
++    return ::CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
++                                  allowed.data(),
++                                  static_cast<int>(allowed.size()),
++                                  /*bIgnoreCase=*/TRUE) == CSTR_EQUAL;
++  });
++}
++
++void OverrideFromServiceEnv(
++    const wchar_t* var_name,
++    std::map<std::wstring, std::wstring, CaseInsensitiveEnvLess>& env_map) {
++  DWORD needed = ::GetEnvironmentVariableW(var_name, nullptr, 0);
++  if (needed <= 1) {
++    return;
++  }
++  std::wstring value(needed, L'\0');
++  DWORD got = ::GetEnvironmentVariableW(var_name, value.data(), needed);
++  if (got == 0 || got >= needed) {
++    return;
++  }
++  value.resize(got);
++  env_map.insert_or_assign(std::wstring(var_name), std::move(value));
++}
++
++std::optional<std::vector<wchar_t>> BuildSanitizedEnvironmentBlock(
++    LPVOID raw_env) {
++  if (!raw_env) {
++    return std::nullopt;
++  }
++  std::map<std::wstring, std::wstring, CaseInsensitiveEnvLess> env_map;
++  const wchar_t* cursor = static_cast<const wchar_t*>(raw_env);
++  while (*cursor != L'\0') {
++    std::wstring_view entry(cursor);
++    UNSAFE_TODO(cursor += entry.size() + 1);
++    const size_t eq = entry.find(L'=');
++    if (eq == 0 || eq == std::wstring_view::npos) {
++      continue;
++    }
++    const std::wstring_view key = entry.substr(0, eq);
++    const std::wstring_view val = entry.substr(eq + 1);
++    if (IsAllowedUserEnvVar(key)) {
++      env_map.insert_or_assign(std::wstring(key), std::wstring(val));
++    }
++  }
++
++  // Enforce machine-wide values from the service environment and OS APIs so
++  // HKCU\Environment cannot inject PATH or system directories.
++  static constexpr auto kMachineVars = std::to_array<const wchar_t*>({
++      L"ALLUSERSPROFILE",
++      L"CommonProgramFiles",
++      L"CommonProgramFiles(x86)",
++      L"CommonProgramW6432",
++      L"NUMBER_OF_PROCESSORS",
++      L"OS",
++      L"PATHEXT",
++      L"PROCESSOR_ARCHITECTURE",
++      L"PROCESSOR_IDENTIFIER",
++      L"PROCESSOR_LEVEL",
++      L"PROCESSOR_REVISION",
++      L"ProgramData",
++      L"ProgramFiles",
++      L"ProgramFiles(x86)",
++      L"ProgramW6432",
++  });
++  for (const wchar_t* var : kMachineVars) {
++    OverrideFromServiceEnv(var, env_map);
++  }
++
++  std::wstring sys_win_dir(MAX_PATH, L'\0');
++  UINT len = ::GetSystemWindowsDirectoryW(
++      sys_win_dir.data(), static_cast<UINT>(sys_win_dir.size()));
++  if (len == 0) {
++    return std::nullopt;
++  }
++  if (len >= sys_win_dir.size()) {
++    sys_win_dir.resize(len);
++    len = ::GetSystemWindowsDirectoryW(sys_win_dir.data(),
++                                       static_cast<UINT>(sys_win_dir.size()));
++    if (len == 0 || len >= sys_win_dir.size()) {
++      return std::nullopt;
++    }
++  }
++  sys_win_dir.resize(len);
++
++  env_map.insert_or_assign(L"SystemRoot", sys_win_dir);
++  env_map.insert_or_assign(L"windir", sys_win_dir);
++  if (sys_win_dir.size() >= 2 && sys_win_dir[1] == L':') {
++    env_map.insert_or_assign(L"SystemDrive", sys_win_dir.substr(0, 2));
++  }
++  env_map.insert_or_assign(L"ComSpec",
++                           base::StrCat({sys_win_dir, L"\\System32\\cmd.exe"}));
++  env_map.insert_or_assign(
++      L"Path", base::StrCat({sys_win_dir, L"\\system32;", sys_win_dir, L";",
++                             sys_win_dir, L"\\System32\\Wbem;", sys_win_dir,
++                             L"\\System32\\WindowsPowerShell\\v1.0\\"}));
++
++  std::vector<wchar_t> block;
++  for (const auto& [k, v] : env_map) {
++    block.insert(block.end(), k.begin(), k.end());
++    block.push_back(L'=');
++    block.insert(block.end(), v.begin(), v.end());
++    block.push_back(L'\0');
++  }
++  block.push_back(L'\0');
++  return block;
++}
++
++#if !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++bool EnsureTcbPrivilegeEnabled() {
++  static base::NoDestructor<base::Lock> lock;
++  base::AutoLock auto_lock(*lock);
++  std::optional<base::win::AccessToken> process_token =
++      base::win::AccessToken::FromCurrentProcess(
++          /*impersonation=*/false, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY);
++  if (!process_token) {
++    return false;
++  }
++  return process_token->SetPrivilege(SE_TCB_NAME, true).has_value();
++}
++
++std::optional<base::win::AccessControlList> BuildIsolationDacl(
++    const base::win::Sid& user_sid,
++    std::wstring_view cond_expr,
++    DWORD uncond_user_access,
++    DWORD admin_access,
++    DWORD cond_user_access) {
++  base::win::AccessControlList dacl;
++  std::array<base::win::ExplicitAccessEntry, 4> entries = {{
++      {base::win::WellKnownSid::kLocalSystem,
++       base::win::SecurityAccessMode::kGrant, admin_access, 0},
++      {base::win::WellKnownSid::kBuiltinAdministrators,
++       base::win::SecurityAccessMode::kGrant, admin_access, 0},
++      {base::win::WellKnownSid::kCreatorOwnerRights,
++       base::win::SecurityAccessMode::kGrant, READ_CONTROL, 0},
++      {user_sid, base::win::SecurityAccessMode::kGrant, uncond_user_access, 0},
++  }};
++  if (!dacl.SetEntries(entries)) {
++    return std::nullopt;
++  }
++  if (!dacl.AddAccessAllowedConditionalAce(user_sid, /*ace_flags=*/0,
++                                         cond_user_access, cond_expr)) {
++    return std::nullopt;
++  }
++  return dacl;
++}
++
++bool LockKernelObjectDacl(HANDLE handle,
++                          const base::win::Sid& user_sid,
++                          std::wstring_view cond_expr,
++                          DWORD uncond_user_access,
++                          DWORD admin_access,
++                          DWORD cond_user_access) {
++  std::optional<base::win::AccessControlList> dacl = BuildIsolationDacl(
++      user_sid, cond_expr, uncond_user_access, admin_access, cond_user_access);
++  if (!dacl) {
++    return false;
++  }
++  base::win::SecurityDescriptor sd;
++  sd.set_dacl(*dacl);
++  sd.set_dacl_protected(true);
++  return sd.WriteToHandle(handle, base::win::SecurityObjectType::kKernel,
++                          DACL_SECURITY_INFORMATION);
++}
++
++base::expected<base::win::AccessToken, HRESULT> CreateIsolationPrimaryToken(
++    const base::win::AccessToken& impersonation_token) {
++  if (!EnsureTcbPrivilegeEnabled()) {
++    PLOG(ERROR) << "Cannot enable SeTcbPrivilege for process isolation.";
++    return base::unexpected(Elevator::kErrorCouldMutatePrimaryToken);
++  }
++  std::optional<base::win::AccessToken> primary =
++      impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
++  if (!primary) {
++    PLOG(ERROR) << "Cannot duplicate primary token.";
++    return base::unexpected(Elevator::kErrorCouldNotCreatePrimaryToken);
++  }
++
++  std::array<uint8_t, 16> nonce = {};
++  base::RandBytes(nonce);
++  const std::wstring attr_value = base::ASCIIToWide(base::HexEncode(nonce));
++  if (!primary->AddSecurityAttribute(installer::GetIsolationAttributeName(),
++                                     /*inherit=*/false, attr_value)) {
++    PLOG(ERROR) << "Cannot attach isolation security attribute.";
++    return base::unexpected(Elevator::kErrorCouldMutatePrimaryToken);
++  }
++
++  std::optional<base::win::AccessToken::SecurityAttribute> attr =
++      primary->GetSecurityAttribute(installer::GetIsolationAttributeName());
++  if (!attr) {
++    PLOG(ERROR) << "Cannot query attached isolation security attribute.";
++    return base::unexpected(Elevator::kErrorCouldQueryPrimaryToken);
++  }
++
++  std::optional<base::win::AccessControlList> dacl = BuildIsolationDacl(
++      primary->User(), attr->GetConditionalExpression(),
++      /*uncond_user_access=*/GENERIC_EXECUTE,
++      /*admin_access=*/GENERIC_ALL,
++      /*cond_user_access=*/GENERIC_ALL);
++  if (!dacl) {
++    PLOG(ERROR) << "Cannot build default DACL for primary token.";
++    return base::unexpected(Elevator::kErrorCouldCreateAccessControlList);
++  }
++  if (!primary->SetDefaultDacl(*dacl)) {
++    PLOG(ERROR) << "Cannot assign default DACL to primary token.";
++    return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
++  }
++
++  return std::move(*primary);
++}
++
++HRESULT LockIsolatedProcessPostLaunch(
++    const base::win::ScopedProcessInformation& process_info) {
++  std::optional<base::win::AccessToken> process_token =
++      base::win::AccessToken::FromProcess(
++          process_info.process_handle(), /*impersonation=*/false,
++          READ_CONTROL | WRITE_DAC | TOKEN_QUERY);
++  if (!process_token) {
++    PLOG(ERROR) << "Cannot open isolated process token.";
++    return Elevator::kErrorCouldQueryProcessToken;
++  }
++
++  std::optional<base::win::AccessToken::SecurityAttribute> attr =
++      process_token->GetSecurityAttribute(
++          installer::GetIsolationAttributeName());
++  if (!attr) {
++    LOG(ERROR) << "Isolated process token missing security attribute.";
++    return Elevator::kErrorCouldQueryProcessToken;
++  }
++
++  const base::win::Sid user_sid = process_token->User();
++  const std::wstring cond_expr = attr->GetConditionalExpression();
++
++  if (!LockKernelObjectDacl(
++          process_info.process_handle(), user_sid, cond_expr,
++          /*uncond_user_access=*/READ_CONTROL | PROCESS_TERMINATE |
++              PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++          /*admin_access=*/PROCESS_ALL_ACCESS,
++          /*cond_user_access=*/PROCESS_ALL_ACCESS)) {
++    PLOG(ERROR) << "Cannot lock isolated process DACL.";
++    return Elevator::kErrorCouldCreateSecurityDescriptor;
++  }
++
++  if (!LockKernelObjectDacl(
++          process_info.thread_handle(), user_sid, cond_expr,
++          /*uncond_user_access=*/READ_CONTROL | THREAD_TERMINATE |
++              THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++          /*admin_access=*/THREAD_ALL_ACCESS,
++          /*cond_user_access=*/THREAD_ALL_ACCESS)) {
++    PLOG(ERROR) << "Cannot lock isolated initial thread DACL.";
++    return Elevator::kErrorCouldCreateSecurityDescriptor;
++  }
++
++  if (!LockKernelObjectDacl(process_token->get(), user_sid, cond_expr,
++                            /*uncond_user_access=*/READ_CONTROL | TOKEN_QUERY,
++                            /*admin_access=*/TOKEN_ALL_ACCESS,
++                            /*cond_user_access=*/TOKEN_ALL_ACCESS)) {
++    PLOG(ERROR) << "Cannot lock isolated process token DACL.";
++    return Elevator::kErrorCouldWriteTokenDacl;
++  }
++
++  return S_OK;
++}
++#endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++
+ }  // namespace
+ 
+ HRESULT Elevator::RunRecoveryCRXElevated(const wchar_t* crx_path,
+@@ -280,10 +601,15 @@
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   auto primary_token = CreatePrimaryToken(std::move(*impersonation_token));
+ #else
+-  auto primary_token = impersonation_token->DuplicatePrimary(
+-      TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY);
++  base::expected<base::win::AccessToken, HRESULT> primary_token_result =
++      CreateIsolationPrimaryToken(*impersonation_token);
++  if (!primary_token_result.has_value()) {
++    return primary_token_result.error();
++  }
++  std::optional<base::win::AccessToken> primary_token =
++      std::move(*primary_token_result);
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
+   base::win::StartupInformation startup_information;
+   if (!startup_information.InitializeProcThreadAttributeList(
+           /*attribute_count=*/1u)) {
+@@ -337,19 +663,24 @@
+     return kErrorCouldNotObtainUserEnvironment;
+   }
+ 
+-  // TODO(wfh): Sanitize environment especially the PATH.
+   absl::Cleanup destroy_environment = [&env] {
+     ::DestroyEnvironmentBlock(env);
+   };
+ 
++  std::optional<std::vector<wchar_t>> sanitized_env =
++      BuildSanitizedEnvironmentBlock(env);
++  if (!sanitized_env) {
++    return kErrorCouldNotObtainUserEnvironment;
++  }
++
+   PROCESS_INFORMATION temp_process_info = {};
+   if (!::CreateProcessAsUserW(
+           primary_token->get(), std::data(chrome_exe.value()),
+           std::data(writeable_command_line),
+           /*lpProcessAttributes=*/nullptr, /*lpThreadAttributes=*/nullptr,
+           /*bInheritHandles=*/FALSE,
+           /*dwCreationFlags=*/creation_flags,
+-          /*lpEnvironment=*/env,
++          /*lpEnvironment=*/sanitized_env->data(),
+           /*lpCurrentDirectory=*/std::data(chrome_exe.DirName().value()),
+           startup_information.startup_info(), &temp_process_info)) {
+     PLOG(ERROR) << "Cannot create browser process.";
+@@ -377,7 +708,14 @@
+       return post_launch_status;
+     }
+   }
++#else
++  {
++    HRESULT post_launch_status = LockIsolatedProcessPostLaunch(process_info);
++    if (FAILED(post_launch_status)) {
++      return post_launch_status;
++    }
++  }
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
+   if (::ResumeThread(process_info.thread_handle()) == static_cast<DWORD>(-1)) {
+     return kErrorCouldNotResumeThread;

@@ -106,6 +106,8 @@ foreach ($bad in '../evil.dll', 'a/../../evil.dll', 'C:/Windows/evil.dll', '/abs
 }
 Throws 'file sha256 not hex' '*bad sha256*' { Pear-ValidatePayload (Mut { param($x) $x.files.'chrome.exe' = 'zz' }) 'x64' }
 Throws 'chrome.exe missing' '*no chrome.exe*' { Pear-ValidatePayload (Mut { param($x) $x.files.PSObject.Properties.Remove('chrome.exe') }) 'x64' }
+Throws 'elevation_service.exe missing' '*elevation_service.exe*' { Pear-ValidatePayload (Mut { param($x) $x.files.PSObject.Properties.Remove("$($x.version)/elevation_service.exe") }) 'x64' }
+Throws 'pear-launch.exe missing' '*pear-launch.exe*' { Pear-ValidatePayload (Mut { param($x) $x.files.PSObject.Properties.Remove('updater/pear-launch.exe') }) 'x64' }
 # A case-variant duplicate cannot be built as an object (PowerShell properties
 # are case-insensitive), so inject it where an attacker would: the JSON text.
 Throws 'case-duplicate path in the JSON' '*' {
@@ -158,6 +160,101 @@ Ok 'StrictMode 2.0: no unwrapped (Pear-Browser*).Count calls remain in windows/*
   foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1') {
     $txt = Get-Content -LiteralPath (Join-Path $here "..\windows\$f") -Raw
     if ($txt -match '(?<!@)\(Pear-Browser(Processes)?\)\.Count') { throw "$f has unwrapped .Count on function call" }
+  }
+}
+Ok 'windows/*.ps1 are pure ASCII for PowerShell 5.1' {
+  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'bootstrap.ps1') {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $here "..\windows\$f"))
+    foreach ($b in $bytes) {
+      if ($b -ge 128) { throw "$f contains non-ASCII byte $b" }
+    }
+  }
+}
+Write-Host '=== install.ps1 policy helpers ==='
+$instAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path (Join-Path $here '..\windows\install.ps1')), [ref]$tok, [ref]$errs)
+foreach ($fn in $instAst.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+  if ($fn.Name -in @('Pear-NormalizeExtensionIds', 'Pear-BuildExtensionSettingsJson')) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+  }
+}
+Ok 'validates, deduplicates, and lowercases extension IDs' {
+  $got = @(Pear-NormalizeExtensionIds @(' CJPALHDLNBPAFIAMEJDNHCPHJBKEIAGM,nngceckbapebfimnlniiiahkandclblb ', 'cjpalhdlnbpafiamejdnhcphjbkeiagm'))
+  if (@($got).Count -ne 2 -or $got[0] -ne 'cjpalhdlnbpafiamejdnhcphjbkeiagm' -or $got[1] -ne 'nngceckbapebfimnlniiiahkandclblb') {
+    throw "unexpected normalized list: $($got -join ',')"
+  }
+}
+Throws 'rejects invalid extension ID' '*invalid extension ID*' { Pear-NormalizeExtensionIds @('not-an-extension-id') }
+Ok 'builds locked ExtensionSettings JSON with allowlisted IDs' {
+  $j = Pear-BuildExtensionSettingsJson 'locked' @('cjpalhdlnbpafiamejdnhcphjbkeiagm')
+  if ($j -ne '{"*":{"installation_mode":"blocked"},"cjpalhdlnbpafiamejdnhcphjbkeiagm":{"installation_mode":"allowed"}}') {
+    throw "unexpected json: $j"
+  }
+}
+Ok 'builds unlocked ExtensionSettings JSON' {
+  $j = Pear-BuildExtensionSettingsJson 'unlocked' @()
+  if ($j -ne '{"*":{"installation_mode":"allowed"}}') { throw "unexpected json: $j" }
+}
+Ok 'install.ps1 enforces HKLM AppBound, DynamicCode, ProcessIsolation, and extension policy keys' {
+  $instRaw = Get-Content -LiteralPath (Join-Path $here '..\windows\install.ps1') -Raw
+  foreach ($tok in 'ApplicationBoundEncryptionEnabled', 'DynamicCodeSettings', 'ProcessIsolationEnabled', 'DisableProcessIsolation', 'EnableProcessIsolation', 'BrowserLegacyExtensionPointsBlocked', 'pear-launch.exe') {
+    if ($instRaw -notlike "*$tok*") { throw "install.ps1 missing expected policy/launcher token: $tok" }
+  }
+}
+Ok 'install.ps1 default browser registry spec matches Chromium ShellUtil' {
+  $instPath = Join-Path $here '..\windows\install.ps1'
+  $ie = $null; $it = $null
+  $iast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $instPath), [ref]$it, [ref]$ie)
+  if ($ie.Count) { throw "install.ps1 parse errors: $($ie | Out-String)" }
+  foreach ($fn in $iast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+  }
+  foreach ($st in $iast.EndBlock.Statements) {
+    if ($st -is [System.Management.Automation.Language.AssignmentStatementAst] -and $st.Left.Extent.Text -like '$PEAR_*' -and $st.Extent.Text -notmatch 'Join-Path') {
+      . ([scriptblock]::Create($st.Extent.Text))
+    }
+  }
+  $exe = 'C:\Program Files\Pearmium\Application\chrome.exe'
+  $spec = Pear-GetDefaultBrowserSpec $exe
+  $map = @{}
+  foreach ($k in $spec.Keys) { $map[$k.Subkey] = $k.Values }
+  if ($map['SOFTWARE\RegisteredApplications']['Chromium'] -ne 'Software\Clients\StartMenuInternet\Chromium\Capabilities') {
+    throw 'RegisteredApplications mismatch'
+  }
+  if ($map['SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities']['ApplicationName'] -ne 'Pearmium') {
+    throw 'Capabilities ApplicationName mismatch'
+  }
+  if ($map['SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities\FileAssociations']['.html'] -ne 'ChromiumHTM') {
+    throw '.html FileAssociation mismatch'
+  }
+  if ($map['SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities\FileAssociations']['.pdf'] -ne 'ChromiumPDF') {
+    throw '.pdf FileAssociation mismatch'
+  }
+  if ($map['SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities\URLAssociations']['https'] -ne 'ChromiumHTM') {
+    throw 'https URLAssociation mismatch'
+  }
+  if ($map['SOFTWARE\Classes\ChromiumHTM\shell\open\command']['(default)'] -ne "`"$exe`" --single-argument %1") {
+    throw 'ChromiumHTM open command mismatch'
+  }
+  if ($map['SOFTWARE\Classes\ChromiumHTM\DefaultIcon']['(default)'] -ne "$exe,3") {
+    throw 'ChromiumHTM icon index mismatch'
+  }
+  if ($map['SOFTWARE\Classes\ChromiumPDF\DefaultIcon']['(default)'] -ne "$exe,4") {
+    throw 'ChromiumPDF icon index mismatch'
+  }
+  if ($map['SOFTWARE\Classes\ChromiumHTM\Application']['ApplicationName'] -ne 'Pearmium') {
+    throw 'ChromiumHTM ApplicationName mismatch'
+  }
+  if (-not $map['SOFTWARE\Classes\.html\OpenWithProgids'].Contains('ChromiumHTM')) {
+    throw '.html OpenWithProgids missing'
+  }
+  if (-not $map['SOFTWARE\Classes\.pdf\OpenWithProgids'].Contains('ChromiumPDF')) {
+    throw '.pdf OpenWithProgids missing'
+  }
+  if ($map['SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe']['(default)'] -ne $exe) {
+    throw 'App Paths default mismatch'
+  }
+  if ($map['SOFTWARE\Classes\chromium']['URL Protocol'] -ne '') {
+    throw 'direct launch URL Protocol mismatch'
   }
 }
 Remove-Item -LiteralPath $tmp -Recurse -Force

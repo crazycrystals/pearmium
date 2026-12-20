@@ -1,0 +1,26 @@
+Pearmium: Enable biometric/Windows Hello re-auth before password filling by default.
+
+OURS. Gated at runtime by kHadBiometricsAvailable in PasswordFeatureManagerImpl, so
+devices without Windows Hello / Touch ID enrolled are unaffected, while devices with
+biometrics configured prompt before filling saved credentials (if password saving is
+enabled).
+
+diff --git a/components/password_manager/core/browser/password_manager.cc b/components/password_manager/core/browser/password_manager.cc
+--- a/components/password_manager/core/browser/password_manager.cc
++++ b/components/password_manager/core/browser/password_manager.cc
+@@ -605,8 +605,13 @@
+ #endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || \
+     BUILDFLAG(IS_CHROMEOS)
+-  registry->RegisterBooleanPref(prefs::kBiometricAuthenticationBeforeFilling,
+-                                false);
++  registry->RegisterBooleanPref(
++      prefs::kBiometricAuthenticationBeforeFilling,
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++      true);
++#else
++      false);
++#endif
+ #endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) ||
+         // BUILDFLAG(IS_CHROMEOS)
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)  // Desktop

@@ -1,10 +1,23 @@
-# Install or -Uninstall Pearmium for Windows (admin required; keep pure ASCII for PowerShell 5.1).
-# Installs updater + scheduled tasks (\Pearmium\Pearmium Updater & Notifier), then runs the updater
-# so initial install and subsequent updates share the same RSA-verified path. User profiles stay untouched.
+# Install, configure machine policies, -RegisterBrowser, or -Uninstall Pearmium for Windows (keep pure ASCII for PowerShell 5.1).
+# Installs updater + scheduled tasks (\Pearmium\Pearmium Updater & Notifier), registers Windows Default Apps
+# shell integration, enforces HKLM policy locks by default, and supports admin helpers (-AllowExtensions,
+# -RemoveAllowedExtensions, -LockExtensions, -UnlockExtensions, -AllowUnsafeFlags, -DenyUnsafeFlags,
+# -EnableProcessIsolation, -DisableProcessIsolation, -ShowPolicy). Profiles stay untouched on -Uninstall.
 param(
   [switch]$Uninstall,
+  [switch]$RegisterBrowser,
   [ValidateSet('', 'x64', 'arm64')][string]$Cpu = '',
   [string]$BaseUrl = '',
+  [string[]]$AllowExtensions = @(),
+  [string[]]$RemoveAllowedExtensions = @(),
+  [switch]$LockExtensions,
+  [switch]$UnlockExtensions,
+  [switch]$ResetExtensions,
+  [switch]$AllowUnsafeFlags,
+  [switch]$DenyUnsafeFlags,
+  [switch]$EnableProcessIsolation,
+  [switch]$DisableProcessIsolation,
+  [switch]$ShowPolicy,
   [switch]$NoPause
 )
 
@@ -16,6 +29,7 @@ $PEAR_APP = Join-Path $PEAR_INSTALL 'Application'
 $PEAR_UPD = Join-Path $PEAR_INSTALL 'Updater'
 $PEAR_DATA = Join-Path $env:ProgramData 'Pearmium'
 $PEAR_REG = 'HKLM:\SOFTWARE\Pearmium'
+$PEAR_POLICY = 'HKLM:\SOFTWARE\Policies\Chromium'
 $PEAR_UNINST = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmium'
 $PEAR_PS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $PEAR_LNK = @((Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Pearmium.lnk'),
@@ -23,21 +37,417 @@ $PEAR_LNK = @((Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs
 # SYSTEM and Administrators full; Authenticated Users read + execute, which lets
 # the notifier START the updater for Restart & Update. What it runs is fixed.
 $PEAR_TASK_SDDL = 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)'
+$PEAR_ELEV_SVC = 'ChromiumElevationService'
+$PEAR_ELEV_CLSID = '{D133B120-6DB4-4D6B-8BFE-83BF8CA1B1B0}'
+$PEAR_ELEV_IID = '{BB19A0E5-00C6-4966-94B2-5AFEC6FED93A}'
+$PEAR_HTML_PROGID = 'ChromiumHTM'
+$PEAR_PDF_PROGID = 'ChromiumPDF'
+$PEAR_DIRECT_SCHEME = 'chromium'
+$PEAR_BASE_APP_NAME = 'Chromium'
+$PEAR_SHELL_REG_VERSION = 1
+$PEAR_FILE_EXTS = @('.htm', '.html', '.mhtml', '.shtml', '.svg', '.xht', '.xhtml', '.webp')
+$PEAR_URL_SCHEMES = @('http', 'https', 'irc', 'mailto', 'mms', 'news', 'nntp', 'sms', 'smsto', 'snews', 'tel', 'urn', 'webcal', 'chromium')
+$PEAR_POLICY_SUBKEYS = @(
+  'ExtensionInstallBlocklist', 'ExtensionInstallAllowlist',
+  'ExtensionInstallForcelist', 'ExtensionInstallSources',
+  'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList'
+)
+$PEAR_POLICY_VALUES = @(
+  'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',
+  'BrowserLegacyExtensionPointsBlocked', 'DynamicCodeSettings',
+  'ExtensionSettings', 'ProcessIsolationEnabled'
+)
 
 function Pear-Done([int]$rc) {
   if (-not $NoPause) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
   exit $rc
 }
 
+function Pear-NormalizeExtensionIds([string[]]$raw) {
+  $out = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  foreach ($item in @($raw)) {
+    if ($null -eq $item) { continue }
+    foreach ($part in ($item -split ',')) {
+      $id = $part.Trim().ToLowerInvariant()
+      if (-not $id) { continue }
+      if ($id -notmatch '^[a-p]{32}$') {
+        throw "invalid extension ID '$id' (expected 32 characters a-p)"
+      }
+      if (-not $seen.ContainsKey($id)) {
+        $seen[$id] = $true
+        [void]$out.Add($id)
+      }
+    }
+  }
+  return @($out.ToArray())
+}
+
+function Pear-GetRegStr([string]$path, [string]$name, [string]$default = '') {
+  try {
+    $v = (Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop).$name
+    if ($null -ne $v) { return [string]$v }
+  } catch { }
+  return $default
+}
+
+function Pear-ReadAllowedExtensions {
+  $raw = Pear-GetRegStr $PEAR_REG 'AllowedExtensions' ''
+  if (-not $raw) { return @() }
+  return @(Pear-NormalizeExtensionIds @($raw))
+}
+
+function Pear-WriteStringListKey([string]$parent, [string]$name, [string[]]$values) {
+  $k = Join-Path $parent $name
+  if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force }
+  New-Item -Path $k -Force | Out-Null
+  $idx = 1
+  foreach ($v in @($values)) {
+    if ($null -ne $v -and "$v" -ne '') {
+      Set-ItemProperty -LiteralPath $k -Name ([string]$idx) -Value ([string]$v)
+      $idx++
+    }
+  }
+}
+
+function Pear-BuildExtensionSettingsJson([string]$mode, [string[]]$allowedIds) {
+  $parts = New-Object System.Collections.Generic.List[string]
+  if ($mode -eq 'unlocked') {
+    [void]$parts.Add('"*":{"installation_mode":"allowed"}')
+  } else {
+    [void]$parts.Add('"*":{"installation_mode":"blocked"}')
+    foreach ($id in @($allowedIds)) {
+      [void]$parts.Add(('"{0}":{{"installation_mode":"allowed"}}' -f $id))
+    }
+  }
+  return '{' + ($parts -join ',') + '}'
+}
+
+function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsafeFlags = $null, [object]$isoEnabled = $null) {
+  if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
+  if (-not (Test-Path -LiteralPath $PEAR_POLICY)) { New-Item -Path $PEAR_POLICY -Force | Out-Null }
+
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'ExtensionPolicyMode' -Value $mode
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'AllowedExtensions' -Value (@($allowedIds) -join ',')
+  if ($null -ne $unsafeFlags) {
+    Set-ItemProperty -LiteralPath $PEAR_REG -Name 'AllowUnsafeFlags' -Value ([int]$unsafeFlags) -Type DWord
+  }
+  if ($null -ne $isoEnabled) {
+    Set-ItemProperty -LiteralPath $PEAR_REG -Name 'ProcessIsolationEnabled' -Value ([int]$isoEnabled) -Type DWord
+  }
+  $isoVal = Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '1'
+
+  # Block HKCU list/dict/policy overrides, sideloaded extensions, legacy hooks, ABE downgrade, browser dynamic code, and unisolated fallback.
+  foreach ($emptyList in 'ExtensionInstallForcelist', 'ExtensionInstallSources',
+                         'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList') {
+    Pear-WriteStringListKey $PEAR_POLICY $emptyList @()
+  }
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ApplicationBoundEncryptionEnabled' -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'BlockExternalExtensions' -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'BrowserLegacyExtensionPointsBlocked' -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'DynamicCodeSettings' -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProcessIsolationEnabled' -Value ([int]$isoVal) -Type DWord
+
+  if ($mode -eq 'unlocked') {
+    Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @()
+  } else {
+    Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @('*')
+  }
+  Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallAllowlist' $allowedIds
+  $json = Pear-BuildExtensionSettingsJson $mode $allowedIds
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ExtensionSettings' -Value $json
+}
+
+function Pear-ShowPolicy {
+  $mode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' '(unconfigured)'
+  $allowed = @(Pear-ReadAllowedExtensions)
+  $unsafe = Pear-GetRegStr $PEAR_REG 'AllowUnsafeFlags' '0'
+  $svcState = 'not installed'
+  if (Get-Command Get-Service -ErrorAction SilentlyContinue) {
+    $svc = Get-Service -Name $PEAR_ELEV_SVC -ErrorAction SilentlyContinue
+    if ($svc) { $svcState = "$($svc.Status)" }
+  }
+  $abe = Pear-GetRegStr $PEAR_POLICY 'ApplicationBoundEncryptionEnabled' '(unset)'
+  $dyn = Pear-GetRegStr $PEAR_POLICY 'DynamicCodeSettings' '(unset)'
+  $iso = Pear-GetRegStr $PEAR_POLICY 'ProcessIsolationEnabled' '(unset)'
+  Write-Host "Extension lock (HKLM) : $mode"
+  Write-Host ("Allowed extension IDs : " + $(if (@($allowed).Count -gt 0) { $allowed -join ', ' } else { '(none)' }))
+  Write-Host "AllowUnsafeFlags      : $unsafe"
+  Write-Host "AppBound / DynCode    : $abe / $dyn (HKLM)"
+  Write-Host "ProcessIsolation      : $iso (HKLM)"
+  Write-Host "Elevation service     : $svcState"
+}
+
+function Pear-RemoveElevationServiceAndCom {
+  if (Get-Command Get-Service -ErrorAction SilentlyContinue) {
+    $svc = Get-Service -Name $PEAR_ELEV_SVC -ErrorAction SilentlyContinue
+    if ($svc) {
+      if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+        try {
+          $svc.Stop()
+          $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+        } catch { }
+      }
+      & sc.exe delete $PEAR_ELEV_SVC | Out-Null
+    }
+  }
+  foreach ($k in "HKLM:\SOFTWARE\Classes\CLSID\$PEAR_ELEV_CLSID",
+                 "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID",
+                 "HKLM:\SOFTWARE\Classes\Interface\$PEAR_ELEV_IID",
+                 "HKLM:\SOFTWARE\Classes\WOW6432Node\Interface\$PEAR_ELEV_IID",
+                 "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID") {
+    Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Pear-RemoveManagedPolicies {
+  if (-not (Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' '')) { return }
+  foreach ($sub in $PEAR_POLICY_SUBKEYS) {
+    Remove-Item -LiteralPath (Join-Path $PEAR_POLICY $sub) -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  foreach ($val in $PEAR_POLICY_VALUES) {
+    Remove-ItemProperty -LiteralPath $PEAR_POLICY -Name $val -ErrorAction SilentlyContinue
+  }
+  if (Test-Path -LiteralPath $PEAR_POLICY) {
+    $item = Get-Item -LiteralPath $PEAR_POLICY -ErrorAction SilentlyContinue
+    if ($item -and $item.SubKeyCount -eq 0 -and $item.ValueCount -eq 0) {
+      Remove-Item -LiteralPath $PEAR_POLICY -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Pear-NotifyShellAssocChanged {
+  try {
+    if (-not ('PearmiumShellNotify' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PearmiumShellNotify {
+  [DllImport("shell32.dll")]
+  public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+'@
+    }
+    [PearmiumShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+  } catch { }
+}
+
+function Pear-GetDefaultBrowserSpec([string]$chromeExe) {
+  $appDir = Split-Path -Parent $chromeExe
+  $openCmd = '"{0}" --single-argument %1' -f $chromeExe
+  $quotedExe = '"{0}"' -f $chromeExe
+  $appIcon = '{0},0' -f $chromeExe
+  $htmlIcon = '{0},3' -f $chromeExe
+  $pdfIcon = '{0},4' -f $chromeExe
+  $capRel = "Software\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME\Capabilities"
+  $clientSubkey = "SOFTWARE\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME"
+  $capSubkey = "SOFTWARE\$capRel"
+
+  $keys = New-Object System.Collections.Generic.List[object]
+  foreach ($p in @(
+      @{ id = $PEAR_HTML_PROGID; desc = 'Chromium HTML Document'; icon = $htmlIcon },
+      @{ id = $PEAR_PDF_PROGID;  desc = 'Chromium PDF Document';  icon = $pdfIcon })) {
+    $base = "SOFTWARE\Classes\$($p.id)"
+    [void]$keys.Add([pscustomobject][ordered]@{ Subkey = $base; Values = [ordered]@{ '(default)' = $p.desc; 'AppUserModelId' = $PEAR_BASE_APP_NAME } })
+    [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$base\DefaultIcon"; Values = [ordered]@{ '(default)' = $p.icon } })
+    [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$base\shell\open\command"; Values = [ordered]@{ '(default)' = $openCmd } })
+    [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$base\Application"; Values = [ordered]@{
+      'AppUserModelId' = $PEAR_BASE_APP_NAME
+      'ApplicationIcon' = $appIcon
+      'ApplicationName' = 'Pearmium'
+      'ApplicationDescription' = 'Access the Internet'
+      'ApplicationCompany' = 'The Chromium Authors'
+    } })
+  }
+
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = $clientSubkey; Values = [ordered]@{ '(default)' = 'Pearmium' } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$clientSubkey\shell\open\command"; Values = [ordered]@{ '(default)' = $quotedExe } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$clientSubkey\DefaultIcon"; Values = [ordered]@{ '(default)' = $appIcon } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$clientSubkey\InstallInfo"; Values = [ordered]@{
+    'ReinstallCommand' = ('{0} --make-default-browser' -f $quotedExe)
+    'HideIconsCommand' = ('{0} --hide-icons' -f $quotedExe)
+    'ShowIconsCommand' = ('{0} --show-icons' -f $quotedExe)
+    'IconsVisible' = 1
+  } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = $capSubkey; Values = [ordered]@{
+    'ApplicationDescription' = "Pearmium is a web browser that runs webpages and applications with lightning speed. It's fast, stable, and easy to use. Browse the web more safely with malware and phishing protection built into Pearmium."
+    'ApplicationIcon' = $appIcon
+    'ApplicationName' = 'Pearmium'
+  } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$capSubkey\Startmenu"; Values = [ordered]@{ 'StartMenuInternet' = $PEAR_BASE_APP_NAME } })
+
+  $fileAssoc = [ordered]@{}
+  foreach ($ext in $PEAR_FILE_EXTS) { $fileAssoc[$ext] = $PEAR_HTML_PROGID }
+  $fileAssoc['.pdf'] = $PEAR_PDF_PROGID
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$capSubkey\FileAssociations"; Values = $fileAssoc })
+
+  $urlAssoc = [ordered]@{}
+  foreach ($scheme in $PEAR_URL_SCHEMES) { $urlAssoc[$scheme] = $PEAR_HTML_PROGID }
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$capSubkey\URLAssociations"; Values = $urlAssoc })
+
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = 'SOFTWARE\RegisteredApplications'; Values = [ordered]@{ $PEAR_BASE_APP_NAME = $capRel } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'; Values = [ordered]@{ '(default)' = $chromeExe; 'Path' = $appDir } })
+
+  $directBase = "SOFTWARE\Classes\$PEAR_DIRECT_SCHEME"
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = $directBase; Values = [ordered]@{ '(default)' = "URL:$PEAR_DIRECT_SCHEME"; 'URL Protocol' = '' } })
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "$directBase\shell\open\command"; Values = [ordered]@{ '(default)' = $openCmd } })
+
+  foreach ($ext in $PEAR_FILE_EXTS) {
+    [void]$keys.Add([pscustomobject][ordered]@{ Subkey = "SOFTWARE\Classes\$ext\OpenWithProgids"; Values = [ordered]@{ $PEAR_HTML_PROGID = '' } })
+  }
+  [void]$keys.Add([pscustomobject][ordered]@{ Subkey = 'SOFTWARE\Classes\.pdf\OpenWithProgids'; Values = [ordered]@{ $PEAR_PDF_PROGID = '' } })
+
+  return [pscustomobject][ordered]@{
+    ChromeExe = $chromeExe
+    OpenCmd = $openCmd
+    QuotedExe = $quotedExe
+    CapRel = $capRel
+    Keys = @($keys.ToArray())
+  }
+}
+
+function Pear-SetHklmValues([Microsoft.Win32.RegistryKey]$hklm, [string]$subkey, [System.Collections.IDictionary]$values) {
+  $k = $hklm.CreateSubKey($subkey)
+  try {
+    foreach ($name in $values.Keys) {
+      $v = $values[$name]
+      $regName = if ($name -eq '(default)') { '' } else { [string]$name }
+      if ($v -is [int] -or $v -is [uint32]) {
+        $k.SetValue($regName, [int]$v, [Microsoft.Win32.RegistryValueKind]::DWord)
+      } else {
+        $k.SetValue($regName, [string]$v, [Microsoft.Win32.RegistryValueKind]::String)
+      }
+    }
+  } finally {
+    $k.Close()
+  }
+}
+
+function Pear-GetHklmDefault([Microsoft.Win32.RegistryKey]$hklm, [string]$subkey) {
+  $k = $hklm.OpenSubKey($subkey, $false)
+  if (-not $k) { return $null }
+  try { return $k.GetValue('') } finally { $k.Close() }
+}
+
+function Pear-DeleteHklmTree([Microsoft.Win32.RegistryKey]$hklm, [string]$subkey) {
+  $k = $hklm.OpenSubKey($subkey, $false)
+  if ($k) {
+    $k.Close()
+    $hklm.DeleteSubKeyTree($subkey)
+  }
+}
+
+function Pear-RegisterBrowser {
+  $chromeExe = Join-Path $PEAR_APP 'chrome.exe'
+  if (-not (Test-Path -LiteralPath $chromeExe)) { return }
+  $spec = Pear-GetDefaultBrowserSpec $chromeExe
+  $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+  try {
+    foreach ($entry in $spec.Keys) {
+      Pear-SetHklmValues $hklm $entry.Subkey $entry.Values
+    }
+    $pdfOw = $hklm.OpenSubKey('SOFTWARE\Classes\.pdf\OpenWithProgids', $true)
+    if ($pdfOw) {
+      try { $pdfOw.DeleteValue($PEAR_HTML_PROGID, $false) } finally { $pdfOw.Close() }
+    }
+  } finally {
+    $hklm.Close()
+  }
+  if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'ShellRegVersion' -Value $PEAR_SHELL_REG_VERSION -Type DWord
+  if (Test-Path -LiteralPath $PEAR_UNINST) {
+    $v = (Get-Item -LiteralPath $chromeExe).VersionInfo.FileVersion
+    if ($v) { Set-ItemProperty -LiteralPath $PEAR_UNINST -Name DisplayVersion -Value $v }
+  }
+  Pear-NotifyShellAssocChanged
+}
+
+function Pear-UnregisterBrowser {
+  $chromeExe = Join-Path $PEAR_APP 'chrome.exe'
+  $spec = Pear-GetDefaultBrowserSpec $chromeExe
+  $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+  try {
+    $regAppKey = $hklm.OpenSubKey('SOFTWARE\RegisteredApplications', $true)
+    if ($regAppKey) {
+      try {
+        if ([string]($regAppKey.GetValue($PEAR_BASE_APP_NAME)) -ieq $spec.CapRel) {
+          $regAppKey.DeleteValue($PEAR_BASE_APP_NAME, $false)
+        }
+      } finally { $regAppKey.Close() }
+    }
+    $clientSub = "SOFTWARE\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME"
+    $clientCmd = Pear-GetHklmDefault $hklm "$clientSub\shell\open\command"
+    if ($null -eq $clientCmd -or [string]$clientCmd -ieq $spec.QuotedExe -or [string]$clientCmd -ieq $spec.OpenCmd) {
+      Pear-DeleteHklmTree $hklm $clientSub
+    }
+    $htmCmd = Pear-GetHklmDefault $hklm "SOFTWARE\Classes\$PEAR_HTML_PROGID\shell\open\command"
+    $htmOurs = ($null -eq $htmCmd -or [string]$htmCmd -ieq $spec.OpenCmd)
+    $pdfCmd = Pear-GetHklmDefault $hklm "SOFTWARE\Classes\$PEAR_PDF_PROGID\shell\open\command"
+    $pdfOurs = ($null -eq $pdfCmd -or [string]$pdfCmd -ieq $spec.OpenCmd)
+    if ($htmOurs) { Pear-DeleteHklmTree $hklm "SOFTWARE\Classes\$PEAR_HTML_PROGID" }
+    if ($pdfOurs) { Pear-DeleteHklmTree $hklm "SOFTWARE\Classes\$PEAR_PDF_PROGID" }
+    $directCmd = Pear-GetHklmDefault $hklm "SOFTWARE\Classes\$PEAR_DIRECT_SCHEME\shell\open\command"
+    if ($null -eq $directCmd -or [string]$directCmd -ieq $spec.OpenCmd) {
+      Pear-DeleteHklmTree $hklm "SOFTWARE\Classes\$PEAR_DIRECT_SCHEME"
+    }
+    $appPathSub = 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+    $appPathVal = Pear-GetHklmDefault $hklm $appPathSub
+    if ($null -ne $appPathVal -and [string]$appPathVal -ieq $chromeExe) {
+      Pear-DeleteHklmTree $hklm $appPathSub
+    }
+    if ($htmOurs) {
+      foreach ($ext in $PEAR_FILE_EXTS) {
+        $ow = $hklm.OpenSubKey("SOFTWARE\Classes\$ext\OpenWithProgids", $true)
+        if ($ow) { try { $ow.DeleteValue($PEAR_HTML_PROGID, $false) } finally { $ow.Close() } }
+      }
+    }
+    $owPdf = $hklm.OpenSubKey('SOFTWARE\Classes\.pdf\OpenWithProgids', $true)
+    if ($owPdf) {
+      try {
+        if ($pdfOurs) { $owPdf.DeleteValue($PEAR_PDF_PROGID, $false) }
+        if ($htmOurs) { $owPdf.DeleteValue($PEAR_HTML_PROGID, $false) }
+      } finally { $owPdf.Close() }
+    }
+  } finally {
+    $hklm.Close()
+  }
+  Pear-NotifyShellAssocChanged
+}
+
+$hasPolicyMutation = $LockExtensions -or $UnlockExtensions -or $ResetExtensions -or
+                     $AllowUnsafeFlags -or $DenyUnsafeFlags -or
+                     $EnableProcessIsolation -or $DisableProcessIsolation -or
+                     (@($AllowExtensions).Count -gt 0) -or (@($RemoveAllowedExtensions).Count -gt 0)
+
+# Read-only status works without elevation.
+if ($ShowPolicy -and -not $Uninstall -and -not $RegisterBrowser -and -not $hasPolicyMutation) {
+  Pear-ShowPolicy
+  exit 0
+}
+
 # ------------------------------------------------------------- elevation
-$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$me = New-Object Security.Principal.WindowsPrincipal $id
+$isElevated = ($id.User -and $id.User.Value -eq 'S-1-5-18') -or $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isElevated) {
   $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
   if ($Uninstall) { $a += '-Uninstall' }
+  if ($RegisterBrowser) { $a += '-RegisterBrowser' }
   if ($Cpu) { $a += @('-Cpu', $Cpu) }
   if ($BaseUrl) { $a += @('-BaseUrl', ('"{0}"' -f $BaseUrl)) }
+  if (@($AllowExtensions).Count -gt 0) { $a += @('-AllowExtensions', ('"{0}"' -f ($AllowExtensions -join ','))) }
+  if (@($RemoveAllowedExtensions).Count -gt 0) { $a += @('-RemoveAllowedExtensions', ('"{0}"' -f ($RemoveAllowedExtensions -join ','))) }
+  if ($LockExtensions) { $a += '-LockExtensions' }
+  if ($UnlockExtensions) { $a += '-UnlockExtensions' }
+  if ($ResetExtensions) { $a += '-ResetExtensions' }
+  if ($AllowUnsafeFlags) { $a += '-AllowUnsafeFlags' }
+  if ($DenyUnsafeFlags) { $a += '-DenyUnsafeFlags' }
+  if ($EnableProcessIsolation) { $a += '-EnableProcessIsolation' }
+  if ($DisableProcessIsolation) { $a += '-DisableProcessIsolation' }
+  if ($ShowPolicy) { $a += '-ShowPolicy' }
+  if ($NoPause) { $a += '-NoPause' }
   try { Start-Process -FilePath $PEAR_PS -Verb RunAs -ArgumentList $a } catch {
-    Write-Host 'Pearmium needs administrator rights to install, and they were not granted.'
+    Write-Host 'Pearmium needs administrator rights for this action, and they were not granted.'
     Pear-Done 1
   }
   exit 0
@@ -53,7 +463,7 @@ function Pear-BrowserRunning {
 
 function Pear-X([string]$s) { [Security.SecurityElement]::Escape($s) }
 
-function Pear-TaskXml([string]$desc, [string]$principal, [string]$triggers, [string]$arguments, [string]$limit) {
+function Pear-TaskXml([string]$desc, [string]$principal, [string]$triggers, [string]$command, [string]$arguments, [string]$limit) {
 @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -74,7 +484,7 @@ function Pear-TaskXml([string]$desc, [string]$principal, [string]$triggers, [str
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$(Pear-X $PEAR_PS)</Command>
+      <Command>$(Pear-X $command)</Command>
       <Arguments>$(Pear-X $arguments)</Arguments>
     </Exec>
   </Actions>
@@ -88,11 +498,54 @@ function Pear-RemoveTasks {
   }
 }
 
+# ------------------------------------------------------- policy-only action
+if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not $Cpu -and -not $BaseUrl -and (Test-Path -LiteralPath $PEAR_APP)) {
+  try {
+    if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
+    if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
+    if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+
+    $currentMode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' 'locked'
+    if ($UnlockExtensions) { $currentMode = 'unlocked' }
+    elseif ($LockExtensions) { $currentMode = 'locked' }
+
+    $ids = New-Object System.Collections.Generic.List[string]
+    if (-not $ResetExtensions) {
+      foreach ($existing in @(Pear-ReadAllowedExtensions)) { [void]$ids.Add($existing) }
+    }
+    foreach ($addId in @(Pear-NormalizeExtensionIds $AllowExtensions)) {
+      if (-not $ids.Contains($addId)) { [void]$ids.Add($addId) }
+    }
+    foreach ($rmId in @(Pear-NormalizeExtensionIds $RemoveAllowedExtensions)) {
+      [void]$ids.Remove($rmId)
+    }
+
+    $unsafe = $null
+    if ($AllowUnsafeFlags) { $unsafe = 1 }
+    elseif ($DenyUnsafeFlags) { $unsafe = 0 }
+
+    $iso = $null
+    if ($EnableProcessIsolation) { $iso = 1 }
+    elseif ($DisableProcessIsolation) { $iso = 0 }
+
+    Pear-ApplyPolicies $currentMode @($ids.ToArray()) $unsafe $iso
+    Pear-ShowPolicy
+    Write-Host 'Restart Pearmium (or open chrome://policy and click Reload policies) for changes to take effect.'
+    Pear-Done 0
+  } catch {
+    Write-Host "POLICY UPDATE FAILED: $($_.Exception.Message)"
+    Pear-Done 1
+  }
+}
+
 # -------------------------------------------------------------- uninstall
 if ($Uninstall) {
   if (Pear-BrowserRunning) { Write-Host 'Close Pearmium first, then run this again.'; Pear-Done 1 }
   Set-Location $env:SystemRoot
   Pear-RemoveTasks
+  Pear-RemoveElevationServiceAndCom
+  Pear-UnregisterBrowser
+  Pear-RemoveManagedPolicies
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
   foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
   foreach ($d in $PEAR_INSTALL, $PEAR_DATA) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
@@ -100,8 +553,25 @@ if ($Uninstall) {
   Pear-Done 0
 }
 
+# ------------------------------------------------------- register-browser
+if ($RegisterBrowser) {
+  try {
+    $exe = Join-Path $PEAR_APP 'chrome.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { throw "chrome.exe not found under $PEAR_APP" }
+    Pear-RegisterBrowser
+    Pear-Done 0
+  } catch {
+    Write-Host "REGISTER FAILED: $($_.Exception.Message)"
+    Pear-Done 1
+  }
+}
+
 # ---------------------------------------------------------------- install
 try {
+  if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
+  if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
+  if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+
   if (-not $Cpu) {
     $top = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
     if ($top -match '-win-(x64|arm64)$') { $Cpu = $Matches[1] } else { $Cpu = 'x64' }
@@ -109,9 +579,13 @@ try {
   Write-Host "Installing the Pearmium updater ($Cpu)..."
 
   New-Item -ItemType Directory -Path $PEAR_UPD -Force | Out-Null
-  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1') {
+  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'pear-launch.exe') {
     $src = Join-Path $PSScriptRoot $f
     $dst = Join-Path $PEAR_UPD $f
+    if (-not (Test-Path -LiteralPath $src)) {
+      if (Test-Path -LiteralPath $dst) { continue }
+      throw "missing required updater file: $src"
+    }
     if ($src -ne $dst) { Copy-Item -LiteralPath $src -Destination $dst -Force }
     Unblock-File -LiteralPath $dst
   }
@@ -120,21 +594,50 @@ try {
   Set-ItemProperty -LiteralPath $PEAR_REG -Name Cpu -Value $Cpu
   if ($BaseUrl) { Set-ItemProperty -LiteralPath $PEAR_REG -Name BaseUrl -Value $BaseUrl }
 
+  # Preserve admin's existing HKLM policy choices on reinstall, or initialize locked-down defaults.
+  $mode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' ''
+  if ($UnlockExtensions) { $mode = 'unlocked' }
+  elseif ($LockExtensions -or -not $mode) { $mode = 'locked' }
+
+  $ids = New-Object System.Collections.Generic.List[string]
+  if (-not $ResetExtensions) {
+    foreach ($existing in @(Pear-ReadAllowedExtensions)) { [void]$ids.Add($existing) }
+  }
+  foreach ($addId in @(Pear-NormalizeExtensionIds $AllowExtensions)) {
+    if (-not $ids.Contains($addId)) { [void]$ids.Add($addId) }
+  }
+  foreach ($rmId in @(Pear-NormalizeExtensionIds $RemoveAllowedExtensions)) {
+    [void]$ids.Remove($rmId)
+  }
+  $unsafe = $null
+  if ($AllowUnsafeFlags) { $unsafe = 1 }
+  elseif ($DenyUnsafeFlags) { $unsafe = 0 }
+  elseif ((Pear-GetRegStr $PEAR_REG 'AllowUnsafeFlags' '') -eq '') { $unsafe = 0 }
+
+  $iso = $null
+  if ($EnableProcessIsolation) { $iso = 1 }
+  elseif ($DisableProcessIsolation) { $iso = 0 }
+  elseif ((Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '') -eq '') { $iso = 1 }
+
+  Pear-ApplyPolicies $mode @($ids.ToArray()) $unsafe $iso
+
   $upd = Join-Path $PEAR_UPD 'pear-updater.ps1'
   $ntf = Join-Path $PEAR_UPD 'pear-notify.ps1'
+  $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
   # No <Duration> under <Repetition>: repeat indefinitely.
+  # Scheduled tasks use GUI-subsystem pear-launch.exe so background checks never flash a PowerShell console.
   $xu = Pear-TaskXml 'Keeps Pearmium up to date. Every update is verified against the Pearmium signing key before it is installed.' `
     '<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>' `
     ('<BootTrigger><Delay>PT2M</Delay><Enabled>true</Enabled></BootTrigger>' +
      '<TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Repetition><Interval>PT15M</Interval>' +
      '<StopAtDurationEnd>false</StopAtDurationEnd></Repetition><Enabled>true</Enabled></TimeTrigger>') `
-    ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $upd) 'PT2H'
+    $launch 'updater' 'PT2H'
   $xn = Pear-TaskXml 'Tells you when a Pearmium update is ready, and restarts Pearmium to install it when you ask.' `
     '<GroupId>S-1-5-32-545</GroupId><RunLevel>LeastPrivilege</RunLevel>' `
     ('<LogonTrigger><Enabled>true</Enabled></LogonTrigger>' +
      '<TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Repetition><Interval>PT1H</Interval>' +
      '<StopAtDurationEnd>false</StopAtDurationEnd></Repetition><Enabled>true</Enabled></TimeTrigger>') `
-    ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action check' -f $ntf) 'PT30M'
+    $launch 'check' 'PT30M'
   Pear-RemoveTasks
   Register-ScheduledTask -TaskPath '\Pearmium\' -TaskName 'Pearmium Updater' -Xml $xu | Out-Null
   Register-ScheduledTask -TaskPath '\Pearmium\' -TaskName 'Pearmium Notifier' -Xml $xn | Out-Null
@@ -168,6 +671,7 @@ try {
     }
     foreach ($k in $props.Keys) { Set-ItemProperty -LiteralPath $PEAR_UNINST -Name $k -Value $props[$k] }
     foreach ($k in 'NoModify', 'NoRepair') { Set-ItemProperty -LiteralPath $PEAR_UNINST -Name $k -Value 1 -Type DWord }
+    Pear-RegisterBrowser
   }
   Start-ScheduledTask -TaskPath '\Pearmium\' -TaskName 'Pearmium Notifier' -ErrorAction SilentlyContinue
 

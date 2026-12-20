@@ -29,13 +29,14 @@ PEAR_SRC = os.environ.get("PEAR_SRC") or os.path.join(PEAR_ROOT, "chromium", "sr
 PEAR_WINDOWS = os.environ.get("PEAR_WINDOWS_DIR") or os.path.join(PEAR_ROOT, "windows")
 PEAR_SIGNING = os.environ.get("PEAR_WIN_SIGNING_DIR") or os.path.join(PEAR_ROOT, "signing", "win")
 SECTIONS = ("GENERAL", "HIDPI", "FFMPEG", "SNAPSHOTBLOB", "DXC")
-REQUIRED = ("chrome.exe", "chrome.dll", "chrome_elf.dll", "resources.pak",
-            "icudtl.dat", "snapshot_blob.bin", "d3dcompiler_47.dll",
-            "libEGL.dll", "libGLESv2.dll")
+REQUIRED = ("chrome.exe", "chrome.dll", "chrome_elf.dll", "elevation_service.exe",
+            "resources.pak", "icudtl.dat", "snapshot_blob.bin",
+            "d3dcompiler_47.dll", "libEGL.dll", "libGLESv2.dll")
 # Shipped with the browser. pear-updater.ps1 copies updater/ into
 # Program Files\Pearmium\Updater after an install, so the updater updates itself
 # through the same verified path as the browser.
 UPDATER_FILES = ("pear-updater.ps1", "pear-notify.ps1", "install.ps1")
+LAUNCH_EXE = "pear-launch.exe"
 INSTALL_CMD = "Install Pearmium.cmd"
 CPUS = ("x64", "arm64")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
@@ -155,6 +156,30 @@ def build_setup(work, key_path, crt_path, der_b64, baseurl):
     return exe, ps1
 
 
+def build_launch_exe(work, out_exe, cpu):
+    """Compile windows/setup/launch.c -> /SUBSYSTEM:WINDOWS pear-launch.exe.
+
+    Signed alongside browser binaries in stage/updater so Task Scheduler and
+    protocol activations never flash a console window.
+    """
+    bin_dir = os.path.join(PEAR_SRC, "third_party", "llvm-build", "Release+Asserts", "bin")
+    sysroot = json.load(open(os.path.join(PEAR_SRC, "build", "win_toolchain.json")))["path"]
+    target, machine = {
+        "x64": ("--target=x86_64-pc-windows-msvc", "/machine:x64"),
+        "arm64": ("--target=aarch64-pc-windows-msvc", "/machine:arm64"),
+    }[cpu]
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, exist_ok=True)
+    src = os.path.join(PEAR_WINDOWS, "setup", "launch.c")
+    obj = os.path.join(work, "launch.obj")
+    env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""))
+    run = lambda *a: subprocess.run(a, cwd=work, env=env, check=True, stdout=subprocess.DEVNULL)
+    run(os.path.join(bin_dir, "clang-cl"), target, "/winsysroot", sysroot,
+        "/O2", "/MT", "/W3", "/WX", "/c", src, "/Fo" + obj)
+    run(os.path.join(bin_dir, "lld-link"), "/winsysroot:" + sysroot, machine,
+        "/subsystem:windows", "/out:" + out_exe, obj, "shell32.lib")
+
+
 def authenticode(path, key_path, crt_path):
     tmp = path + ".pear-signed"
     subprocess.run(["osslsigncode", "sign", "-certs", crt_path, "-key", key_path,
@@ -198,10 +223,11 @@ def main():
     print("=== [1/5] stage from chrome.release ===")
     copied, missing = 0, []
     release_items = [(sec, k, v) for sec in SECTIONS if cp.has_section(sec) for k, v in cp.items(sec)]
-    # Pull only WidevineCdm entries from [GOOGLE_CHROME] in chrome.release.
+    # Pull WidevineCdm and elevation_service.exe from [GOOGLE_CHROME] in chrome.release.
     if cp.has_section("GOOGLE_CHROME"):
         release_items += [("GOOGLE_CHROME", k, v) for k, v in cp.items("GOOGLE_CHROME")
-                          if k.replace("\\", "/").startswith("WidevineCdm/")]
+                          if k.replace("\\", "/").startswith("WidevineCdm/")
+                          or k.replace("\\", "/") == "elevation_service.exe"]
     for sec, src_pat, dst in release_items:
         dst = dst.strip().replace("%(ChromeDir)s", "").replace(
             "%(VersionDir)s", version).replace("\\", "/").strip("/")
@@ -250,6 +276,8 @@ def main():
         dst = os.path.join(stage, "updater", f)
         with open(dst, "wb") as fh:
             fh.write(render_ps1(src, der_b64, baseurl).encode("ascii"))
+    build_launch_exe(os.path.join(args.dist, "launch-build-" + args.cpu),
+                     os.path.join(stage, "updater", LAUNCH_EXE), args.cpu)
     shutil.copy2(os.path.join(PEAR_WINDOWS, INSTALL_CMD), os.path.join(stage, INSTALL_CMD))
     # Windows PowerShell 5.1 reads a BOM-less script as the ANSI code page, so a
     # stray non-ASCII character turns into mojibake inside a string or, worse,
@@ -337,9 +365,9 @@ def main():
     os.replace(os.path.join(pub, "manifest.json.tmp"), os.path.join(pub, "manifest.json"))
     # The front doors, shared by every cpu (dist-win/pub/, i.e. /win/). Published
     # after the manifest, so a fresh installer can never find no manifest.
-    for src, name in ((setup_exe, "PearmiumSetup.exe"), (setup_ps1, "install.ps1")):
-        shutil.copy2(src, os.path.join(args.dist, "pub", name + ".tmp"))
-        os.replace(os.path.join(args.dist, "pub", name + ".tmp"), os.path.join(args.dist, "pub", name))
+    for src, pub_name in ((setup_exe, "PearmiumSetup.exe"), (setup_ps1, "install.ps1")):
+        shutil.copy2(src, os.path.join(args.dist, "pub", pub_name + ".tmp"))
+        os.replace(os.path.join(args.dist, "pub", pub_name + ".tmp"), os.path.join(args.dist, "pub", pub_name))
     # Keep the current zip and ONE previous. The current one is excluded by name
     # BEFORE ordering by mtime, so a surprising mtime can never select it.
     others = sorted((f for f in os.listdir(pub) if f.endswith(".zip") and f != zip_name),

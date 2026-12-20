@@ -68,6 +68,22 @@ td, th {
     <td>Fix build failure by not bundling unneeded DLLs</td>
   </tr>
   <tr>
+    <td>Pearmium: Startup hardening</td>
+    <td>Refuses elevated/root launches and strips browser CLI switches outside a safe allowlist unless an admin-owned override is set</td>
+  </tr>
+  <tr>
+    <td>Pearmium: DrumBrake Wasm default</td>
+    <td>Enables the DrumBrake WebAssembly interpreter by default under --jitless so Wasm works while preserving ACG and CET</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Windows Hello autofill default</td>
+    <td>Defaults biometric/Windows Hello re-auth before password filling to enabled when OS biometrics are configured</td>
+  </tr>
+  <tr>
+    <td>Pearmium: Windows Isolated Browser</td>
+    <td>Enables Chromium Elevation Service process isolation on non-branded Windows with CHROMIUM://ISOLATION token claims, conditional-ACE process/thread/token DACLs, HKLM enforcement, and sanitized child environment</td>
+  </tr>
+  <tr>
     <td>Trivalent list:</td>
     <td><a href="/patches-trivalent.txt">/patches-trivalent.txt</a></td>
   </tr>

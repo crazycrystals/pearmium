@@ -77,7 +77,7 @@ try {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
   try {
-    foreach ($f in 'install.ps1', 'pear-updater.ps1', 'pear-notify.ps1') {
+    foreach ($f in 'install.ps1', 'pear-updater.ps1', 'pear-notify.ps1', 'pear-launch.exe') {
       $rel = "updater/$f"
       $want = $p.files.$rel
       if (-not ($want -is [string]) -or $want -notmatch '^[0-9a-f]{64}$') { throw "the signed list has no $rel" }

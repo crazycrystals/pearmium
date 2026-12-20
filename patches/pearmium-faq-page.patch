@@ -207,13 +207,13 @@ new file mode 100644
 +    <code>JavaScript Optimization & Security</code> and flip to allow.
 +    If the extension continues to not work, try reinstalling the extension.
 +  </details>
-+  <details><summary><b>Why doesn't WebAssembly work on most sites?</b></summary><br>
-+    With JIT disabled (the default), sites also get no WebAssembly. There are two ways to change
-+    that. Per site, allow <code>JavaScript optimization</code> in the site's settings, which turns
-+    full JIT and WebAssembly back on for that site only. Or, for every site, set
-+    <a href="chrome://flags/#jit-mitigation-feature">chrome://flags/#jit-mitigation-feature</a> to
-+    <code>Enabled (with Drumbrake for Compatibility)</code>, which runs WebAssembly through an
-+    interpreter while JIT stays off. That is slower than JIT, but keeps most of the protection.
++  <details><summary><b>How does WebAssembly work with JIT disabled?</b></summary><br>
++    JavaScript JIT stays off by default, and WebAssembly runs through the DrumBrake
++    interpreter so Wasm sites still work without enabling writable-executable JIT
++    memory. Per site, you can allow <code>JavaScript optimization</code> in site settings
++    to turn full JS and Wasm JIT on where needed, or adjust
++    <a href="chrome://flags/#jit-mitigation-feature">chrome://flags/#jit-mitigation-feature</a>
++    to turn WebAssembly off when JIT is disabled.
 +  </details>
 +  <details><summary><b>Why don't some websites that require JIT/WebAssembly work even with the JavaScript Optimizations toggle enabled?</b></summary><br>
 +    This is an upstream bug that prevents JavaScript Optimization settings from being applied to

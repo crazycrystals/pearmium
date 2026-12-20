@@ -26,6 +26,10 @@ $PEAR_STAGE = Join-Path $PEAR_DATA 'stage'
 $PEAR_STATE = Join-Path $PEAR_DATA 'state.json'
 $PEAR_LOG = Join-Path $PEAR_DATA 'updater.log'
 $PEAR_REG = 'HKLM:\SOFTWARE\Pearmium'
+$PEAR_ELEV_SVC = 'ChromiumElevationService'
+$PEAR_ELEV_DISP = 'Chromium Elevation Service'
+$PEAR_ELEV_CLSID = '{D133B120-6DB4-4D6B-8BFE-83BF8CA1B1B0}'
+$PEAR_ELEV_IID = '{BB19A0E5-00C6-4966-94B2-5AFEC6FED93A}'
 $PEAR_CHECK_SECS = 3300      # hourly, with slack for a 15-minute task
 $PEAR_STALE_DAYS = 10        # days without a pipeline run before reporting stale
 
@@ -156,7 +160,7 @@ function Pear-ValidatePayload($p, [string]$cpu) {
     if ($files.ContainsKey($rel)) { throw "duplicate path (case-insensitive): $rel" }
     $files[$rel] = $prop.Value
   }
-  foreach ($need in 'chrome.exe', "$($p.version)/chrome.dll", 'updater/pear-updater.ps1', 'updater/pear-notify.ps1') {
+  foreach ($need in 'chrome.exe', "$($p.version)/chrome.dll", "$($p.version)/elevation_service.exe", 'updater/pear-updater.ps1', 'updater/pear-notify.ps1', 'updater/pear-launch.exe') {
     if (-not $files.ContainsKey($need)) { throw "payload lists no $need" }
   }
   return $files
@@ -200,35 +204,210 @@ function Pear-Fetch([string]$url) {
   (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 60 -Headers @{ 'Cache-Control' = 'no-cache' }).Content
 }
 
+function Pear-SetDefaultRegValue([string]$path, [string]$value) {
+  if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $path -Name '(default)' -Value $value
+}
+
+function Pear-StopElevationService {
+  if (-not (Get-Command Get-Service -ErrorAction SilentlyContinue)) { return $true }
+  $svc = Get-Service -Name $PEAR_ELEV_SVC -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) { return $true }
+  try {
+    $svc.Stop()
+    $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+    return $true
+  } catch {
+    Pear-Log "could not stop $($PEAR_ELEV_SVC): $($_.Exception.Message)"
+    return $false
+  }
+}
+
+function Pear-SyncElevationService([string]$version) {
+  if (-not $version) { return }
+  $exe = Join-Path (Join-Path $PEAR_APP $version) 'elevation_service.exe'
+  if (-not (Test-Path -LiteralPath $exe)) { return }
+  $quoted = '"{0}"' -f $exe
+
+  $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $PEAR_ELEV_SVC) -ErrorAction SilentlyContinue
+  if ($svc) {
+    if ($svc.PathName -ne $quoted -or $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem') {
+      $r = Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{
+        PathName = $quoted
+        StartMode = 'Manual'
+        DisplayName = $PEAR_ELEV_DISP
+        StartName = 'LocalSystem'
+        ServiceDependencies = [string[]]@('RPCSS')
+      }
+      if ($r.ReturnValue -ne 0) { throw "Win32_Service.Change on $PEAR_ELEV_SVC returned $($r.ReturnValue)" }
+    }
+  } else {
+    New-Service -Name $PEAR_ELEV_SVC -BinaryPathName $quoted -DisplayName $PEAR_ELEV_DISP -StartupType Manual `
+      -Description 'Protects Pearmium encryption keys bound to this installation.' | Out-Null
+    Set-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Services\{0}" -f $PEAR_ELEV_SVC) `
+      -Name DependOnService -Value ([string[]]@('RPCSS')) -Type MultiString
+  }
+
+  $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$PEAR_ELEV_CLSID"
+  if (-not (Test-Path -LiteralPath $clsidKey)) { New-Item -Path $clsidKey -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $clsidKey -Name 'AppID' -Value $PEAR_ELEV_CLSID
+  $appidKey = "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID"
+  if (-not (Test-Path -LiteralPath $appidKey)) { New-Item -Path $appidKey -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $appidKey -Name 'LocalService' -Value $PEAR_ELEV_SVC
+  Remove-ItemProperty -LiteralPath $appidKey -Name 'ServiceParameters' -ErrorAction SilentlyContinue
+
+  foreach ($root in 'HKLM:\SOFTWARE\Classes\Interface', 'HKLM:\SOFTWARE\Classes\WOW6432Node\Interface') {
+    $ifaceKey = Join-Path $root $PEAR_ELEV_IID
+    Pear-SetDefaultRegValue $ifaceKey "Interface $PEAR_ELEV_IID"
+    Pear-SetDefaultRegValue (Join-Path $ifaceKey 'ProxyStubClsid32') '{00020424-0000-0000-C000-000000000046}'
+    $tlRef = Join-Path $ifaceKey 'TypeLib'
+    Pear-SetDefaultRegValue $tlRef $PEAR_ELEV_IID
+    Set-ItemProperty -LiteralPath $tlRef -Name 'Version' -Value '1.0'
+  }
+
+  $tlKey = "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0"
+  Pear-SetDefaultRegValue $tlKey "TypeLib for Interface $PEAR_ELEV_IID"
+  Pear-SetDefaultRegValue (Join-Path $tlKey '0\win32') $exe
+  Pear-SetDefaultRegValue (Join-Path $tlKey '0\win64') $exe
+}
+
+function Pear-EnsureElevationService([string]$version) {
+  if (-not $version) { return }
+  $exe = Join-Path (Join-Path $PEAR_APP $version) 'elevation_service.exe'
+  if (-not (Test-Path -LiteralPath $exe)) { return }
+  try {
+    $quoted = '"{0}"' -f $exe
+    $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $PEAR_ELEV_SVC) -ErrorAction SilentlyContinue
+    $tlWin64 = $null
+    try { $tlWin64 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win64" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
+    if (-not $svc -or $svc.PathName -ne $quoted -or $tlWin64 -ne $exe) {
+      Pear-SyncElevationService $version
+      Pear-Log "registered $($PEAR_ELEV_SVC) for $version"
+    }
+  } catch {
+    Pear-Log "WARN: could not sync $($PEAR_ELEV_SVC): $($_.Exception.Message)"
+  }
+}
+
+function Pear-SyncScheduledTasks {
+  if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return }
+  $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
+  if (-not (Test-Path -LiteralPath $launch)) { return }
+  foreach ($pair in @(
+      @('Pearmium Updater', 'updater'),
+      @('Pearmium Notifier', 'check'))) {
+    try {
+      $task = Get-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -ErrorAction SilentlyContinue
+      if (-not $task) { continue }
+      $act = @($task.Actions)[0]
+      if (-not $act -or $act.Execute -ne $launch -or $act.Arguments -ne $pair[1]) {
+        $newAct = New-ScheduledTaskAction -Execute $launch -Argument $pair[1]
+        Set-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -Action $newAct | Out-Null
+        if ($pair[0] -eq 'Pearmium Updater') {
+          $sched = New-Object -ComObject Schedule.Service
+          $sched.Connect()
+          $sched.GetFolder('\Pearmium').GetTask('Pearmium Updater').SetSecurityDescriptor('D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)', 0)
+        }
+        Pear-Log "migrated scheduled task '$($pair[0])' to quiet launcher"
+      }
+    } catch {
+      Pear-Log "WARN: could not sync scheduled task '$($pair[0])': $($_.Exception.Message)"
+    }
+  }
+}
+
+function Pear-EnsureBrowserRegistration {
+  $chromeExe = Join-Path $PEAR_APP 'chrome.exe'
+  if (-not (Test-Path -LiteralPath $chromeExe)) { return }
+  $inst = Join-Path $PEAR_UPD 'install.ps1'
+  if (-not (Test-Path -LiteralPath $inst)) { return }
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  try {
+    $expectedOpen = '"{0}" --single-argument %1' -f $chromeExe
+    $expectedQuoted = '"{0}"' -f $chromeExe
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $ok = $false
+    try {
+      $getVal = {
+        param([string]$sub, [string]$name)
+        $k = $hklm.OpenSubKey($sub, $false)
+        if (-not $k) { return $null }
+        try { return $k.GetValue($name) } finally { $k.Close() }
+      }
+      $regVer = & $getVal 'SOFTWARE\Pearmium' 'ShellRegVersion'
+      $regApp = [string](& $getVal 'SOFTWARE\RegisteredApplications' 'Chromium')
+      $clientCmd = [string](& $getVal 'SOFTWARE\Clients\StartMenuInternet\Chromium\shell\open\command' '')
+      $htmCmd = [string](& $getVal 'SOFTWARE\Classes\ChromiumHTM\shell\open\command' '')
+      $pdfCmd = [string](& $getVal 'SOFTWARE\Classes\ChromiumPDF\shell\open\command' '')
+      $directCmd = [string](& $getVal 'SOFTWARE\Classes\chromium\shell\open\command' '')
+      $appPath = [string](& $getVal 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' '')
+      $ok = ($regVer -eq 1) -and
+            ($regApp -ieq 'Software\Clients\StartMenuInternet\Chromium\Capabilities') -and
+            ($clientCmd -ieq $expectedQuoted) -and
+            ($htmCmd -ieq $expectedOpen) -and
+            ($pdfCmd -ieq $expectedOpen) -and
+            ($directCmd -ieq $expectedOpen) -and
+            ($appPath -ieq $chromeExe)
+    } finally {
+      $hklm.Close()
+    }
+    if (-not $ok) {
+      $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -RegisterBrowser -NoPause 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        Pear-Log "WARN: browser registration exited $($LASTEXITCODE): $($out -join ' ')"
+      } else {
+        Pear-Log 'registered Pearmium with Windows Default Apps'
+      }
+    }
+  } catch {
+    Pear-Log "WARN: could not verify Windows Default Apps registration: $($_.Exception.Message)"
+  }
+}
+
 # --------------------------------------------------------------- install
 function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hashtable]$state) {
   if (@(Pear-BrowserProcesses).Count -gt 0) { return 'in-use' }
+  Pear-Log "installing Pearmium $version into $PEAR_APP..."
+  Pear-Log "stopping $PEAR_ELEV_SVC (if running)..."
+  if (-not (Pear-StopElevationService)) { return 'in-use' }
+  $prevVer = Pear-InstalledVersion
   if (Test-Path -LiteralPath $PEAR_OLD) { Remove-Item -LiteralPath $PEAR_OLD -Recurse -Force }
   $hadOld = Test-Path -LiteralPath $PEAR_APP
   if ($hadOld) {
+    Pear-Log "backing up previous Application\\..."
     try { Rename-Item -LiteralPath $PEAR_APP -NewName (Split-Path $PEAR_OLD -Leaf) }
     catch { Pear-Log "Application\ is in use, deferring: $($_.Exception.Message)"; return 'in-use' }
   }
   try {
+    Pear-Log "moving staged $version into $PEAR_APP..."
     Move-Item -LiteralPath $tree -Destination $PEAR_APP
     # Re-verify where it LANDED. Antivirus quarantining one freshly written DLL,
     # or a cross-volume move that stopped half way, both show up here and nowhere
     # else.
+    Pear-Log "re-verifying installed file hashes ($($files.Count) files)..."
     Pear-VerifyTree $PEAR_APP $files
     $got = Pear-InstalledVersion
     if ($got -ne $version) { throw "installed chrome.exe reports '$got', expected $version" }
+    Pear-Log "registering $PEAR_ELEV_SVC ($version)..."
+    Pear-SyncElevationService $version
   } catch {
     $why = $_.Exception.Message
     Pear-Log "INSTALL FAILED, rolling back: $why"
     if (Test-Path -LiteralPath $PEAR_APP) { Remove-Item -LiteralPath $PEAR_APP -Recurse -Force }
-    if ($hadOld) { Rename-Item -LiteralPath $PEAR_OLD -NewName (Split-Path $PEAR_APP -Leaf) }
+    if ($hadOld) {
+      Rename-Item -LiteralPath $PEAR_OLD -NewName (Split-Path $PEAR_APP -Leaf)
+      if ($prevVer) { try { Pear-SyncElevationService $prevVer } catch { } }
+    }
     throw "install of $version failed and was rolled back: $why"
   }
   # The updater updates itself through the same verified path. Copied only now,
   # after the tree it came in has been verified in place.
+  Pear-Log "updating updater files in $PEAR_UPD..."
   foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PEAR_APP 'updater') -File) {
-    if ($f.Name -like '*.ps1') { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $PEAR_UPD $f.Name) -Force }
+    if ($f.Name -like '*.ps1' -or $f.Name -eq 'pear-launch.exe') { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $PEAR_UPD $f.Name) -Force }
   }
+  Pear-SyncScheduledTasks
+  Pear-EnsureBrowserRegistration
   $un = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmium'
   if (Test-Path -LiteralPath $un) { Set-ItemProperty -LiteralPath $un -Name DisplayVersion -Value $version }
   return 'installed'
@@ -249,6 +428,10 @@ try {
   if ($base -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?$') { throw "BaseUrl '$base' must be https://host" }
   $installed = Pear-InstalledVersion
   $state['installed'] = $installed
+  if ($installed) {
+    Pear-EnsureElevationService $installed
+    Pear-EnsureBrowserRegistration
+  }
 
   $staged = $null
   if ($state.ContainsKey('staged')) { $staged = $state['staged'] }

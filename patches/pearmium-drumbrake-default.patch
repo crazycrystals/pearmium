@@ -1,0 +1,19 @@
+Pearmium: Enable DrumBrake Wasm interpreter by default under --jitless.
+
+OURS. Applied AFTER Trivalent's patches/trivalent/security/adjust-jit-controls.patch.
+With JAVASCRIPT_OPTIMIZER blocked by default, enabling features::kJITMitigation runs
+WebAssembly through DrumBrake (--jitless,--wasm_jitless) while keeping JavaScript JIT
+disabled and preserving ACG (MITIGATION_DYNAMIC_CODE_DISABLE) and CET on Windows.
+
+diff --git a/content/public/common/content_features.cc b/content/public/common/content_features.cc
+--- a/content/public/common/content_features.cc
++++ b/content/public/common/content_features.cc
+@@ -24,7 +24,7 @@
+ 
+ // All features in alphabetical order.
+ 
+-BASE_FEATURE(kJITMitigation, base::FEATURE_DISABLED_BY_DEFAULT);
++BASE_FEATURE(kJITMitigation, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ const base::FeatureParam<bool> kEnableDrumbrakeCompat{
+       &kJITMitigation, "enable_drumbrake_compat", true};

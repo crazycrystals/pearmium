@@ -1,0 +1,403 @@
+Pearmium: Refuse elevated/root browser launches and filter browser CLI flags.
+
+OURS. Applied AFTER Trivalent's patches.
+- Exits cleanly before touching user data if the browser process (`!HasSwitch("type")`)
+  is running elevated/Administrator/SYSTEM on Windows or as uid/euid 0 on POSIX.
+- Filters browser-process command-line switches to an explicit allowlist matching
+  Chromium relaunch/session/logging/PWA flows unless an admin-writable override
+  exists (HKLM / admin-owned Program Files / ProgramData on Windows; root-owned
+  /Library/Application Support/Pearmium/allow-unsafe-flags on macOS;
+  /etc/pearmium/allow-unsafe-flags on Linux).
+
+diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -196,6 +196,8 @@
+       sources += [
+         "app/chrome_exe.rc",
+         "app/chrome_exe_main_win.cc",
++        "app/pearmium_startup_hardening.cc",
++        "app/pearmium_startup_hardening.h",
+         "app/delay_load_failure_hook_win.cc",
+         "app/delay_load_failure_hook_win.h",
+         "app/llvm_profile_util.cc",
+@@ -301,6 +303,8 @@
+       sources += [
+         "app/chrome_dll_resource.h",
+         "app/chrome_main.cc",
++        "app/pearmium_startup_hardening.cc",
++        "app/pearmium_startup_hardening.h",
+         "app/chrome_main.h",
+         "app/chrome_main_delegate.cc",
+         "app/chrome_main_delegate.h",
+@@ -434,6 +438,8 @@
+     sources = [
+       "//base/win/dllmain.cc",
+       "app/chrome_main.cc",
++      "app/pearmium_startup_hardening.cc",
++      "app/pearmium_startup_hardening.h",
+       "app/chrome_main.h",
+       "app/chrome_main_delegate.cc",
+       "app/chrome_main_delegate.h",
+@@ -1345,6 +1351,8 @@
+       "app/chrome_crash_reporter_client_mac.mm",
+       "app/chrome_dll_resource.h",
+       "app/chrome_main.cc",
++      "app/pearmium_startup_hardening.cc",
++      "app/pearmium_startup_hardening.h",
+       "app/chrome_main.h",
+       "app/chrome_main_delegate.cc",
+       "app/chrome_main_delegate.h",
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -40,6 +40,7 @@
+ #include "chrome/app/delay_load_failure_hook_win.h"
+ #include "chrome/app/exit_code_watcher_win.h"
+ #include "chrome/app/main_dll_loader_win.h"
++#include "chrome/app/pearmium_startup_hardening.h"
+ #include "chrome/browser/policy/policy_path_parser.h"
+ #include "chrome/browser/win/chrome_process_finder.h"
+ #include "chrome/chrome_elf/chrome_elf_main.h"
+@@ -286,6 +287,11 @@
+   const std::string process_type =
+       command_line->GetSwitchValueASCII(switches::kProcessType);
+ 
++  if (pearmium::ShouldRefuseElevatedBrowserLaunch(*command_line)) {
++    return 1;
++  }
++  pearmium::SanitizeBrowserCommandLine(command_line);
++
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+   // In non-component mode, chrome.exe contains its own base::FeatureList
+   // instance pointer, which remains nullptr. Attempts to access feature state
+diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
+--- a/chrome/app/chrome_main.cc
++++ b/chrome/app/chrome_main.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/common/chrome_result_codes.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "content/public/app/content_main.h"
++#include "chrome/app/pearmium_startup_hardening.h"
+ #include "content/public/common/content_switches.h"
+ #include "partition_alloc/buildflags.h"
+ 
+@@ -164,6 +165,11 @@
+ 
+   base::CommandLine* command_line(base::CommandLine::ForCurrentProcess());
+ 
++  if (pearmium::ShouldRefuseElevatedBrowserLaunch(*command_line)) {
++    return 1;
++  }
++  pearmium::SanitizeBrowserCommandLine(command_line);
++
+   // Capture the unpolluted command line snapshot in the browser process.
+   // This must happen immediately after CommandLine::Init to ensure we capture
+   // the state before any internal programmatic mutations.
+diff --git a/chrome/app/pearmium_startup_hardening.h b/chrome/app/pearmium_startup_hardening.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/app/pearmium_startup_hardening.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_APP_PEARMIUM_STARTUP_HARDENING_H_
++#define CHROME_APP_PEARMIUM_STARTUP_HARDENING_H_
++
++namespace base {
++class CommandLine;
++}
++
++namespace pearmium {
++
++// Returns true (and reports an error to stderr/logs) if the browser process
++// (`!HasSwitch("type")`) was started with elevated privileges (Administrator /
++// SYSTEM on Windows, uid/euid 0 on POSIX).
++bool ShouldRefuseElevatedBrowserLaunch(const base::CommandLine& command_line);
++
++// Filters browser-process (`!HasSwitch("type")`) switches in-place to an
++// explicit allowlist while preserving positional arguments (URLs, files),
++// unless an admin-writable override is enabled.
++void SanitizeBrowserCommandLine(base::CommandLine* command_line);
++
++}  // namespace pearmium
++
++#endif  // CHROME_APP_PEARMIUM_STARTUP_HARDENING_H_
+diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_startup_hardening.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/app/pearmium_startup_hardening.cc
+@@ -0,0 +1,271 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/app/pearmium_startup_hardening.h"
++
++#include <algorithm>
++#include <array>
++#include <iostream>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/logging.h"
++#include "base/path_service.h"
++#include "build/build_config.h"
++#include "chrome/common/chrome_switches.h"
++#include "content/public/common/content_switches.h"
++
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++
++#include "base/base_paths_win.h"
++#include "base/process/launch.h"
++#include "base/win/access_token.h"
++#include "base/win/registry.h"
++#include "base/win/security_descriptor.h"
++#include "base/win/sid.h"
++#elif BUILDFLAG(IS_POSIX)
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace pearmium {
++namespace {
++
++constexpr auto kAllowedBrowserSwitches = std::to_array<const char*>({
++    // Version / lifecycle / relaunch
++    switches::kVersion,
++    switches::kProductVersion,
++    switches::kRestart,
++    switches::kRestoreLastSession,
++    switches::kUserDataDir,
++    switches::kProfileDirectory,
++    switches::kNoFirstRun,
++#if BUILDFLAG(IS_WIN)
++    switches::kWaitForParentHandle,
++    switches::kIsolated,
++    switches::kSourceSingleArgument,
++    switches::kDoNotDeElevateOnLaunch,
++    switches::kFromBrowserSwitcher,
++    switches::kFromInstaller,
++    switches::kHideIcons,
++    switches::kShowIcons,
++    switches::kStartupForegroundLaunch,
++    switches::kWinJumplistAction,
++    switches::kNotificationLaunchId,
++    switches::kNotificationInlineReply,
++    switches::kSourceAppId,
++    switches::kSourceShortcut,
++    switches::kSourceShortcutLocation,
++    switches::kPwaLauncherVersion,
++    switches::kUninstallAppId,
++#endif  // BUILDFLAG(IS_WIN)
++    // Window / session / PWA mode
++    switches::kGuest,
++    switches::kIncognito,
++    switches::kNoStartupWindow,
++    switches::kOpenInNewWindow,
++    switches::kStartMaximized,
++    switches::kStartFullscreen,
++    switches::kWindowPosition,
++    switches::kWindowSize,
++    switches::kApp,
++    switches::kAppId,
++    switches::kAppLaunchUrlForShortcutsMenuItem,
++    switches::kAppRunOnOsLoginMode,
++#if BUILDFLAG(IS_LINUX)
++    "class",
++#endif  // BUILDFLAG(IS_LINUX)
++    // Logging (matches Trivalent wrapper)
++    switches::kEnableLogging,
++    switches::kLoggingLevel,
++    switches::kLogFile,
++});
++
++bool IsAllowedBrowserSwitch(std::string_view key) {
++  return std::ranges::any_of(kAllowedBrowserSwitches,
++                             [key](const char* allowed) {
++                               return key == allowed;
++                             });
++}
++
++#if BUILDFLAG(IS_WIN)
++constexpr char kWinPrefetchBackgroundSwitch[] = "/prefetch:5";
++constexpr std::string_view kWinPrefetchBackgroundKey = "prefetch:5";
++
++bool IsRunningElevatedWindows() {
++  std::optional<base::win::AccessToken> token =
++      base::win::AccessToken::FromCurrentProcess();
++  if (!token) {
++    return true;  // Fail closed.
++  }
++  if (token->IsElevated()) {
++    return true;
++  }
++  const base::win::Sid user = token->User();
++  if (user == base::win::Sid(base::win::WellKnownSid::kLocalSystem) ||
++      user == base::win::Sid(base::win::WellKnownSid::kLocalService) ||
++      user == base::win::Sid(base::win::WellKnownSid::kNetworkService)) {
++    return true;
++  }
++  // Catch UAC-disabled / RID-500 admin tokens where IsElevated may not fire
++  // via split token alone.
++  if (std::optional<base::win::AccessToken> imp =
++          base::win::AccessToken::FromCurrentProcess(/*impersonation=*/true);
++      imp && imp->IsMember(base::win::WellKnownSid::kBuiltinAdministrators)) {
++    return true;
++  }
++  return false;
++}
++
++bool IsAdminOwnedWinPath(const base::FilePath& path) {
++  const DWORD attrs = ::GetFileAttributesW(path.value().c_str());
++  if (attrs == INVALID_FILE_ATTRIBUTES ||
++      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    return false;
++  }
++  std::optional<base::win::SecurityDescriptor> sd =
++      base::win::SecurityDescriptor::FromFile(path, OWNER_SECURITY_INFORMATION);
++  if (!sd || !sd->owner()) {
++    return false;
++  }
++  return *sd->owner() == base::win::Sid(base::win::WellKnownSid::kLocalSystem) ||
++         *sd->owner() ==
++             base::win::Sid(base::win::WellKnownSid::kBuiltinAdministrators);
++}
++
++bool ReadHklmDwordFlag(const wchar_t* subkey, const wchar_t* value_name) {
++  base::win::RegKey key;
++  DWORD val = 0;
++  if (key.Open(HKEY_LOCAL_MACHINE, subkey, KEY_READ | KEY_WOW64_64KEY) ==
++          ERROR_SUCCESS &&
++      key.ReadValueDW(value_name, &val) == ERROR_SUCCESS) {
++    return val == 1;
++  }
++  return false;
++}
++
++bool IsUnsafeFlagsOverrideEnabled() {
++  if (ReadHklmDwordFlag(L"SOFTWARE\\Pearmium", L"AllowUnsafeFlags") ||
++      ReadHklmDwordFlag(L"SOFTWARE\\Policies\\Chromium",
++                        L"PearmiumAllowUnsafeFlags")) {
++    return true;
++  }
++  for (int key : {base::DIR_PROGRAM_FILES, base::DIR_COMMON_APP_DATA}) {
++    base::FilePath base_dir;
++    if (!base::PathService::Get(key, &base_dir)) {
++      continue;
++    }
++    base::FilePath pear_dir = base_dir.Append(L"Pearmium");
++    base::FilePath flag_file = pear_dir.Append(L"allow-unsafe-flags");
++    if (IsAdminOwnedWinPath(pear_dir) && IsAdminOwnedWinPath(flag_file)) {
++      return true;
++    }
++  }
++  return false;
++}
++#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++bool IsRootOwnedNoWriteFile(const char* dir_path, const char* file_path) {
++  struct stat dir_st = {};
++  if (::lstat(dir_path, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) ||
++      dir_st.st_uid != 0 || (dir_st.st_mode & 0022) != 0) {
++    return false;
++  }
++  struct stat file_st = {};
++  if (::lstat(file_path, &file_st) != 0 || !S_ISREG(file_st.st_mode) ||
++      file_st.st_uid != 0 || (file_st.st_mode & 0022) != 0) {
++    return false;
++  }
++  return true;
++}
++
++bool IsUnsafeFlagsOverrideEnabled() {
++#if BUILDFLAG(IS_MAC)
++  return IsRootOwnedNoWriteFile(
++      "/Library/Application Support/Pearmium",
++      "/Library/Application Support/Pearmium/allow-unsafe-flags");
++#else
++  return IsRootOwnedNoWriteFile("/etc/pearmium",
++                                "/etc/pearmium/allow-unsafe-flags");
++#endif
++}
++#endif  // BUILDFLAG(IS_WIN)
++
++}  // namespace
++
++bool ShouldRefuseElevatedBrowserLaunch(const base::CommandLine& command_line) {
++  if (command_line.HasSwitch(switches::kProcessType)) {
++    return false;
++  }
++#if BUILDFLAG(IS_WIN)
++  if (!IsRunningElevatedWindows()) {
++    return false;
++  }
++  base::RouteStdioToConsole(/*create_console_if_not_found=*/false);
++  std::cerr << "Pearmium refuses to run as Administrator or SYSTEM."
++            << std::endl;
++  LOG(ERROR) << "Pearmium refuses to run as Administrator or SYSTEM.";
++  return true;
++#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
++  if (::geteuid() != 0 && ::getuid() != 0) {
++    return false;
++  }
++  std::cerr << "Pearmium refuses to run as root." << std::endl;
++  LOG(ERROR) << "Pearmium refuses to run as root.";
++  return true;
++#else
++  return false;
++#endif
++}
++
++void SanitizeBrowserCommandLine(base::CommandLine* command_line) {
++  if (!command_line || command_line->HasSwitch(switches::kProcessType)) {
++    return;
++  }
++  if (IsUnsafeFlagsOverrideEnabled()) {
++    return;
++  }
++
++  base::CommandLine filtered(command_line->GetProgram());
++  filtered.CopySwitchesFrom(*command_line, kAllowedBrowserSwitches);
++
++#if BUILDFLAG(IS_WIN)
++  if (command_line->HasSwitch(kWinPrefetchBackgroundKey)) {
++    filtered.AppendSwitchNative(kWinPrefetchBackgroundSwitch,
++                                base::CommandLine::StringViewType());
++  }
++  if (command_line->HasSingleArgumentSwitch()) {
++    filtered.AppendSwitch(switches::kSourceSingleArgument);
++  }
++#endif  // BUILDFLAG(IS_WIN)
++
++  for (const auto& [name, value] : command_line->GetSwitches()) {
++    if (IsAllowedBrowserSwitch(name)) {
++      continue;
++    }
++#if BUILDFLAG(IS_WIN)
++    if (name == kWinPrefetchBackgroundKey) {
++      continue;
++    }
++#endif  // BUILDFLAG(IS_WIN)
++    LOG(WARNING) << "Pearmium: stripped disallowed CLI switch --" << name;
++  }
++
++  const base::CommandLine::StringVector args = command_line->GetArgs();
++  if (!args.empty()) {
++    filtered.AppendArgNative(FILE_PATH_LITERAL("--"));
++    for (const auto& arg : args) {
++      filtered.AppendArgNative(arg);
++    }
++  }
++
++  *command_line = std::move(filtered);
++}
++
++}  // namespace pearmium

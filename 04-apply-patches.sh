@@ -196,6 +196,18 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-staged-update-relaunch-mac.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-trivalent-win-filepath.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-cross-no-debugger-dlls.patch"
 
+# Refuse elevated/root launch and filter browser CLI flags to an explicit allowlist.
+apply_pear_patch "$PEAR_PATCHES/pearmium-startup-hardening.patch"
+
+# Enable DrumBrake Wasm interpreter by default under --jitless (preserves ACG + CET).
+apply_pear_patch "$PEAR_PATCHES/pearmium-drumbrake-default.patch"
+
+# Default biometric/Windows Hello re-auth before password filling on desktop.
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-hello-biometric-default.patch"
+
+# Enable Windows Isolated Browser (token security attribute, DACL lockdown, sanitized env).
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-isolated-browser.patch"
+
 # chrome://pearmium-faq page.
 apply_pear_patch "$PEAR_PATCHES/pearmium-faq-page.patch"
 
