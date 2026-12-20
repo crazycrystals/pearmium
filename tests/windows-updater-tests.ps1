@@ -216,9 +216,15 @@ Ok 'install.ps1 default browser registry spec matches Chromium ShellUtil' {
   $exe = 'C:\Program Files\Pearmium\Application\chrome.exe'
   $spec = Pear-GetDefaultBrowserSpec $exe
   $map = @{}
-  foreach ($k in $spec.Keys) { $map[$k.Subkey] = $k.Values }
+  foreach ($k in $spec.Keys) {
+    if ($k.Subkey -like 'SOFTWARE\Software\*') { throw "double SOFTWARE prefix: $($k.Subkey)" }
+    $map[$k.Subkey] = $k.Values
+  }
   if ($map['SOFTWARE\RegisteredApplications']['Chromium'] -ne 'Software\Clients\StartMenuInternet\Chromium\Capabilities') {
     throw 'RegisteredApplications mismatch'
+  }
+  if (-not $map.Contains('SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities')) {
+    throw 'Capabilities subkey missing'
   }
   if ($map['SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities']['ApplicationName'] -ne 'Pearmium') {
     throw 'Capabilities ApplicationName mismatch'

@@ -290,8 +290,23 @@ function Pear-EnsureElevationService([string]$version) {
 }
 
 function Pear-SyncScheduledTasks {
-  if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return }
+  $srcLaunch = Join-Path (Join-Path $PEAR_APP 'updater') 'pear-launch.exe'
   $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
+  if (Test-Path -LiteralPath $srcLaunch) {
+    try {
+      $needCopy = -not (Test-Path -LiteralPath $launch)
+      if (-not $needCopy) {
+        $needCopy = (Get-FileHash -LiteralPath $srcLaunch -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $launch -Algorithm SHA256).Hash
+      }
+      if ($needCopy) {
+        Copy-Item -LiteralPath $srcLaunch -Destination $launch -Force
+        Pear-Log 'copied pear-launch.exe into Updater\'
+      }
+    } catch {
+      Pear-Log "WARN: could not copy pear-launch.exe: $($_.Exception.Message)"
+    }
+  }
+  if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return }
   if (-not (Test-Path -LiteralPath $launch)) { return }
   foreach ($pair in @(
       @('Pearmium Updater', 'updater'),
@@ -336,6 +351,7 @@ function Pear-EnsureBrowserRegistration {
       }
       $regVer = & $getVal 'SOFTWARE\Pearmium' 'ShellRegVersion'
       $regApp = [string](& $getVal 'SOFTWARE\RegisteredApplications' 'Chromium')
+      $capApp = [string](& $getVal 'SOFTWARE\Clients\StartMenuInternet\Chromium\Capabilities' 'ApplicationName')
       $clientCmd = [string](& $getVal 'SOFTWARE\Clients\StartMenuInternet\Chromium\shell\open\command' '')
       $htmCmd = [string](& $getVal 'SOFTWARE\Classes\ChromiumHTM\shell\open\command' '')
       $pdfCmd = [string](& $getVal 'SOFTWARE\Classes\ChromiumPDF\shell\open\command' '')
@@ -343,6 +359,7 @@ function Pear-EnsureBrowserRegistration {
       $appPath = [string](& $getVal 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe' '')
       $ok = ($regVer -eq 1) -and
             ($regApp -ieq 'Software\Clients\StartMenuInternet\Chromium\Capabilities') -and
+            ($capApp -eq 'Pearmium') -and
             ($clientCmd -ieq $expectedQuoted) -and
             ($htmCmd -ieq $expectedOpen) -and
             ($pdfCmd -ieq $expectedOpen) -and
@@ -361,6 +378,43 @@ function Pear-EnsureBrowserRegistration {
     }
   } catch {
     Pear-Log "WARN: could not verify Windows Default Apps registration: $($_.Exception.Message)"
+  }
+}
+
+function Pear-EnsurePolicies {
+  $inst = Join-Path $PEAR_UPD 'install.ps1'
+  if (-not (Test-Path -LiteralPath $inst)) { return }
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  try {
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $ok = $false
+    try {
+      $getVal = {
+        param([string]$sub, [string]$name)
+        $k = $hklm.OpenSubKey($sub, $false)
+        if (-not $k) { return $null }
+        try { return $k.GetValue($name) } finally { $k.Close() }
+      }
+      $ok = ($null -ne (& $getVal 'SOFTWARE\Pearmium' 'ExtensionPolicyMode')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ApplicationBoundEncryptionEnabled')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'DynamicCodeSettings')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProcessIsolationEnabled')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BlockExternalExtensions')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BrowserLegacyExtensionPointsBlocked')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings'))
+    } finally {
+      $hklm.Close()
+    }
+    if (-not $ok) {
+      $out = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -EnsurePolicies -NoPause 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        Pear-Log "WARN: policy init exited $($LASTEXITCODE): $($out -join ' ')"
+      } else {
+        Pear-Log 'applied missing HKLM hardening policies'
+      }
+    }
+  } catch {
+    Pear-Log "WARN: could not verify HKLM policies: $($_.Exception.Message)"
   }
 }
 
@@ -408,6 +462,7 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   }
   Pear-SyncScheduledTasks
   Pear-EnsureBrowserRegistration
+  Pear-EnsurePolicies
   $un = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmium'
   if (Test-Path -LiteralPath $un) { Set-ItemProperty -LiteralPath $un -Name DisplayVersion -Value $version }
   return 'installed'
@@ -430,7 +485,9 @@ try {
   $state['installed'] = $installed
   if ($installed) {
     Pear-EnsureElevationService $installed
+    Pear-SyncScheduledTasks
     Pear-EnsureBrowserRegistration
+    Pear-EnsurePolicies
   }
 
   $staged = $null

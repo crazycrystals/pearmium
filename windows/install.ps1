@@ -6,6 +6,7 @@
 param(
   [switch]$Uninstall,
   [switch]$RegisterBrowser,
+  [switch]$EnsurePolicies,
   [ValidateSet('', 'x64', 'arm64')][string]$Cpu = '',
   [string]$BaseUrl = '',
   [string[]]$AllowExtensions = @(),
@@ -241,7 +242,7 @@ function Pear-GetDefaultBrowserSpec([string]$chromeExe) {
   $pdfIcon = '{0},4' -f $chromeExe
   $capRel = "Software\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME\Capabilities"
   $clientSubkey = "SOFTWARE\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME"
-  $capSubkey = "SOFTWARE\$capRel"
+  $capSubkey = "$clientSubkey\Capabilities"
 
   $keys = New-Object System.Collections.Generic.List[object]
   foreach ($p in @(
@@ -337,6 +338,19 @@ function Pear-DeleteHklmTree([Microsoft.Win32.RegistryKey]$hklm, [string]$subkey
   }
 }
 
+function Pear-CleanupStrayDoubleSoftwareKey([Microsoft.Win32.RegistryKey]$hklm) {
+  $bad = "SOFTWARE\Software\Clients\StartMenuInternet\$PEAR_BASE_APP_NAME"
+  Pear-DeleteHklmTree $hklm $bad
+  foreach ($parent in 'SOFTWARE\Software\Clients\StartMenuInternet', 'SOFTWARE\Software\Clients', 'SOFTWARE\Software') {
+    $k = $hklm.OpenSubKey($parent, $false)
+    if ($k) {
+      $empty = ($k.SubKeyCount -eq 0 -and $k.ValueCount -eq 0)
+      $k.Close()
+      if ($empty) { $hklm.DeleteSubKey($parent, $false) }
+    }
+  }
+}
+
 function Pear-RegisterBrowser {
   $chromeExe = Join-Path $PEAR_APP 'chrome.exe'
   if (-not (Test-Path -LiteralPath $chromeExe)) { return }
@@ -346,6 +360,7 @@ function Pear-RegisterBrowser {
     foreach ($entry in $spec.Keys) {
       Pear-SetHklmValues $hklm $entry.Subkey $entry.Values
     }
+    Pear-CleanupStrayDoubleSoftwareKey $hklm
     $pdfOw = $hklm.OpenSubKey('SOFTWARE\Classes\.pdf\OpenWithProgids', $true)
     if ($pdfOw) {
       try { $pdfOw.DeleteValue($PEAR_HTML_PROGID, $false) } finally { $pdfOw.Close() }
@@ -395,20 +410,21 @@ function Pear-UnregisterBrowser {
     if ($null -ne $appPathVal -and [string]$appPathVal -ieq $chromeExe) {
       Pear-DeleteHklmTree $hklm $appPathSub
     }
-    if ($htmOurs) {
-      foreach ($ext in $PEAR_FILE_EXTS) {
-        $ow = $hklm.OpenSubKey("SOFTWARE\Classes\$ext\OpenWithProgids", $true)
-        if ($ow) { try { $ow.DeleteValue($PEAR_HTML_PROGID, $false) } finally { $ow.Close() } }
+      if ($htmOurs) {
+        foreach ($ext in $PEAR_FILE_EXTS) {
+          $ow = $hklm.OpenSubKey("SOFTWARE\Classes\$ext\OpenWithProgids", $true)
+          if ($ow) { try { $ow.DeleteValue($PEAR_HTML_PROGID, $false) } finally { $ow.Close() } }
+        }
       }
-    }
-    $owPdf = $hklm.OpenSubKey('SOFTWARE\Classes\.pdf\OpenWithProgids', $true)
-    if ($owPdf) {
-      try {
-        if ($pdfOurs) { $owPdf.DeleteValue($PEAR_PDF_PROGID, $false) }
-        if ($htmOurs) { $owPdf.DeleteValue($PEAR_HTML_PROGID, $false) }
-      } finally { $owPdf.Close() }
-    }
-  } finally {
+      $owPdf = $hklm.OpenSubKey('SOFTWARE\Classes\.pdf\OpenWithProgids', $true)
+      if ($owPdf) {
+        try {
+          if ($pdfOurs) { $owPdf.DeleteValue($PEAR_PDF_PROGID, $false) }
+          if ($htmOurs) { $owPdf.DeleteValue($PEAR_HTML_PROGID, $false) }
+        } finally { $owPdf.Close() }
+      }
+      Pear-CleanupStrayDoubleSoftwareKey $hklm
+    } finally {
     $hklm.Close()
   }
   Pear-NotifyShellAssocChanged
@@ -420,7 +436,7 @@ $hasPolicyMutation = $LockExtensions -or $UnlockExtensions -or $ResetExtensions 
                      (@($AllowExtensions).Count -gt 0) -or (@($RemoveAllowedExtensions).Count -gt 0)
 
 # Read-only status works without elevation.
-if ($ShowPolicy -and -not $Uninstall -and -not $RegisterBrowser -and -not $hasPolicyMutation) {
+if ($ShowPolicy -and -not $Uninstall -and -not $RegisterBrowser -and -not $EnsurePolicies -and -not $hasPolicyMutation) {
   Pear-ShowPolicy
   exit 0
 }
@@ -433,6 +449,7 @@ if (-not $isElevated) {
   $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
   if ($Uninstall) { $a += '-Uninstall' }
   if ($RegisterBrowser) { $a += '-RegisterBrowser' }
+  if ($EnsurePolicies) { $a += '-EnsurePolicies' }
   if ($Cpu) { $a += @('-Cpu', $Cpu) }
   if ($BaseUrl) { $a += @('-BaseUrl', ('"{0}"' -f $BaseUrl)) }
   if (@($AllowExtensions).Count -gt 0) { $a += @('-AllowExtensions', ('"{0}"' -f ($AllowExtensions -join ','))) }
@@ -499,7 +516,7 @@ function Pear-RemoveTasks {
 }
 
 # ------------------------------------------------------- policy-only action
-if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not $Cpu -and -not $BaseUrl -and (Test-Path -LiteralPath $PEAR_APP)) {
+if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not $EnsurePolicies -and -not $Cpu -and -not $BaseUrl -and (Test-Path -LiteralPath $PEAR_APP)) {
   try {
     if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
     if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
@@ -562,6 +579,21 @@ if ($RegisterBrowser) {
     Pear-Done 0
   } catch {
     Write-Host "REGISTER FAILED: $($_.Exception.Message)"
+    Pear-Done 1
+  }
+}
+
+# -------------------------------------------------------- ensure-policies
+if ($EnsurePolicies) {
+  try {
+    $mode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' 'locked'
+    $ids = @(Pear-ReadAllowedExtensions)
+    $unsafe = if ((Pear-GetRegStr $PEAR_REG 'AllowUnsafeFlags' '') -eq '') { 0 } else { $null }
+    $iso = if ((Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '') -eq '') { 1 } else { $null }
+    Pear-ApplyPolicies $mode $ids $unsafe $iso
+    Pear-Done 0
+  } catch {
+    Write-Host "POLICY INIT FAILED: $($_.Exception.Message)"
     Pear-Done 1
   }
 }
