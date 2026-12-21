@@ -20,8 +20,33 @@ PEAR_IDENTITY="${PEAR_IDENTITY:-}"
 PEAR_PROFILE_DIR="${PEAR_PROFILE_DIR:-Chromium}"
 PEAR_CSREQ="${PEAR_CSREQ:-$PEAR_LOCAL/pearmium-designated.csreq}"
 
-# shellcheck source=/dev/null
-[ -f "$PEAR_CONF" ] && . "$PEAR_CONF"
+# Parse updater.conf as plain KEY=VALUE pairs (never source untrusted shell code).
+pear_load_conf() {
+  local line key val
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key=${line%%=*}
+    val=${line#*=}
+    case "$val" in
+      \"*\") val=${val#\"}; val=${val%\"} ;;
+      \'*\') val=${val#\'}; val=${val%\'} ;;
+    esac
+    case "$key" in
+      PEAR_BASEURL)     PEAR_BASEURL="$val" ;;
+      PEAR_IDENTITY)    PEAR_IDENTITY="$val" ;;
+      PEAR_INSTALL_DIR) PEAR_INSTALL_DIR="$val" ;;
+      PEAR_PROFILE_DIR) PEAR_PROFILE_DIR="$val" ;;
+      PEAR_CSREQ)       PEAR_CSREQ="$val" ;;
+    esac
+  done < "$1"
+}
+pear_load_conf "$PEAR_CONF"
+case "${PEAR_BASEURL:-}" in
+  ''|https://*) ;;
+  *) PEAR_BASEURL="" ;;
+esac
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_STAGE"
 exec >> "$PEAR_LOG" 2>&1
@@ -655,121 +680,76 @@ else
 fi
 [ -d "$PEAR_STAGE/$PEAR_APP_NAME" ] || { pear_warn "no app in archive"; exit 1; }
 
-# Verify bundle signature, pinned csreq, helper JIT entitlements, and profile pin.
+# Fail closed: require build-box signing and pinned designated requirement.
 PEAR_IS_SIGNED=$(pear_json_get "$PEAR_MANIFEST" signed 0) || PEAR_IS_SIGNED=0
+if [ "$PEAR_IS_SIGNED" != "1" ]; then
+  pear_warn "manifest does not advertise a build-box signature (signed=$PEAR_IS_SIGNED) - refusing unsigned fallback"
+  exit 1
+fi
+pear_say "artifact is signed on the build box - verifying pinned signature"
 
-if [ "$PEAR_IS_SIGNED" = "1" ]; then
-  pear_say "artifact is signed on the build box - verifying instead of signing"
+if [ ! -f "$PEAR_CSREQ" ]; then
+  pear_warn "no designated-requirement blob at $PEAR_CSREQ"
+  pear_warn "cannot verify provenance - refusing (re-run 09-setup-autoupdate.sh)"
+  exit 1
+fi
 
-  if [ ! -f "$PEAR_CSREQ" ]; then
-    pear_warn "no designated-requirement blob at $PEAR_CSREQ"
-    pear_warn "cannot verify provenance - refusing (re-run 09-setup-autoupdate.sh)"
-    exit 1
+# 1. Is the signature structurally sound, all the way down? This is the check
+#    rcodesign cannot do on Linux, so it is the authoritative one.
+if ! /usr/bin/codesign --verify --deep --strict "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
+      | sed 's/^/    /'; then
+  pear_warn "codesign --verify --deep --strict FAILED - refusing to install"
+  exit 1
+fi
+pear_say "signature is valid and complete"
+
+# 2. Was it signed by OUR certificate? --verify alone would happily accept a
+#    bundle signed by anyone, so this is the step that establishes provenance.
+if ! /usr/bin/codesign --verify -R "$PEAR_CSREQ" "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
+      | sed 's/^/    /'; then
+  pear_warn "bundle does not satisfy the pinned designated requirement"
+  pear_warn "it was NOT signed by our certificate - refusing to install"
+  exit 1
+fi
+pear_say "satisfies the pinned designated requirement (org.chromium.Chromium + our leaf)"
+
+# Verify every Renderer/GPU helper carries allow-jit.
+PEAR_JIT_MISSING=""
+PEAR_JIT_OK=0
+while IFS= read -r pear_helper; do
+  [ -n "$pear_helper" ] || continue
+  case "$(basename "$pear_helper")" in
+    *Renderer*|*GPU*) ;;
+    *) continue ;;
+  esac
+  pear_exec_path="$pear_helper/Contents/MacOS/$(basename "${pear_helper%.app}")"
+  [ -f "$pear_exec_path" ] || pear_exec_path="$pear_helper"
+  if /usr/bin/codesign -d --entitlements - --xml "$pear_exec_path" 2>/dev/null \
+       | grep -q 'com.apple.security.cs.allow-jit'; then
+    PEAR_JIT_OK=$((PEAR_JIT_OK + 1))
+  else
+    PEAR_JIT_MISSING="$PEAR_JIT_MISSING$(basename "$pear_helper"); "
   fi
-
-  # 1. Is the signature structurally sound, all the way down? This is the check
-  #    rcodesign cannot do on Linux, so it is the authoritative one.
-  if ! /usr/bin/codesign --verify --deep --strict "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
-        | sed 's/^/    /'; then
-    pear_warn "codesign --verify --deep --strict FAILED - refusing to install"
-    exit 1
-  fi
-  pear_say "signature is valid and complete"
-
-  # 2. Was it signed by OUR certificate? --verify alone would happily accept a
-  #    bundle signed by anyone, so this is the step that establishes provenance.
-  if ! /usr/bin/codesign --verify -R "$PEAR_CSREQ" "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
-        | sed 's/^/    /'; then
-    pear_warn "bundle does not satisfy the pinned designated requirement"
-    pear_warn "it was NOT signed by our certificate - refusing to install"
-    exit 1
-  fi
-  pear_say "satisfies the pinned designated requirement (org.chromium.Chromium + our leaf)"
-
-  # Verify every Renderer/GPU helper carries allow-jit.
-  PEAR_JIT_MISSING=""
-  PEAR_JIT_OK=0
-  while IFS= read -r pear_helper; do
-    [ -n "$pear_helper" ] || continue
-    case "$(basename "$pear_helper")" in
-      *Renderer*|*GPU*) ;;
-      *) continue ;;
-    esac
-    pear_exec_path="$pear_helper/Contents/MacOS/$(basename "${pear_helper%.app}")"
-    [ -f "$pear_exec_path" ] || pear_exec_path="$pear_helper"
-    if /usr/bin/codesign -d --entitlements - --xml "$pear_exec_path" 2>/dev/null \
-         | grep -q 'com.apple.security.cs.allow-jit'; then
-      PEAR_JIT_OK=$((PEAR_JIT_OK + 1))
-    else
-      PEAR_JIT_MISSING="$PEAR_JIT_MISSING$(basename "$pear_helper"); "
-    fi
-  done <<EOF
+done <<EOF
 $(find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
 EOF
-  if [ -n "$PEAR_JIT_MISSING" ]; then
-    pear_warn "these renderer/GPU helpers are signed WITHOUT allow-jit: $PEAR_JIT_MISSING"
-    pear_warn "the build box signed an incomplete entitlement set - refusing to install"
-    pear_warn "fix 15-sign-bundle.sh's helper classification and rebuild"
-    exit 1
-  fi
-  pear_say "all $PEAR_JIT_OK renderer/GPU helpers carry allow-jit"
-
-  # Verify CrProductDirName (editing Info.plist after signing would invalidate signature).
-  PEAR_GOT_PROFILE=$(/usr/bin/defaults read \
-    "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Info" CrProductDirName 2>/dev/null || echo "")
-  if [ "$PEAR_GOT_PROFILE" != "$PEAR_PROFILE_DIR" ]; then
-    pear_warn "CrProductDirName is '$PEAR_GOT_PROFILE', expected '$PEAR_PROFILE_DIR'"
-    pear_warn "installing would relocate the profile and orphan history/logins - refusing"
-    exit 1
-  fi
-  pear_say "profile dir pinned correctly on the build box: $PEAR_GOT_PROFILE"
-
-else
-# Legacy local-signing path for pre-rcodesign artifacts.
-pear_warn "artifact is unsigned - falling back to signing locally"
-
-PEAR_ENT_WANT=$(pear_json_get "$PEAR_MANIFEST" entitlements -1) || PEAR_ENT_WANT=-1
-
-if [ -d "$PEAR_STAGE/entitlements" ]; then
-  PEAR_ENT_DIR="$PEAR_STAGE/entitlements"
-  PEAR_ENT_GOT=$(ls -1 "$PEAR_ENT_DIR"/*.plist 2>/dev/null | wc -l | tr -d ' ')
-  pear_say "using $PEAR_ENT_GOT entitlement plist(s) shipped with this build"
-  # A manifest that promises more than the archive contains means a packaging or
-  # transport defect. Signing with a partial set is a silent downgrade, so stop.
-  if [ "$PEAR_ENT_WANT" -ge 0 ] && [ "$PEAR_ENT_GOT" -ne "$PEAR_ENT_WANT" ]; then
-    pear_warn "entitlement count mismatch - manifest says $PEAR_ENT_WANT, archive has $PEAR_ENT_GOT"
-    pear_warn "refusing to sign with an incomplete set"
-    exit 1
-  fi
-elif [ "$PEAR_ENT_WANT" -gt 0 ]; then
-  # Manifest says they were shipped, but they are not here.
-  pear_warn "manifest promises $PEAR_ENT_WANT entitlement plist(s) but none are in the archive"
-  exit 1
-else
-  # Pre-entitlements artifact ("entitlements" absent from the manifest). Falling
-  # back is the only option, but it is the stale-signing path, so say so loudly.
-  PEAR_ENT_DIR="$PEAR_LOCAL/entitlements"
-  pear_warn "this artifact ships no entitlements; falling back to the copy from install time"
-  pear_warn "that set may be stale - rebuild with a current 07-package.sh to fix"
-fi
-
-# Pin profile dir before local signing.
-/usr/libexec/PlistBuddy \
-  -c "Add :CrProductDirName string $PEAR_PROFILE_DIR" \
-  "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Info.plist" > /dev/null 2>&1 \
-  || /usr/libexec/PlistBuddy \
-       -c "Set :CrProductDirName $PEAR_PROFILE_DIR" \
-       "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Info.plist" > /dev/null 2>&1 \
-  || pear_warn "could not pin CrProductDirName"
-
-# ------------------------------------------------------------ sign
-if ! pear_codesign_bundle "$PEAR_STAGE/$PEAR_APP_NAME" "$PEAR_ENT_DIR" "$PEAR_IDENTITY"; then
-  pear_warn "signing failed - NOT installing (an unsigned app cannot run on arm64 anyway)"
+if [ -n "$PEAR_JIT_MISSING" ]; then
+  pear_warn "these renderer/GPU helpers are signed WITHOUT allow-jit: $PEAR_JIT_MISSING"
+  pear_warn "the build box signed an incomplete entitlement set - refusing to install"
+  pear_warn "fix 15-sign-bundle.sh's helper classification and rebuild"
   exit 1
 fi
-pear_verify_bundle "$PEAR_STAGE/$PEAR_APP_NAME"
+pear_say "all $PEAR_JIT_OK renderer/GPU helpers carry allow-jit"
 
-fi   # end of the signed-on-box / sign-locally split
+# Verify CrProductDirName (editing Info.plist after signing would invalidate signature).
+PEAR_GOT_PROFILE=$(/usr/bin/defaults read \
+  "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Info" CrProductDirName 2>/dev/null || echo "")
+if [ "$PEAR_GOT_PROFILE" != "$PEAR_PROFILE_DIR" ]; then
+  pear_warn "CrProductDirName is '$PEAR_GOT_PROFILE', expected '$PEAR_PROFILE_DIR'"
+  pear_warn "installing would relocate the profile and orphan history/logins - refusing"
+  exit 1
+fi
+pear_say "profile dir pinned correctly on the build box: $PEAR_GOT_PROFILE"
 
 # ------------------------------------------------------- install
 PEAR_EXEC="${PEAR_APP_NAME%.app}"
@@ -817,7 +797,7 @@ xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null
 
 # Verify the new binary actually starts before clearing rollback/update-ready.
 PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1)
-if [ -n "$PEAR_SMOKE" ] && printf '%s' "$PEAR_SMOKE" | grep -q "$PEAR_VERSION"; then
+if [ -n "$PEAR_SMOKE" ] && printf '%s' "$PEAR_SMOKE" | grep -qF "$PEAR_VERSION"; then
   pear_say "smoke test OK: $PEAR_SMOKE"
   pear_ready_clear "installed successfully"
   rm -rf "$PEAR_INSTALLED_APP.pear-old"

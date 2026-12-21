@@ -108,6 +108,10 @@ pear_skip=0
 pear_excl=0
 pear_failed_list=""
 
+PEAR_DRY_LOG=$(mktemp /tmp/pear-dry.XXXXXX)
+PEAR_APPLY_LOG=$(mktemp /tmp/pear-apply.XXXXXX)
+trap 'rm -f "$PEAR_DRY_LOG" "$PEAR_APPLY_LOG"' EXIT
+
 apply_pear_patch() {
   local pear_file="$1"
   local pear_name
@@ -122,25 +126,25 @@ apply_pear_patch() {
     pear_skip=$((pear_skip+1))
     return
   fi
-  if patch -p1 --dry-run --fuzz="$PEAR_FUZZ" -i "$pear_file" > /tmp/pear-dry.log 2>&1; then
-    patch -p1 --fuzz="$PEAR_FUZZ" -i "$pear_file" > /tmp/pear-apply.log 2>&1
+  if patch -p1 --dry-run --fuzz="$PEAR_FUZZ" -i "$pear_file" > "$PEAR_DRY_LOG" 2>&1; then
+    patch -p1 --fuzz="$PEAR_FUZZ" -i "$pear_file" > "$PEAR_APPLY_LOG" 2>&1
     # Report fuzz explicitly. A fuzzed hunk is where a wrong-but-plausible
     # landing happens, so it should be visible rather than buried in "clean".
-    if grep -q "with fuzz" /tmp/pear-apply.log; then
-      echo "  FUZZED  $pear_name ($(grep -c 'with fuzz' /tmp/pear-apply.log) hunk(s))"
+    if grep -q "with fuzz" "$PEAR_APPLY_LOG"; then
+      echo "  FUZZED  $pear_name ($(grep -c 'with fuzz' "$PEAR_APPLY_LOG") hunk(s))"
     fi
     pear_ok=$((pear_ok+1))
   else
     # If a later patch shifted context, patch(1) detects it via reverse heuristic.
-    if grep -q "Reversed (or previously applied) patch detected" /tmp/pear-dry.log; then
+    if grep -q "Reversed (or previously applied) patch detected" "$PEAR_DRY_LOG"; then
       pear_skip=$((pear_skip+1))
       return
     fi
     echo "  FAILED  $pear_name"
-    grep -E "FAILED|Hunk #|can't find file|No file to patch" /tmp/pear-dry.log | head -8 | sed 's/^/      /'
+    grep -E "FAILED|Hunk #|can't find file|No file to patch" "$PEAR_DRY_LOG" | head -8 | sed 's/^/      /'
     # Apply anyway so the damage is inspectable rather than invisible.
-    patch -p1 --fuzz="$PEAR_FUZZ" --forward -i "$pear_file" > /tmp/pear-apply.log 2>&1
-    echo "      failed hunks: $(grep -c 'FAILED' /tmp/pear-apply.log || true)"
+    patch -p1 --fuzz="$PEAR_FUZZ" --forward -i "$pear_file" > "$PEAR_APPLY_LOG" 2>&1
+    echo "      failed hunks: $(grep -c 'FAILED' "$PEAR_APPLY_LOG" || true)"
     pear_fail=$((pear_fail+1)); pear_failed_list="$pear_failed_list $pear_name"
   fi
 }

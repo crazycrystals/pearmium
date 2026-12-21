@@ -68,14 +68,20 @@ function Pear-Register {
   Set-ItemProperty -LiteralPath $c -Name '(default)' -Value 'URL:Pearmium Updater'
   Set-ItemProperty -LiteralPath $c -Name 'URL Protocol' -Value ''
   $launch = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-launch.exe'
-  $me = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-notify.ps1'
   if (Test-Path -LiteralPath $launch) {
     $cmd = '"{0}" "%1"' -f $launch
+    Set-ItemProperty -LiteralPath "$c\shell\open\command" -Name '(default)' -Value $cmd
   } else {
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $cmd = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" -Action "%1"' -f $ps, $me
+    Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'Pearmium\notifier.log') -Encoding ASCII `
+      -Value ('{0} WARN: pear-launch.exe missing; skipping pearmium-update protocol registration' -f (Get-Date -Format o)) -ErrorAction SilentlyContinue
   }
-  Set-ItemProperty -LiteralPath "$c\shell\open\command" -Name '(default)' -Value $cmd
+}
+
+function Pear-RandomHex([int]$numBytes) {
+  $buf = New-Object byte[] $numBytes
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($buf) } finally { $rng.Dispose() }
+  return ([BitConverter]::ToString($buf) -replace '-', '').ToLowerInvariant()
 }
 
 # ------------------------------------------------------------------ toasts
@@ -127,7 +133,7 @@ function Pear-Check {
 
   if ($state -eq 'update-ready' -and $staged) {
     if (Pear-Due 'last-ready' $staged $PEAR_REMIND_SECS) {
-      $nonce = -join ((1..16) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+      $nonce = Pear-RandomHex 16
       Pear-Set 'restart-nonce' $nonce
       $btn = '<action content="Restart &amp; Update" activationType="protocol" arguments="pearmium-update:restart?n=' + $nonce + '"/>' +
              '<action content="Later" activationType="system" arguments="dismiss"/>'
@@ -212,7 +218,7 @@ function Pear-Restart([string]$nonce) {
   if ((Pear-S $s 'state') -ne 'update-ready' -or -not $staged) { return }
 
   # Hand off to a visible console window so the user sees live updater progress and logs.
-  $uiToken = -join ((1..16) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+  $uiToken = Pear-RandomHex 16
   Pear-Set 'ui-token' $uiToken
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   Start-Process -FilePath $ps -WindowStyle Normal -ArgumentList @(

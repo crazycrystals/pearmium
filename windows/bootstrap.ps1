@@ -55,10 +55,23 @@ try {
   # updater reuses this zip instead of fetching it again.
   $data = Join-Path $env:ProgramData 'Pearmium'
   $stage = Join-Path $data 'stage'
-  New-Item -ItemType Directory -Path $data -Force | Out-Null
-  & icacls.exe $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
+  if (-not (Test-Path -LiteralPath $data)) { New-Item -ItemType Directory -Path $data -Force | Out-Null }
+  if (((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing to use reparse point/junction: $data"
+  }
+  if (Test-Path -LiteralPath $stage) {
+    if (((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing to use reparse point/junction: $stage"
+    }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $stage -Force -Recurse -ErrorAction SilentlyContinue)) {
+      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing reparse point inside stage: $($sub.FullName)"
+      }
+    }
+  }
+  & icacls.exe $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls on $data failed" }
-  New-Item -ItemType Directory -Path $stage -Force | Out-Null
+  if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }
   $zip = Join-Path $stage $p.filename
   if (-not ((Test-Path -LiteralPath $zip) -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $p.sha256)) {
     Write-Host "Downloading $($p.filename) ($([int]($p.size_bytes / 1MB)) MB)..."

@@ -104,14 +104,31 @@ function Pear-BrowserProcesses {
     })
 }
 
+function Pear-AssertNoReparsePoint([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $item = Get-Item -LiteralPath $path -Force
+  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing to use reparse point/junction: $path"
+  }
+}
+
 function Pear-SecureDataDir {
-  # ProgramData lets ordinary users CREATE files by default. The stage is where a
-  # verified tree waits to become Program Files, so it must be SYSTEM/Admins
-  # only: inheritance cut, Users read-only (the notifier reads state.json).
+  # ProgramData lets ordinary users CREATE files by default. Reject junctions,
+  # cut inheritance recursively, and grant Users read-only (notifier reads state.json).
   if (-not (Test-Path -LiteralPath $PEAR_DATA)) { New-Item -ItemType Directory -Path $PEAR_DATA | Out-Null }
-  & icacls.exe $PEAR_DATA /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
+  Pear-AssertNoReparsePoint $PEAR_DATA
+  if (Test-Path -LiteralPath $PEAR_STAGE) {
+    Pear-AssertNoReparsePoint $PEAR_STAGE
+    foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_STAGE -Force -Recurse -ErrorAction SilentlyContinue)) {
+      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing reparse point inside stage: $($sub.FullName)"
+      }
+    }
+  }
+  & icacls.exe $PEAR_DATA /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls on $PEAR_DATA failed ($LASTEXITCODE)" }
   if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE | Out-Null }
+  Pear-AssertNoReparsePoint $PEAR_STAGE
 }
 
 # ------------------------------------------------------- manifest validation
@@ -436,6 +453,10 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   try {
     Pear-Log "moving staged $version into $PEAR_APP..."
     Move-Item -LiteralPath $tree -Destination $PEAR_APP
+    # Same-volume moves preserve the source DACL; reset so Application\ inherits
+    # Program Files ACLs (including ALL APPLICATION PACKAGES for AppContainer).
+    & icacls.exe $PEAR_APP /reset /T /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset on $PEAR_APP failed ($LASTEXITCODE)" }
     # Re-verify where it LANDED. Antivirus quarantining one freshly written DLL,
     # or a cross-volume move that stopped half way, both show up here and nowhere
     # else.
@@ -470,13 +491,19 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
 }
 
 # ------------------------------------------------------------------ main
-$mutex = New-Object System.Threading.Mutex($false, 'Global\PearmiumUpdater')
-try { $locked = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
-if (-not $locked) { Write-Output 'another updater run holds the lock'; exit 73 }
+# Lock down ProgramData first, then use an exclusive lock file inside it
+# (avoids unprivileged Global\ mutex squatting DoS).
+Pear-SecureDataDir
+$lockPath = Join-Path $PEAR_DATA 'updater.lock'
+$lockFile = $null
+try {
+  $lockFile = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch [IO.IOException] {
+  Write-Output 'another updater run holds the lock'; exit 73
+}
 
 $state = $null
 try {
-  Pear-SecureDataDir
   $state = Pear-ReadState
   $cpu = [string](Pear-RegValue 'Cpu' 'x64')
   if ($cpu -notmatch '^(x64|arm64)$') { throw "HKLM Cpu '$cpu' is neither x64 nor arm64" }
@@ -626,5 +653,5 @@ try {
   }
   exit 1
 } finally {
-  $mutex.ReleaseMutex()
+  if ($null -ne $lockFile) { $lockFile.Dispose() }
 }

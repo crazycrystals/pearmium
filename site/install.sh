@@ -33,6 +33,8 @@ else
 fi
 
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS only (got $(uname -s))"
+printf '%s' "$PEAR_BASEURL" | /usr/bin/grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' \
+  || die "PEAR_BASEURL must be https://host[:port] (got '$PEAR_BASEURL')"
 
 for pear_tool in \
   /usr/bin/curl \
@@ -306,6 +308,9 @@ chmod 700 "$PEAR_LOCAL/pear-updater.sh" "$PEAR_LOCAL/pear-codesign.sh"
 PEAR_IDENTITY=""
 if [ -f "$PEAR_LOCAL/updater.conf" ]; then
   PEAR_IDENTITY=$(/usr/bin/sed -n 's/^PEAR_IDENTITY="\(.*\)"$/\1/p' "$PEAR_LOCAL/updater.conf" | tail -1)
+  case "$PEAR_IDENTITY" in
+    *'"'*|*'`'*|*'$'*|*'\\'*|*$'\n'*) PEAR_IDENTITY="" ;;
+  esac
 fi
 cat > "$PEAR_LOCAL/updater.conf" <<PEARCONF
 # Configuration for pear-updater.sh

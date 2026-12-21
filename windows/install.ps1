@@ -463,9 +463,15 @@ if (-not $isElevated) {
   if ($RegisterBrowser) { $a += '-RegisterBrowser' }
   if ($EnsurePolicies) { $a += '-EnsurePolicies' }
   if ($Cpu) { $a += @('-Cpu', $Cpu) }
-  if ($BaseUrl) { $a += @('-BaseUrl', ('"{0}"' -f $BaseUrl)) }
-  if (@($AllowExtensions).Count -gt 0) { $a += @('-AllowExtensions', ('"{0}"' -f ($AllowExtensions -join ','))) }
-  if (@($RemoveAllowedExtensions).Count -gt 0) { $a += @('-RemoveAllowedExtensions', ('"{0}"' -f ($RemoveAllowedExtensions -join ','))) }
+  $quoteArg = {
+    param([string]$v)
+    $esc = $v -replace '"', '\"'
+    if ($esc.EndsWith('\')) { $esc += '\' }
+    return ('"{0}"' -f $esc)
+  }
+  if ($BaseUrl) { $a += @('-BaseUrl', (& $quoteArg $BaseUrl)) }
+  if (@($AllowExtensions).Count -gt 0) { $a += @('-AllowExtensions', (& $quoteArg ($AllowExtensions -join ','))) }
+  if (@($RemoveAllowedExtensions).Count -gt 0) { $a += @('-RemoveAllowedExtensions', (& $quoteArg ($RemoveAllowedExtensions -join ','))) }
   if ($LockExtensions) { $a += '-LockExtensions' }
   if ($UnlockExtensions) { $a += '-UnlockExtensions' }
   if ($ResetExtensions) { $a += '-ResetExtensions' }
@@ -473,6 +479,8 @@ if (-not $isElevated) {
   if ($DenyUnsafeFlags) { $a += '-DenyUnsafeFlags' }
   if ($EnableProcessIsolation) { $a += '-EnableProcessIsolation' }
   if ($DisableProcessIsolation) { $a += '-DisableProcessIsolation' }
+  if ($LockProxy) { $a += '-LockProxy' }
+  if ($AllowSystemProxy) { $a += '-AllowSystemProxy' }
   if ($ShowPolicy) { $a += '-ShowPolicy' }
   if ($NoPause) { $a += '-NoPause' }
   try { Start-Process -FilePath $PEAR_PS -Verb RunAs -ArgumentList $a } catch {

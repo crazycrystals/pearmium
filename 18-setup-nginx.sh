@@ -29,6 +29,9 @@ import sys
 
 dist_mac, dist_win, out_mac, out_win = sys.argv[1:5]
 
+import re
+SAFE_NAME = re.compile(r"^[A-Za-z0-9._+-]+$")
+
 def load_mac_zip(manifest_path, base_dir):
     if not os.path.isfile(manifest_path):
         return ""
@@ -36,7 +39,7 @@ def load_mac_zip(manifest_path, base_dir):
         with open(manifest_path) as f:
             d = json.load(f)
         name = str(d.get("zip_filename") or "")
-        if "/" in name or "\\" in name or ".." in name or not name.endswith(".app.zip"):
+        if not SAFE_NAME.fullmatch(name) or ".." in name or not name.endswith(".app.zip"):
             return ""
         if not os.path.isfile(os.path.join(base_dir, name)):
             return ""
@@ -52,7 +55,7 @@ def load_win_zip(manifest_path, base_dir):
             env = json.load(f)
         payload = json.loads(base64.b64decode(env["payload"]).decode())
         name = str(payload.get("filename") or "")
-        if "/" in name or "\\" in name or ".." in name or not name.endswith(".zip"):
+        if not SAFE_NAME.fullmatch(name) or ".." in name or not name.endswith(".zip"):
             return ""
         if not os.path.isfile(os.path.join(base_dir, name)):
             return ""
@@ -64,6 +67,8 @@ def redirect_block(route, target):
     return (
         f"location = {route} {{\n"
         f"    add_header Cache-Control \"no-store\" always;\n"
+        f"    add_header X-Content-Type-Options \"nosniff\" always;\n"
+        f"    add_header X-Frame-Options \"DENY\" always;\n"
         f"    return 302 {target};\n"
         f"}}\n"
     )
@@ -219,6 +224,8 @@ server {
     # TLS is terminated upstream by the reverse proxy, so keep 302 Location headers relative.
     absolute_redirect off;
     server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
     access_log /var/log/nginx/pearmium.access.log;
     error_log  /var/log/nginx/pearmium.error.log;
 
@@ -231,27 +238,38 @@ server {
     # The manifest and status must never be cached: a stale manifest hides a new
     # build, and a stale status hides a FAILED build, which is precisely the
     # silent-failure mode this whole channel exists to avoid.
+    # Note: nginx drops server-level add_header inside any location that sets its own.
     location = /manifest.json {
         default_type application/json;
         add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
     location ~ "^/(x64|arm64)/manifest\.json\$" {
         default_type application/json;
         add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
     location = /status.json {
         default_type application/json;
         add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
 
     # Artifacts matched by extension so brand changes don't break serving.
     location ~ "\.tar\.zst\$" {
         default_type application/zstd;
         add_header Cache-Control "public, max-age=86400" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
     location ~ "\.app\.zip\$" {
         default_type application/zip;
         add_header Cache-Control "public, max-age=86400" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
 
     # Windows channel (/win/x64, /win/arm64, installer, redirects).
@@ -261,6 +279,8 @@ server {
         location ~ "^/win/(x64|arm64)/manifest\.json\$" {
             default_type application/json;
             add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
         }
         # The front doors (21-package-win.py). install.ps1 MUST be text/plain:
         # Invoke-RestMethod returns bytes, not a string, for other types, and
@@ -268,14 +288,20 @@ server {
         location = /win/install.ps1 {
             default_type "text/plain; charset=us-ascii";
             add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
         }
         location = /win/PearmiumSetup.exe {
             default_type application/vnd.microsoft.portable-executable;
             add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
         }
         location ~ "^/win/(x64|arm64)/[^/]+\.zip\$" {
             default_type application/zip;
             add_header Cache-Control "public, max-age=86400" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
         }
         return 404;
     }
@@ -287,6 +313,8 @@ server {
         root $PEAR_WWW_SITE;
         default_type "text/plain; charset=utf-8";
         add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
 
     # Landing site (site/ deployed via 16-deploy-to-box.sh, ro bind-mounted).
@@ -296,6 +324,8 @@ server {
         index index.html;
         try_files \$uri \$uri/index.html =404;
         add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
     }
 }
 PEAREOF

@@ -5,13 +5,15 @@ OURS. Applied AFTER Trivalent's patches.
   SOFTWARE\Policies\Chromium\ProcessIsolationEnabled = 1 directly at early
   Stub startup (so HKCU\Software\Chromium\IsolationState cannot disable it
   and isolation activates on the very first launch).
-- Implements open-source CreateIsolationPrimaryToken and
+- Implements open-source CreateIsolationLaunchContext and
   LockIsolatedProcessPostLaunch under !BUILDFLAG(GOOGLE_CHROME_BRANDING) in
   elevation_service: attaches an inheritable random
-  CHROMIUM://ISOLATION token attribute (using SeTcbPrivilege), locks the
-  primary token DefaultDacl + launched Process, Initial Thread, and Process
-  Token DACLs with a conditional ACE requiring CHROMIUM://ISOLATION (and
-  OWNER_RIGHTS = READ_CONTROL) so same-user unisolated processes only obtain
+  CHROMIUM://ISOLATION token attribute (using SeTcbPrivilege) and locked
+  DefaultDacl to the primary token before CreateProcessAsUserW, passes
+  explicit SECURITY_ATTRIBUTES (conditional-ACE DACLs) for lpProcessAttributes
+  and lpThreadAttributes so the process and initial thread are born locked
+  with zero TOCTOU race window, and locks the launched process token DACL
+  while CREATE_SUSPENDED. Same-user unisolated processes only obtain
   PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE and
   TOKEN_QUERY | READ_CONTROL. Child processes (crashpad-handler,
   NetworkService, etc.) inherit CHROMIUM://ISOLATION so they can access
@@ -147,7 +149,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include "chrome/installer/util/util_constants.h"
  #include "chrome/windows_services/service_program/get_calling_process.h"
  #include "chrome/windows_services/service_program/scoped_client_impersonation.h"
-@@ -56,6 +71,311 @@
+@@ -56,6 +71,356 @@
        internal::ExtractProtectionLevel(protection_level));
  }
  
@@ -357,7 +359,30 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                          DACL_SECURITY_INFORMATION);
 +}
 +
-+base::expected<base::win::AccessToken, HRESULT> CreateIsolationPrimaryToken(
++std::optional<base::win::SecurityDescriptor::SelfRelative>
++BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
++                                 std::wstring_view cond_expr,
++                                 DWORD uncond_user_access,
++                                 DWORD admin_access,
++                                 DWORD cond_user_access) {
++  std::optional<base::win::AccessControlList> dacl = BuildIsolationDacl(
++      user_sid, cond_expr, uncond_user_access, admin_access, cond_user_access);
++  if (!dacl) {
++    return std::nullopt;
++  }
++  base::win::SecurityDescriptor sd;
++  sd.set_dacl(*dacl);
++  sd.set_dacl_protected(true);
++  return sd.ToSelfRelative();
++}
++
++struct IsolatedLaunchContext {
++  base::win::AccessToken primary_token;
++  base::win::SecurityDescriptor::SelfRelative process_sd;
++  base::win::SecurityDescriptor::SelfRelative thread_sd;
++};
++
++base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
 +    const base::win::AccessToken& impersonation_token) {
 +  if (!EnsureTcbPrivilegeEnabled()) {
 +    PLOG(ERROR) << "Cannot enable SeTcbPrivilege for process isolation.";
@@ -369,7 +394,76 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    PLOG(ERROR) << "Cannot duplicate primary token.";
 +    return base::unexpected(Elevator::kErrorCouldNotCreatePrimaryToken);
 +  }
-+  return std::move(*primary);
++
++  // Attach an inheritable isolation claim and locked DefaultDacl BEFORE
++  // CreateProcessAsUserW so the browser process and its initial thread are
++  // born isolated with zero TOCTOU race window. Chromium child processes
++  // (notably crashpad-handler's FallbackCrashHandlerLauncher::Initialize
++  // self-OpenProcess and unsandboxed NetworkService) inherit DefaultDacl and
++  // must carry the claim so they can access their own objects; external
++  // helpers opt out via chrome::GetUnisolatedAccessToken().
++  std::array<uint8_t, 16> nonce = {};
++  base::RandBytes(nonce);
++  const std::wstring attr_value = base::ASCIIToWide(base::HexEncode(nonce));
++  if (!primary->AddSecurityAttribute(installer::GetIsolationAttributeName(),
++                                     /*inherit=*/true, attr_value)) {
++    PLOG(ERROR) << "Cannot attach isolation security attribute.";
++    return base::unexpected(Elevator::kErrorCouldMutatePrimaryToken);
++  }
++
++  std::optional<base::win::AccessToken::SecurityAttribute> attr =
++      primary->GetSecurityAttribute(installer::GetIsolationAttributeName());
++  if (!attr) {
++    LOG(ERROR) << "Primary token missing isolation security attribute.";
++    return base::unexpected(Elevator::kErrorCouldQueryProcessToken);
++  }
++
++  const base::win::Sid user_sid = primary->User();
++  const std::wstring cond_expr = attr->GetConditionalExpression();
++
++  std::optional<base::win::AccessControlList> default_dacl = BuildIsolationDacl(
++      user_sid, cond_expr,
++      /*uncond_user_access=*/GENERIC_EXECUTE,
++      /*admin_access=*/GENERIC_ALL,
++      /*cond_user_access=*/GENERIC_ALL);
++  if (!default_dacl) {
++    PLOG(ERROR) << "Cannot build default DACL for isolated primary token.";
++    return base::unexpected(Elevator::kErrorCouldCreateAccessControlList);
++  }
++  if (!primary->SetDefaultDacl(*default_dacl)) {
++    PLOG(ERROR) << "Cannot assign default DACL to isolated primary token.";
++    return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
++  }
++
++  std::optional<base::win::SecurityDescriptor::SelfRelative> process_sd =
++      BuildIsolationSecurityDescriptor(
++          user_sid, cond_expr,
++          /*uncond_user_access=*/READ_CONTROL | PROCESS_TERMINATE |
++              PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++          /*admin_access=*/PROCESS_ALL_ACCESS,
++          /*cond_user_access=*/PROCESS_ALL_ACCESS);
++  if (!process_sd) {
++    PLOG(ERROR) << "Cannot build isolated process security descriptor.";
++    return base::unexpected(Elevator::kErrorCouldCreateSecurityDescriptor);
++  }
++
++  std::optional<base::win::SecurityDescriptor::SelfRelative> thread_sd =
++      BuildIsolationSecurityDescriptor(
++          user_sid, cond_expr,
++          /*uncond_user_access=*/READ_CONTROL | THREAD_TERMINATE |
++              THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++          /*admin_access=*/THREAD_ALL_ACCESS,
++          /*cond_user_access=*/THREAD_ALL_ACCESS);
++  if (!thread_sd) {
++    PLOG(ERROR) << "Cannot build isolated initial thread security descriptor.";
++    return base::unexpected(Elevator::kErrorCouldCreateSecurityDescriptor);
++  }
++
++  return IsolatedLaunchContext{
++      .primary_token = std::move(*primary),
++      .process_sd = std::move(*process_sd),
++      .thread_sd = std::move(*thread_sd),
++  };
 +}
 +
 +HRESULT LockIsolatedProcessPostLaunch(
@@ -377,26 +471,10 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  std::optional<base::win::AccessToken> process_token =
 +      base::win::AccessToken::FromProcess(
 +          process_info.process_handle(), /*impersonation=*/false,
-+          READ_CONTROL | WRITE_DAC | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT);
++          READ_CONTROL | WRITE_DAC | TOKEN_QUERY);
 +  if (!process_token) {
 +    PLOG(ERROR) << "Cannot open isolated process token.";
 +    return Elevator::kErrorCouldQueryProcessToken;
-+  }
-+
-+  // Attach an inheritable isolation claim while the browser process is still
-+  // CREATE_SUSPENDED. Chromium child processes (notably crashpad-handler's
-+  // FallbackCrashHandlerLauncher::Initialize self-OpenProcess and the
-+  // unsandboxed NetworkService) inherit DefaultDacl and must carry the claim
-+  // so they can access their own objects; external helpers opt out via
-+  // chrome::GetUnisolatedAccessToken().
-+  std::array<uint8_t, 16> nonce = {};
-+  base::RandBytes(nonce);
-+  const std::wstring attr_value = base::ASCIIToWide(base::HexEncode(nonce));
-+  if (!process_token->AddSecurityAttribute(
-+          installer::GetIsolationAttributeName(), /*inherit=*/true,
-+          attr_value)) {
-+    PLOG(ERROR) << "Cannot attach isolation security attribute.";
-+    return Elevator::kErrorCouldMutatePrimaryToken;
 +  }
 +
 +  std::optional<base::win::AccessToken::SecurityAttribute> attr =
@@ -410,40 +488,9 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  const base::win::Sid user_sid = process_token->User();
 +  const std::wstring cond_expr = attr->GetConditionalExpression();
 +
-+  std::optional<base::win::AccessControlList> default_dacl = BuildIsolationDacl(
-+      user_sid, cond_expr,
-+      /*uncond_user_access=*/GENERIC_EXECUTE,
-+      /*admin_access=*/GENERIC_ALL,
-+      /*cond_user_access=*/GENERIC_ALL);
-+  if (!default_dacl) {
-+    PLOG(ERROR) << "Cannot build default DACL for isolated process token.";
-+    return Elevator::kErrorCouldCreateAccessControlList;
-+  }
-+  if (!process_token->SetDefaultDacl(*default_dacl)) {
-+    PLOG(ERROR) << "Cannot assign default DACL to isolated process token.";
-+    return Elevator::kErrorCouldAssignDefaultDacl;
-+  }
-+
-+  if (!LockKernelObjectDacl(
-+          process_info.process_handle(), user_sid, cond_expr,
-+          /*uncond_user_access=*/READ_CONTROL | PROCESS_TERMINATE |
-+              PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-+          /*admin_access=*/PROCESS_ALL_ACCESS,
-+          /*cond_user_access=*/PROCESS_ALL_ACCESS)) {
-+    PLOG(ERROR) << "Cannot lock isolated process DACL.";
-+    return Elevator::kErrorCouldCreateSecurityDescriptor;
-+  }
-+
-+  if (!LockKernelObjectDacl(
-+          process_info.thread_handle(), user_sid, cond_expr,
-+          /*uncond_user_access=*/READ_CONTROL | THREAD_TERMINATE |
-+              THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-+          /*admin_access=*/THREAD_ALL_ACCESS,
-+          /*cond_user_access=*/THREAD_ALL_ACCESS)) {
-+    PLOG(ERROR) << "Cannot lock isolated initial thread DACL.";
-+    return Elevator::kErrorCouldCreateSecurityDescriptor;
-+  }
-+
++  // CreateProcessAsUserW has no lpTokenAttributes, so lock the child process
++  // token DACL while CREATE_SUSPENDED (process and initial thread were born
++  // locked via lpProcessAttributes / lpThreadAttributes).
 +  if (!LockKernelObjectDacl(process_token->get(), user_sid, cond_expr,
 +                            /*uncond_user_access=*/READ_CONTROL | TOKEN_QUERY,
 +                            /*admin_access=*/TOKEN_ALL_ACCESS,
@@ -459,25 +506,35 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  }  // namespace
  
  HRESULT Elevator::RunRecoveryCRXElevated(const wchar_t* crx_path,
-@@ -280,10 +600,15 @@
+@@ -280,10 +645,25 @@
  #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
    auto primary_token = CreatePrimaryToken(std::move(*impersonation_token));
  #else
 -  auto primary_token = impersonation_token->DuplicatePrimary(
 -      TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY);
-+  base::expected<base::win::AccessToken, HRESULT> primary_token_result =
-+      CreateIsolationPrimaryToken(*impersonation_token);
-+  if (!primary_token_result.has_value()) {
-+    return primary_token_result.error();
++  base::expected<IsolatedLaunchContext, HRESULT> iso_ctx =
++      CreateIsolationLaunchContext(*impersonation_token);
++  if (!iso_ctx.has_value()) {
++    return iso_ctx.error();
 +  }
-+  std::optional<base::win::AccessToken> primary_token =
-+      std::move(*primary_token_result);
++  std::optional<base::win::AccessToken> primary_token(
++      std::move(iso_ctx->primary_token));
++  SECURITY_ATTRIBUTES proc_sa = {
++      .nLength = sizeof(SECURITY_ATTRIBUTES),
++      .lpSecurityDescriptor = iso_ctx->process_sd.get(),
++      .bInheritHandle = FALSE,
++  };
++  SECURITY_ATTRIBUTES thread_sa = {
++      .nLength = sizeof(SECURITY_ATTRIBUTES),
++      .lpSecurityDescriptor = iso_ctx->thread_sd.get(),
++      .bInheritHandle = FALSE,
++  };
  #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
  
    base::win::StartupInformation startup_information;
    if (!startup_information.InitializeProcThreadAttributeList(
            /*attribute_count=*/1u)) {
-@@ -337,19 +662,24 @@
+@@ -337,19 +717,24 @@
      return kErrorCouldNotObtainUserEnvironment;
    }
  
@@ -496,7 +553,8 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    if (!::CreateProcessAsUserW(
            primary_token->get(), std::data(chrome_exe.value()),
            std::data(writeable_command_line),
-           /*lpProcessAttributes=*/nullptr, /*lpThreadAttributes=*/nullptr,
+-          /*lpProcessAttributes=*/nullptr, /*lpThreadAttributes=*/nullptr,
++          /*lpProcessAttributes=*/&proc_sa, /*lpThreadAttributes=*/&thread_sa,
            /*bInheritHandles=*/FALSE,
            /*dwCreationFlags=*/creation_flags,
 -          /*lpEnvironment=*/env,
@@ -504,7 +562,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
            /*lpCurrentDirectory=*/std::data(chrome_exe.DirName().value()),
            startup_information.startup_info(), &temp_process_info)) {
      PLOG(ERROR) << "Cannot create browser process.";
-@@ -377,7 +707,14 @@
+@@ -377,7 +762,14 @@
        return post_launch_status;
      }
    }

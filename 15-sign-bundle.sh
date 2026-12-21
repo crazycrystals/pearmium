@@ -29,7 +29,13 @@ if [ -z "${PEAR_DIST:-}" ]; then
 fi
 PEAR_SIGNDIR="$PEAR_ROOT/signing"
 PEAR_P12="$PEAR_SIGNDIR/pearsign.p12"
+PEAR_P12_PASS_FILE="${PEAR_P12_PASS_FILE:-}"
 PEAR_P12_PASS="${PEAR_P12_PASS:-pear}"
+if [ -n "$PEAR_P12_PASS_FILE" ] && [ -f "$PEAR_P12_PASS_FILE" ]; then
+  PEAR_PW_ARGS=(--p12-password-file "$PEAR_P12_PASS_FILE")
+else
+  PEAR_PW_ARGS=(--p12-password "$PEAR_P12_PASS")
+fi
 PEAR_CSREQ="$PEAR_SIGNDIR/pearmium-designated.csreq"
 PEAR_ENT="${PEAR_ENT:-$PEAR_DIST/entitlements}"
 
@@ -64,7 +70,7 @@ file "$PEAR_APP/Contents/MacOS/$PEAR_BRAND" 2>/dev/null | grep -q "$PEAR_WANT_FI
   || pear_fail "$PEAR_APP/Contents/MacOS/$PEAR_BRAND is not $PEAR_WANT_FILE_ARCH Mach-O"
 
 # ---------------------------------------------------------------- key check
-PEAR_GOT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_P12" --p12-password "$PEAR_P12_PASS" 2>/dev/null \
+PEAR_GOT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" 2>/dev/null \
   | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
 [ -n "$PEAR_GOT_SHA1" ] || pear_fail "could not read the certificate fingerprint (wrong p12 password?)"
 if [ "$PEAR_GOT_SHA1" != "$PEAR_WANT_SHA1" ]; then
@@ -142,7 +148,7 @@ PYEOF
 # ---------------------------------------------------------------- sign
 pear_say "signing (recursive, inside-out, hardened runtime OFF)"
 rcodesign sign \
-  --p12-file "$PEAR_P12" --p12-password "$PEAR_P12_PASS" \
+  --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" \
   --code-requirements-file "$PEAR_CSREQ" \
   -e "$PEAR_ENT/app-entitlements.plist" \
   "${PEAR_ENT_ARGS[@]}" \

@@ -56,7 +56,7 @@ On Windows NT, **same user = same security principal**. Anything stored in `%LOC
 - [ ] **1.4e Harden unisolated `stub` & test `CIG` / unsigned DLL injection**
   - Investigate enabling `DynamicCode=ON` and `CIG` (paired with WDAC/AppLocker custom-signer rule for self-signed Pearmium DLLs) on `stub` (`chrome.exe` without `--isolated`) and verify unsigned DLL injection is blocked on live processes.
 - [ ] **1.5 Hardware-backed cookie binding (DBSC)**
-  - Already enabled by default in Chromium 159 (`kDeviceBoundSessions`, `kEnableBoundSessionCredentials`, `kUnexportableKeyProviderWinRequiresTpm`), but requires TPM 2.0 (`10.63.1.176` reports `TpmPresent=False`).
+  - Already enabled by default in Chromium 159 (`kDeviceBoundSessions`, `kEnableBoundSessionCredentials`, `kUnexportableKeyProviderWinRequiresTpm`), but requires TPM 2.0 (`<windows-test-host>` reports `TpmPresent=False`).
 
 ---
 
@@ -95,7 +95,7 @@ Source check (`chrome/browser/os_crypt/`, `components/os_crypt/async/browser/`):
 - `caller_validation.cc:270-272` rejects unisolated callers (`kIsolationStateInvalid`) trying to decrypt `was_isolated=true` keys.
 - `components/os_crypt/async/browser/dpapi_key_provider.cc` & `os_crypt_win.cc` still maintain `os_crypt.encrypted_key` (`v10`, plain user DPAPI) for legacy compatibility (tracked in Tier 1.4c).
 
-Live profile check on `10.63.1.176`:
+Live profile check on `<windows-test-host>`:
 - `Web Data`: `v10_hits=0`, `v20_hits=3` (`163,840` bytes).
 - `Login Data`: `v10_hits=0`, `v20_hits=0` (`40,960` bytes; empty).
 - `Local State`: contains `app_bound_encrypted_key` (`APPB`, `554` bytes) and legacy `encrypted_key` (`v10`).
