@@ -310,6 +310,37 @@ function Pear-EnsureElevationService([string]$version) {
   }
 }
 
+function Pear-SweepReplaced {
+  # Sweep .pear-old-* sidecars left by Pear-ReplaceFile once nothing maps them.
+  if (-not (Test-Path -LiteralPath $PEAR_UPD)) { return }
+  foreach ($f in @(Get-ChildItem -LiteralPath $PEAR_UPD -Filter '*.pear-old-*' -File -ErrorAction SilentlyContinue)) {
+    try { Remove-Item -LiteralPath $f.FullName -Force } catch { }
+  }
+}
+
+function Pear-ReplaceFile([string]$src, [string]$dst) {
+  # Windows refuses to overwrite a running image but does allow renaming one.
+  # pear-launch.exe is this script's own parent (the task action waits on us), so
+  # its image is ALWAYS locked here: move it aside first, then copy in the new one.
+  # The sidecar is deleted on the next run once the old process has exited.
+  if (-not (Test-Path -LiteralPath $src)) { throw "missing source file: $src" }
+  try {
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    return
+  } catch {
+    if (-not (Test-Path -LiteralPath $dst)) { throw }
+  }
+  $aside = '{0}.pear-old-{1}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+  Move-Item -LiteralPath $dst -Destination $aside -Force
+  try {
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+  } catch {
+    Move-Item -LiteralPath $aside -Destination $dst -Force
+    throw
+  }
+  try { Remove-Item -LiteralPath $aside -Force } catch { }
+}
+
 function Pear-SyncScheduledTasks {
   $srcLaunch = Join-Path (Join-Path $PEAR_APP 'updater') 'pear-launch.exe'
   $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
@@ -320,7 +351,7 @@ function Pear-SyncScheduledTasks {
         $needCopy = (Get-FileHash -LiteralPath $srcLaunch -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $launch -Algorithm SHA256).Hash
       }
       if ($needCopy) {
-        Copy-Item -LiteralPath $srcLaunch -Destination $launch -Force
+        Pear-ReplaceFile $srcLaunch $launch
         Pear-Log 'copied pear-launch.exe into Updater\'
       }
     } catch {
@@ -487,9 +518,14 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   }
   # The updater updates itself through the same verified path. Copied only now,
   # after the tree it came in has been verified in place.
+  # Never fail a verified install over the updater's own housekeeping: the
+  # browser is already in place, so a locked helper is a WARN, not a rollback.
   Pear-Log "updating updater files in $PEAR_UPD..."
   foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PEAR_APP 'updater') -File) {
-    if ($f.Name -like '*.ps1' -or $f.Name -eq 'pear-launch.exe') { Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $PEAR_UPD $f.Name) -Force }
+    if ($f.Name -like '*.ps1' -or $f.Name -eq 'pear-launch.exe') {
+      try { Pear-ReplaceFile $f.FullName (Join-Path $PEAR_UPD $f.Name) }
+      catch { Pear-Log "WARN: could not update $($f.Name): $($_.Exception.Message)" }
+    }
   }
   Pear-SyncScheduledTasks
   Pear-EnsureBrowserRegistration
@@ -510,6 +546,7 @@ try {
 } catch [IO.IOException] {
   Write-Output 'another updater run holds the lock'; exit 73
 }
+Pear-SweepReplaced
 
 $state = $null
 try {

@@ -645,7 +645,21 @@ try {
       if (Test-Path -LiteralPath $dst) { continue }
       throw "missing required updater file: $src"
     }
-    if ($src -ne $dst) { Copy-Item -LiteralPath $src -Destination $dst -Force }
+    if ($src -ne $dst) {
+      try {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+      } catch {
+        # A running Pearmium task keeps pear-launch.exe's image mapped. Windows
+        # allows renaming a running image, so move it aside and copy in the new
+        # one; the sidecar is swept by the updater on its next run.
+        if (-not (Test-Path -LiteralPath $dst)) { throw }
+        $aside = '{0}.pear-old-{1}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+        Move-Item -LiteralPath $dst -Destination $aside -Force
+        try { Copy-Item -LiteralPath $src -Destination $dst -Force }
+        catch { Move-Item -LiteralPath $aside -Destination $dst -Force; throw }
+        try { Remove-Item -LiteralPath $aside -Force } catch { }
+      }
+    }
     Unblock-File -LiteralPath $dst
   }
 
