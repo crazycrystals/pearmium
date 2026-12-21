@@ -7,13 +7,16 @@ OURS. Applied AFTER Trivalent's patches.
   and isolation activates on the very first launch).
 - Implements open-source CreateIsolationPrimaryToken and
   LockIsolatedProcessPostLaunch under !BUILDFLAG(GOOGLE_CHROME_BRANDING) in
-  elevation_service: attaches a non-inheritable random
+  elevation_service: attaches an inheritable random
   CHROMIUM://ISOLATION token attribute (using SeTcbPrivilege), locks the
   primary token DefaultDacl + launched Process, Initial Thread, and Process
   Token DACLs with a conditional ACE requiring CHROMIUM://ISOLATION (and
   OWNER_RIGHTS = READ_CONTROL) so same-user unisolated processes only obtain
   PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE and
-  TOKEN_QUERY | READ_CONTROL.
+  TOKEN_QUERY | READ_CONTROL. Child processes (crashpad-handler,
+  NetworkService, etc.) inherit CHROMIUM://ISOLATION so they can access
+  objects created with the isolated DefaultDacl, while external helpers use
+  chrome::GetUnisolatedAccessToken().
 - Sanitizes the environment block passed from LocalSystem CreateEnvironmentBlock
   to an allowlist with canonical OS Path/SystemRoot/ProgramFiles values.
 
@@ -380,14 +383,17 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    return Elevator::kErrorCouldQueryProcessToken;
 +  }
 +
-+  // Attach the non-inheritable isolation claim after CreateProcessAsUserW
-+  // (which strips TOKEN_SECURITY_ATTRIBUTE_NON_INHERITABLE from child tokens)
-+  // while the browser process is still CREATE_SUSPENDED.
++  // Attach an inheritable isolation claim while the browser process is still
++  // CREATE_SUSPENDED. Chromium child processes (notably crashpad-handler's
++  // FallbackCrashHandlerLauncher::Initialize self-OpenProcess and the
++  // unsandboxed NetworkService) inherit DefaultDacl and must carry the claim
++  // so they can access their own objects; external helpers opt out via
++  // chrome::GetUnisolatedAccessToken().
 +  std::array<uint8_t, 16> nonce = {};
 +  base::RandBytes(nonce);
 +  const std::wstring attr_value = base::ASCIIToWide(base::HexEncode(nonce));
 +  if (!process_token->AddSecurityAttribute(
-+          installer::GetIsolationAttributeName(), /*inherit=*/false,
++          installer::GetIsolationAttributeName(), /*inherit=*/true,
 +          attr_value)) {
 +    PLOG(ERROR) << "Cannot attach isolation security attribute.";
 +    return Elevator::kErrorCouldMutatePrimaryToken;
