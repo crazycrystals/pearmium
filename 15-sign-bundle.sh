@@ -130,7 +130,12 @@ PYEOF
 fi
 
 # Classify helpers by role substring so multi-variant Chromium helper families (e.g. Aperitif) get entitlements.
+# rcodesign only applies --code-signature-flags to explicitly scoped nested paths, so attach :runtime to each helper too.
 PEAR_ENT_ARGS=()
+PEAR_RUNTIME_ARGS=()
+if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
+  PEAR_RUNTIME_ARGS=(--code-signature-flags runtime)
+fi
 PEAR_N_RENDERER=0
 PEAR_N_GPU=0
 PEAR_N_BARE=0
@@ -140,6 +145,9 @@ for pear_h in "$PEAR_APP/$PEAR_HELPERS"/*.app; do
   [ -d "$pear_h" ] || continue
   pear_hb=$(basename "$pear_h")
   PEAR_N_TOTAL=$((PEAR_N_TOTAL + 1))
+  if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
+    PEAR_RUNTIME_ARGS+=( --code-signature-flags "$PEAR_HELPERS/$pear_hb:runtime" )
+  fi
   case "$pear_hb" in
     *Renderer*)
       PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_SIGN_ENT/helper-renderer-entitlements.plist" )
@@ -162,14 +170,17 @@ for pear_h in "$PEAR_APP/$PEAR_HELPERS"/*.app; do
       ;;
   esac
 done
-if [ "$PEAR_NEED_DLV" = "1" ]; then
-  for pear_bin in "$PEAR_APP/$PEAR_HELPERS"/*; do
-    [ -f "$pear_bin" ] && [ ! -L "$pear_bin" ] && [ -x "$pear_bin" ] || continue
-    pear_bb=$(basename "$pear_bin")
+for pear_bin in "$PEAR_APP/$PEAR_HELPERS"/*; do
+  [ -f "$pear_bin" ] && [ ! -L "$pear_bin" ] && [ -x "$pear_bin" ] || continue
+  pear_bb=$(basename "$pear_bin")
+  if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
+    PEAR_RUNTIME_ARGS+=( --code-signature-flags "$PEAR_HELPERS/$pear_bb:runtime" )
+  fi
+  if [ "$PEAR_NEED_DLV" = "1" ]; then
     PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_bb:$PEAR_SIGN_ENT/helper-bare-entitlements.plist" )
     printf '    %-44s -> helper-bare-entitlements (dlv)\n' "$pear_bb"
-  done
-fi
+  fi
+done
 pear_say "helpers: $PEAR_N_TOTAL total, $PEAR_N_RENDERER renderer, $PEAR_N_GPU gpu, $PEAR_N_BARE bare"
 
 [ "$PEAR_N_TOTAL"    -gt 0 ] || pear_fail "no helper .app bundles found under $PEAR_HELPERS"
@@ -194,10 +205,8 @@ else:
 PYEOF
 
 # ---------------------------------------------------------------- sign
-PEAR_RUNTIME_ARGS=()
 if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
-  PEAR_RUNTIME_ARGS=(--code-signature-flags runtime)
-  pear_say "signing (recursive, inside-out, hardened runtime ON)"
+  pear_say "signing (recursive, inside-out, hardened runtime ON for app + helpers)"
 else
   pear_warn "signing with hardened runtime OFF (PEAR_HARDENED_RUNTIME=0): DYLD injection / Keychain ACL bypass is NOT blocked"
 fi
