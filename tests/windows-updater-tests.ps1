@@ -200,6 +200,14 @@ Ok 'install.ps1 enforces HKLM AppBound, DynamicCode, ProcessIsolation, and exten
     if ($instRaw -notlike "*$tok*") { throw "install.ps1 missing expected policy/launcher token: $tok" }
   }
 }
+Ok 'windows/*.ps1 never combine icacls /inheritance:r with /T' {
+  foreach ($f in Get-ChildItem -LiteralPath (Join-Path $here '..\windows') -Filter '*.ps1') {
+    $raw = Get-Content -LiteralPath $f.FullName -Raw
+    if ($raw -match 'icacls\.exe[^\r\n]*/inheritance:r[^\r\n]*/T') {
+      throw "$($f.Name) combines /inheritance:r with /T (strips ACEs from files)"
+    }
+  }
+}
 Ok 'install.ps1 default browser registry spec matches Chromium ShellUtil' {
   $instPath = Join-Path $here '..\windows\install.ps1'
   $ie = $null; $it = $null

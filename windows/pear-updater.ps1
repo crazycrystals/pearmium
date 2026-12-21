@@ -42,7 +42,7 @@ function Pear-Log([string]$msg) {
     }
     Add-Content -LiteralPath $PEAR_LOG -Value $line -Encoding ASCII
   } catch { }
-  Write-Output $line
+  Write-Host $line
 }
 
 function Pear-Now { [DateTime]::UtcNow.ToString('o') }
@@ -125,8 +125,12 @@ function Pear-SecureDataDir {
       }
     }
   }
-  & icacls.exe $PEAR_DATA /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q | Out-Null
+  & icacls.exe $PEAR_DATA /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls on $PEAR_DATA failed ($LASTEXITCODE)" }
+  # Reset descendants instead of passing (OI)(CI) with /T (which clears file ACEs).
+  foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
+    & icacls.exe $child.FullName /reset /T /C /Q | Out-Null
+  }
   if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE | Out-Null }
   Pear-AssertNoReparsePoint $PEAR_STAGE
 }
