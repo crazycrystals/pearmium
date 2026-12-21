@@ -49,10 +49,12 @@ On Windows NT, **same user = same security principal**. Anything stored in `%LOC
 - [ ] **1.2 Encrypt `Local Storage` + `IndexedDB` at rest with `v20` App-Bound key**
   - Wrap LevelDB `Env`/file layer (and IndexedDB backing store) with AES-256-GCM keyed via `os_crypt_async` (`PROTECTION_PATH_VALIDATION_WITH_ISOLATION`).
   - Eliminates plaintext JWT/OAuth/SPA token scraping from `Local Storage\leveldb` and `IndexedDB`.
-- [ ] **1.4c Disable `v10` DPAPI fallback & purge `os_crypt.encrypted_key` from `Local State`** *(implemented & built/published `3f3b93e`; pending live cutover verification on `<windows-test-host>`)*
+- [x] **1.4c Disable `v10` DPAPI fallback & purge `os_crypt.encrypted_key` from `Local State`** *(verified live on Windows 11 25H2 `x64`, build `3f3b93e`)*
   - `patches/pearmium-win-disable-v10-dpapi.patch`: when `os_crypt::GetAppBoundEncryptionSupportLevel(local_state) == kSupported`, skips `os_crypt_async::Init()` and `DPAPIKeyProvider` registration and clears `os_crypt.encrypted_key` and `os_crypt.audit_enabled` (keeps DPAPI only when App-Bound is unavailable, e.g., non-default `--user-data-dir`).
-- [ ] **1.4d Drop `CHROMIUM://ISOLATION` on external child launches** *(implemented & built/published `3f3b93e`; pending live cutover verification on `<windows-test-host>`)*
+  - **Live check:** `Local State` `os_crypt` contains only `app_bound_encrypted_key` (`APPB`, `554` bytes) across restarts; `Web Data` kept `v20_hits=3`; visiting `google.com` wrote `v10_hits=0, v20_hits=4` to `Network\Cookies`. *Upgrade note:* because `sqlite_persistent_cookie_store.cc:948-963` drops an entire eTLD group if any row hits `kDecryptFailed`, pre-existing mixed `v10`+`v20` cookie groups are cleared once on first launch after cutover (one-time re-login).
+- [x] **1.4d Drop `CHROMIUM://ISOLATION` on external child launches** *(verified live on Windows 11 25H2 `x64`, build `3f3b93e`)*
   - `patches/pearmium-win-unisolated-shell-launch.patch`: adds `ui::win::ShellExecuteViaExplorer()` (`IShellWindows` -> `IShellDispatch2::ShellExecute` via desktop `explorer.exe`), fails closed when `CHROMIUM://ISOLATION` is present, and updates `ui/base/win/shell.cc`, `chrome/browser/platform_util_win.cc`, `settings_utils_win.cc`, `printer_manager_dialog_win.cc`, `caption_settings_dialog_win.cc`, `chrome_browser_main_win.cc`, and the 4 `base::LaunchProcess` sites (`install_product_component_win.cc`, `installer_win.cc`, `first_run_internal_win.cc`, `upgrade_util_win.cc`) to use Explorer COM or `chrome::GetUnisolatedAccessToken()`.
+  - **Live check:** Clicking `Open Windows PowerShell 5.1` from a local HTML page inside the running `--isolated` browser spawned the custom `HKCU` protocol handler (`peartest-iso:`) with `PARENT=18080 (explorer.exe)` and **`HAS_ISOLATION=False`**, while Medium-IL non-admin `OpenProcess` checks against all 8 isolated Pearmium processes remained `DENIED(5)`.
 - [ ] **1.4e Harden unisolated `stub` & test `CIG` / unsigned DLL injection**
   - Investigate enabling `DynamicCode=ON` and `CIG` (paired with WDAC/AppLocker custom-signer rule for self-signed Pearmium DLLs) on `stub` (`chrome.exe` without `--isolated`) and verify unsigned DLL injection is blocked on live processes.
 - [ ] **1.5 Hardware-backed cookie binding (DBSC)**
@@ -93,15 +95,15 @@ Only **WDAC/AppLocker allowlisting** (preventing untrusted user code from runnin
 Source check (`chrome/browser/os_crypt/`, `components/os_crypt/async/browser/`):
 - `kEncryptWithIsolatedState` is `ENABLED_BY_DEFAULT` -> `PROTECTION_PATH_VALIDATION_WITH_ISOLATION`.
 - `caller_validation.cc:270-272` rejects unisolated callers (`kIsolationStateInvalid`) trying to decrypt `was_isolated=true` keys.
-- `components/os_crypt/async/browser/dpapi_key_provider.cc` & `os_crypt_win.cc` still maintain `os_crypt.encrypted_key` (`v10`, plain user DPAPI) for legacy compatibility (tracked in Tier 1.4c).
+- `components/os_crypt/async/browser/dpapi_key_provider.cc` & `os_crypt_win.cc` are skipped (and `os_crypt.encrypted_key` / `os_crypt.audit_enabled` purged) when `os_crypt::GetAppBoundEncryptionSupportLevel() == kSupported` (Tier 1.4c, verified live).
 
 Live profile check on `<windows-test-host>`:
 - `Web Data`: `v10_hits=0`, `v20_hits=3` (`163,840` bytes).
 - `Login Data`: `v10_hits=0`, `v20_hits=0` (`40,960` bytes; empty).
-- `Local State`: contains `app_bound_encrypted_key` (`APPB`, `554` bytes) and legacy `encrypted_key` (`v10`).
-- `Network\Cookies` (offline scan): `32,768` bytes, **`v10_hits=18`** (legacy pre-isolation cookies such as `kagi_session`, `logged_in`, `PREF`), **`v20_hits=10`** (newer App-Bound cookies such as `AEC`, `NID`, `__Secure-STRP`) — confirms legacy `v10` rows remain until re-encrypted or expired (tracked in Tier 1.4c).
+- `Local State` (after Tier 1.4c cutover): `os_crypt` contains **only** `app_bound_encrypted_key` (`APPB`, `554` bytes); `encrypted_key` and `audit_enabled` are absent.
+- `Network\Cookies` (offline scan after Tier 1.4c cutover): `32,768` bytes, **`v10_hits=0`**, **`v20_hits=4`** after visiting `google.com` (previously `v10_hits=18, v20_hits=10`; dropping `DPAPIKeyProvider` cleared the legacy mixed eTLD groups once on first launch via `sqlite_persistent_cookie_store.cc:948-963`, and all new cookies are `v20` App-Bound only).
 - `Local Storage\leveldb` (`9` files, `349,701` bytes) and `IndexedDB` (`57` files, `34,095,807` bytes): plaintext on disk (tracked in Tier 1.2 / Tier 2).
-- `Sessions\` vs `Sessions_Encrypted\` (verified live after Tier 1.1 cutover): `Session_*` and `Tabs_*` are now written exclusively to `Sessions_Encrypted\` (plaintext `Session_*`/`Tabs_*` removed from `Sessions\`; only two older `Apps_*` files remained).
+- `Sessions\` vs `Sessions_Encrypted\` (verified live): `Sessions\` is empty; all `Session_*`, `Tabs_*`, and `Apps_*` files are written exclusively to `Sessions_Encrypted\`.
 
 ### 2. Windows Child-Spawn `GetUnisolatedAccessToken()` Audit
 
@@ -112,15 +114,15 @@ Because `CHROMIUM://ISOLATION` is `/*inherit=*/true` (required so `crashpad-hand
 | `chrome/browser/browser_switcher/alternative_browser_driver_win.cc:283,291` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Safe. |
 | `chrome/browser/extensions/api/messaging/launch_context_win.cc:132,146,165,174` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Safe. |
 | `chrome/browser/platform_util_win.cc:75` | `SHOpenFolderAndSelectItems` | Delegates to Explorer (COM) | Safe on primary path. |
-| `chrome/browser/platform_util_win.cc:81` | `ShellExecute("open", dir)` | **No** (fallback if `ERROR_FILE_NOT_FOUND`) | Low (folder open); move to Tier 1.4d. |
-| `chrome/browser/platform_util_win.cc:114` | `ShellExecuteA("open", escaped_url)` | **No** (external protocol handlers) | **High** — arbitrary registered handler inherits claim; fix in Tier 1.4d. |
-| `chrome/browser/platform_util_win.cc:142` | `SHOpenWithDialog(OAIF_EXEC)` | **No** (executes chosen program) | **High** — user-selected executable inherits claim; fix in Tier 1.4d. |
-| `chrome/browser/platform_util_win.cc:176,180` | `ui::win::OpenFileViaShell` / `OpenFolderViaShell` | **No** (needs verification inside `ui/base/win/shell.cc`) | **High** — downloaded files opened directly; fix in Tier 1.4d. |
-| `chrome/browser/ui/webui/settings/settings_utils_win.cc:101` | `ShellExecute("open", rundll32)` | **No** | Medium (fixed system binary); fix in Tier 1.4d. |
-| `chrome/browser/printing/printer_manager_dialog_win.cc:31` | `ShellExecute("open", rundll32)` | **No** | Medium (fixed system binary); fix in Tier 1.4d. |
-| `chrome/browser/accessibility/caption_settings_dialog_win.cc:18` | `ShellExecute("open", ms-settings:...)` | **No** | Low (UWP protocol); verify in Tier 1.4d. |
-| `chrome/browser/chrome_browser_main_win.cc:930,978` | `ShellExecute(appwiz.cpl)` / `ShellExecuteEx(setup_exe)` | **No** | Low (admin/installer path); fix in Tier 1.4d. |
-| `chrome/browser/component_updater/install_product_component_win.cc:50` | `base::LaunchProcess` | **No** | Low (updater-only); verify in Tier 1.4d. |
-| `chrome/browser/platform_experience/installer/installer_win.cc:99` | `base::LaunchProcess` | **No** | Low (installer-only); verify in Tier 1.4d. |
-| `chrome/browser/first_run/first_run_internal_win.cc:62` | `base::LaunchProcess(setup_path)` | **No** | Low (first-run only); verify in Tier 1.4d. |
-| `chrome/browser/first_run/upgrade_util_win.cc:465,502` | `base::LaunchProcess(chrome.exe / rename)` | **No** | Safe if launching Pearmium itself; review `rename_cmd`. |
+| `chrome/browser/platform_util_win.cc:81` | `ShellExecute("open", dir)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d (fails closed if isolated). |
+| `chrome/browser/platform_util_win.cc:114` | `ShellExecuteA("open", escaped_url)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d; **verified live** (`PARENT=explorer.exe`, `HAS_ISOLATION=False`). |
+| `chrome/browser/platform_util_win.cc:142` | `SHOpenWithDialog(OAIF_EXEC)` | **Yes** (`ShellExecuteViaExplorer(L"openas")`) | Fixed in Tier 1.4d (fails closed if isolated). |
+| `chrome/browser/platform_util_win.cc:176,180` | `ui::win::OpenFileViaShell` / `OpenFolderViaShell` | **Yes** (`ShellExecuteViaExplorer()` inside `ui/base/win/shell.cc`) | Fixed in Tier 1.4d (fails closed if isolated). |
+| `chrome/browser/ui/webui/settings/settings_utils_win.cc:101` | `ShellExecute("open", rundll32)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/printing/printer_manager_dialog_win.cc:31` | `ShellExecute("open", rundll32)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/accessibility/caption_settings_dialog_win.cc:18` | `ShellExecute("open", ms-settings:...)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/chrome_browser_main_win.cc:930,978` | `ShellExecute(appwiz.cpl)` / `ShellExecuteEx(setup_exe)` | **Yes** (`ShellExecuteViaExplorer()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/component_updater/install_product_component_win.cc:50` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/platform_experience/installer/installer_win.cc:99` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/first_run/first_run_internal_win.cc:62` | `base::LaunchProcess(setup_path)` | **Yes** (`GetUnisolatedAccessToken()`) | Fixed in Tier 1.4d. |
+| `chrome/browser/first_run/upgrade_util_win.cc:465,502` | `base::LaunchProcess(chrome.exe / rename)` | `465`: Pearmium itself; `502`: **Yes** (`GetUnisolatedAccessToken()`) | Fixed in Tier 1.4d. |
