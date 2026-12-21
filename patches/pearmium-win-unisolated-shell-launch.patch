@@ -1,0 +1,459 @@
+diff --git a/ui/base/win/shell.h b/ui/base/win/shell.h
+--- a/ui/base/win/shell.h
++++ b/ui/base/win/shell.h
+@@ -35,6 +35,20 @@
+ COMPONENT_EXPORT(UI_BASE)
+ bool OpenFileViaShell(const base::FilePath& full_path);
+ 
++// Delegates a ShellExecute call to the desktop explorer.exe process via COM
++// (IShellWindows -> IShellDispatch2::ShellExecute) so launched handlers do not
++// inherit the caller process's security token claims (e.g.,
++// CHROMIUM://ISOLATION). Returns false if explorer.exe or its desktop view is
++// unavailable.
++//
++// Note: Must be called on a thread that allows blocking.
++COMPONENT_EXPORT(UI_BASE)
++bool ShellExecuteViaExplorer(const std::wstring& file,
++                             const std::wstring& verb,
++                             const std::wstring& args,
++                             const std::wstring& directory,
++                             int show_cmd);
++
+ // Disables the ability of the specified window to be pinned to the taskbar or
+ // the Start menu. This will remove "Pin this program to taskbar" from the
+ // taskbar menu of the specified window.
+diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
+--- a/ui/base/win/shell.cc
++++ b/ui/base/win/shell.cc
+@@ -9,8 +9,11 @@
+ // clang-format on
+ 
+ #include <dwmapi.h>
++#include <exdisp.h>
+ #include <propkey.h>
++#include <servprov.h>
+ #include <shellapi.h>
++#include <shldisp.h>
+ #include <wrl/client.h>
+ 
+ #include "base/debug/alias.h"
+@@ -21,8 +24,12 @@
+ #include "base/strings/string_number_conversions_win.h"
+ #include "base/threading/scoped_blocking_call.h"
+ #include "base/threading/scoped_thread_priority.h"
++#include "base/win/access_token.h"
+ #include "base/win/com_init_util.h"
++#include "base/win/scoped_bstr.h"
+ #include "base/win/scoped_co_mem.h"
++#include "base/win/scoped_com_initializer.h"
++#include "base/win/scoped_variant.h"
+ #include "base/win/win_util.h"
+ #include "ui/base/ui_base_switches.h"
+ 
+@@ -83,6 +90,15 @@
+   sei.fMask |= SEE_MASK_IDLIST;
+   sei.lpIDList = path_id_list.get();
+ 
++  // When running with CHROMIUM://ISOLATION, delegate shell launches to
++  // explorer.exe so spawned applications never inherit the isolation claim.
++  // Fail closed if explorer.exe delegation fails.
++  if (auto token = base::win::AccessToken::FromCurrentProcess();
++      token && token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++    return ShellExecuteViaExplorer(path, verb, args, working_directory,
++                                   SW_SHOWNORMAL);
++  }
++
+   // Mitigate the issues caused by loading DLLs on a background thread
+   // (http://crbug/973868).
+   SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();
+@@ -92,6 +108,90 @@
+ 
+ }  // namespace
+ 
++bool ShellExecuteViaExplorer(const std::wstring& file,
++                             const std::wstring& verb,
++                             const std::wstring& args,
++                             const std::wstring& directory,
++                             int show_cmd) {
++  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
++                                                base::BlockingType::WILL_BLOCK);
++  base::win::ScopedCOMInitializer com_init;
++  if (!com_init.Succeeded()) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IShellWindows> shell_windows;
++  HRESULT hr = ::CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
++                                  IID_PPV_ARGS(&shell_windows));
++  if (FAILED(hr) || !shell_windows) {
++    return false;
++  }
++
++  base::win::ScopedVariant empty_loc;
++  base::win::ScopedVariant empty_root;
++  long hwnd = 0;
++  Microsoft::WRL::ComPtr<IDispatch> desktop_disp;
++  hr = shell_windows->FindWindowSW(empty_loc.AsInput(), empty_root.AsInput(),
++                                   SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH,
++                                   &desktop_disp);
++  if (FAILED(hr) || !desktop_disp) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IServiceProvider> service_provider;
++  hr = desktop_disp.As(&service_provider);
++  if (FAILED(hr) || !service_provider) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IShellBrowser> shell_browser;
++  hr = service_provider->QueryService(SID_STopLevelBrowser,
++                                      IID_PPV_ARGS(&shell_browser));
++  if (FAILED(hr) || !shell_browser) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IShellView> shell_view;
++  hr = shell_browser->QueryActiveShellView(&shell_view);
++  if (FAILED(hr) || !shell_view) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IDispatch> bg_disp;
++  hr = shell_view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&bg_disp));
++  if (FAILED(hr) || !bg_disp) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IShellFolderViewDual> folder_view;
++  hr = bg_disp.As(&folder_view);
++  if (FAILED(hr) || !folder_view) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IDispatch> app_disp;
++  hr = folder_view->get_Application(&app_disp);
++  if (FAILED(hr) || !app_disp) {
++    return false;
++  }
++
++  Microsoft::WRL::ComPtr<IShellDispatch2> shell_dispatch;
++  hr = app_disp.As(&shell_dispatch);
++  if (FAILED(hr) || !shell_dispatch) {
++    return false;
++  }
++
++  base::win::ScopedBstr file_bstr(file);
++  base::win::ScopedVariant args_var(args.c_str());
++  base::win::ScopedVariant dir_var(directory.c_str());
++  base::win::ScopedVariant verb_var(verb.c_str());
++  base::win::ScopedVariant show_var(show_cmd);
++
++  hr = shell_dispatch->ShellExecute(file_bstr.Get(), args_var, dir_var,
++                                    verb_var, show_var);
++  return SUCCEEDED(hr);
++}
++
+ bool OpenFileViaShell(const base::FilePath& full_path) {
+   // Invoke the default verb on the file with no arguments.
+   return InvokeShellExecute(full_path.value(), full_path.DirName().value(),
+diff --git a/chrome/browser/platform_util_win.cc b/chrome/browser/platform_util_win.cc
+--- a/chrome/browser/platform_util_win.cc
++++ b/chrome/browser/platform_util_win.cc
+@@ -28,6 +28,7 @@
+ #include "base/win/registry.h"
+ #include "base/win/scoped_co_mem.h"
+ #include "chrome/browser/platform_util_internal.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "ui/base/win/shell.h"
+ #include "url/gurl.h"
+@@ -78,7 +79,12 @@
+     // found" even though the file is there.  In these cases, ShellExecute()
+     // seems to work as a fallback (although it won't select the file).
+     if (hr == ERROR_FILE_NOT_FOUND) {
+-      ShellExecute(NULL, L"open", dir.value().c_str(), NULL, NULL, SW_SHOW);
++      if (chrome::IsRunningIsolated()) {
++        ui::win::ShellExecuteViaExplorer(dir.value(), L"open", std::wstring(),
++                                         std::wstring(), SW_SHOW);
++      } else {
++        ShellExecute(NULL, L"open", dir.value().c_str(), NULL, NULL, SW_SHOW);
++      }
+     } else {
+       LOG(WARNING) << " " << __func__ << "(): Can't open full_path = \""
+                    << full_path.value() << "\""
+@@ -111,6 +117,12 @@
+   // hijack for processes that don't implement their own mitigation.
+   base::FilePath system_dir;
+   base::PathService::Get(base::DIR_SYSTEM, &system_dir);
++  if (chrome::IsRunningIsolated()) {
++    ui::win::ShellExecuteViaExplorer(base::UTF8ToWide(escaped_url), L"open",
++                                     std::wstring(), system_dir.value(),
++                                     SW_SHOWNORMAL);
++    return;
++  }
+   if (reinterpret_cast<ULONG_PTR>(ShellExecuteA(
+           NULL, "open", escaped_url.c_str(), NULL,
+           system_dir.AsUTF8Unsafe().c_str(), SW_SHOWNORMAL)) <= 32) {
+@@ -134,6 +146,13 @@
+   // time to choose an application.
+   base::HangWatcher::InvalidateActiveExpectations();
+ 
++  if (chrome::IsRunningIsolated()) {
++    ui::win::ShellExecuteViaExplorer(full_path.value(), L"openas",
++                                     std::wstring(),
++                                     full_path.DirName().value(),
++                                     SW_SHOWNORMAL);
++    return;
++  }
+   OPENASINFO open_as_info = {
+       .pcszFile = full_path.value().c_str(),
+       .pcszClass = nullptr,
+diff --git a/chrome/browser/ui/webui/settings/settings_utils_win.cc b/chrome/browser/ui/webui/settings/settings_utils_win.cc
+--- a/chrome/browser/ui/webui/settings/settings_utils_win.cc
++++ b/chrome/browser/ui/webui/settings/settings_utils_win.cc
+@@ -19,7 +19,9 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/base/win/shell.h"
+ #include "ui/gfx/font.h"
+ #include "ui/shell_dialogs/base_shell_dialog_win.h"
+ #include "ui/views/win/hwnd_util.h"
+@@ -98,6 +100,11 @@
+   args.append(L",Control_RunDLL ");
+   args.append(inetcpl.value());
+ 
++  if (chrome::IsRunningIsolated()) {
++    ui::win::ShellExecuteViaExplorer(rundll32.value(), L"open", args,
++                                     std::wstring(), SW_SHOWNORMAL);
++    return;
++  }
+   ShellExecute(NULL, L"open", rundll32.value().c_str(), args.c_str(), NULL,
+                SW_SHOWNORMAL);
+ }
+diff --git a/chrome/browser/printing/printer_manager_dialog_win.cc b/chrome/browser/printing/printer_manager_dialog_win.cc
+--- a/chrome/browser/printing/printer_manager_dialog_win.cc
++++ b/chrome/browser/printing/printer_manager_dialog_win.cc
+@@ -15,6 +15,8 @@
+ #include "base/threading/thread.h"
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/platform_util.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
++#include "ui/base/win/shell.h"
+ #include "url/gurl.h"
+ 
+ namespace {
+@@ -28,6 +30,11 @@
+ 
+   std::wstring args(shell32dll.value());
+   args.append(L",SHHelpShortcuts_RunDLL PrintersFolder");
++  if (chrome::IsRunningIsolated()) {
++    ui::win::ShellExecuteViaExplorer(rundll32.value(), L"open", args,
++                                     std::wstring(), SW_SHOWNORMAL);
++    return;
++  }
+   ShellExecute(nullptr, L"open", rundll32.value().c_str(), args.c_str(),
+                nullptr, SW_SHOWNORMAL);
+ }
+diff --git a/chrome/browser/accessibility/caption_settings_dialog_win.cc b/chrome/browser/accessibility/caption_settings_dialog_win.cc
+--- a/chrome/browser/accessibility/caption_settings_dialog_win.cc
++++ b/chrome/browser/accessibility/caption_settings_dialog_win.cc
+@@ -8,13 +8,23 @@
+ 
+ #include <shellapi.h>
+ 
++#include <string>
++
+ #include "base/functional/bind.h"
+ #include "base/task/thread_pool.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
++#include "ui/base/win/shell.h"
+ 
+ namespace {
+ 
+ // A helper callback that opens the caption settings dialog.
+ void CaptionSettingsDialogCallback() {
++  if (chrome::IsRunningIsolated()) {
++    ui::win::ShellExecuteViaExplorer(
++        L"ms-settings:easeofaccess-closedcaptioning", L"open", std::wstring(),
++        std::wstring(), SW_SHOWNORMAL);
++    return;
++  }
+   ShellExecute(nullptr, L"open", L"ms-settings:easeofaccess-closedcaptioning",
+                nullptr, nullptr, SW_SHOWNORMAL);
+ }
+diff --git a/chrome/browser/component_updater/install_product_component_win.cc b/chrome/browser/component_updater/install_product_component_win.cc
+--- a/chrome/browser/component_updater/install_product_component_win.cc
++++ b/chrome/browser/component_updater/install_product_component_win.cc
+@@ -26,6 +26,7 @@
+ #include "base/win/scoped_variant.h"
+ #include "chrome/browser/child_module/child_module_paths.h"
+ #include "chrome/browser/google/google_update_app_command.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "chrome/install_static/install_util.h"
+ #include "chrome/installer/util/helper.h"
+ #include "chrome/installer/util/install_util.h"
+@@ -47,6 +48,15 @@
+ base::Process ProductComponentInstallerDelegate::LaunchProcess(
+     const base::CommandLine& cmd,
+     const base::LaunchOptions& options) {
++  if (chrome::IsRunningIsolated() && !options.using_token) {
++    const auto unisolated_token = chrome::GetUnisolatedAccessToken();
++    if (!unisolated_token) {
++      return base::Process();
++    }
++    base::LaunchOptions effective_options = options;
++    effective_options.using_token = unisolated_token->get();
++    return base::LaunchProcess(cmd, effective_options);
++  }
+   return base::LaunchProcess(cmd, options);
+ }
+ 
+diff --git a/chrome/browser/platform_experience/installer/installer_win.cc b/chrome/browser/platform_experience/installer/installer_win.cc
+--- a/chrome/browser/platform_experience/installer/installer_win.cc
++++ b/chrome/browser/platform_experience/installer/installer_win.cc
+@@ -14,6 +14,7 @@
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/google/google_update_app_command.h"
+ #include "chrome/browser/platform_experience/delegated_tasks/peh_launcher.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "chrome/install_static/install_util.h"
+ #include "chrome/installer/util/install_util.h"
+ 
+@@ -96,6 +97,15 @@
+ 
+   base::Process LaunchProcess(const base::CommandLine& cmd_line,
+                               const base::LaunchOptions& options) override {
++    if (chrome::IsRunningIsolated() && !options.using_token) {
++      const auto unisolated_token = chrome::GetUnisolatedAccessToken();
++      if (!unisolated_token) {
++        return base::Process();
++      }
++      base::LaunchOptions effective_options = options;
++      effective_options.using_token = unisolated_token->get();
++      return base::LaunchProcess(cmd_line, effective_options);
++    }
+     return base::LaunchProcess(cmd_line, options);
+   }
+ };
+diff --git a/chrome/browser/first_run/first_run_internal_win.cc b/chrome/browser/first_run/first_run_internal_win.cc
+--- a/chrome/browser/first_run/first_run_internal_win.cc
++++ b/chrome/browser/first_run/first_run_internal_win.cc
+@@ -9,6 +9,7 @@
+ #include <shellapi.h>
+ #include <stdint.h>
+ 
++#include <optional>
+ #include <string_view>
+ 
+ #include "base/base_paths.h"
+@@ -24,6 +25,8 @@
+ #include "base/process/process.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
++#include "base/win/access_token.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/chrome_switches.h"
+@@ -58,8 +61,16 @@
+   base::CommandLine setup_path(exe_path);
+   setup_path.AppendArguments(cl, false);
+ 
+-  base::Process process =
+-      base::LaunchProcess(setup_path, base::LaunchOptions());
++  base::LaunchOptions launch_options;
++  std::optional<base::win::AccessToken> unisolated_token;
++  if (chrome::IsRunningIsolated()) {
++    unisolated_token = chrome::GetUnisolatedAccessToken();
++    if (!unisolated_token) {
++      return false;
++    }
++    launch_options.using_token = unisolated_token->get();
++  }
++  base::Process process = base::LaunchProcess(setup_path, launch_options);
+   int exit_code = 0;
+   if (!process.IsValid() || !process.WaitForExit(&exit_code))
+     return false;
+diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first_run/upgrade_util_win.cc
+--- a/chrome/browser/first_run/upgrade_util_win.cc
++++ b/chrome/browser/first_run/upgrade_util_win.cc
+@@ -13,6 +13,7 @@
+ #include <wrl/client.h>
+ 
+ #include <algorithm>
++#include <optional>
+ #include <ios>
+ #include <string>
+ 
+@@ -48,7 +49,9 @@
+ #include "chrome/browser/chrome_process_singleton.h"
+ #include "chrome/browser/first_run/upgrade_util.h"
+ #include "chrome/browser/shell_integration.h"
++#include "base/win/access_token.h"
+ #include "chrome/browser/win/browser_util.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/install_static/install_util.h"
+@@ -497,6 +500,14 @@
+   base::LaunchOptions options;
+   options.wait = true;
+   options.start_hidden = true;
++  std::optional<base::win::AccessToken> unisolated_token;
++  if (chrome::IsRunningIsolated()) {
++    unisolated_token = chrome::GetUnisolatedAccessToken();
++    if (!unisolated_token) {
++      return false;
++    }
++    options.using_token = unisolated_token->get();
++  }
+   ::SetLastError(ERROR_SUCCESS);
+   base::Process process =
+       base::LaunchProcess(rename_cmd.command_line(), options);
+diff --git a/chrome/browser/chrome_browser_main_win.cc b/chrome/browser/chrome_browser_main_win.cc
+--- a/chrome/browser/chrome_browser_main_win.cc
++++ b/chrome/browser/chrome_browser_main_win.cc
+@@ -128,6 +128,7 @@
+ #include "ui/base/l10n/l10n_util_win.h"
+ #include "ui/base/ui_base_switches.h"
+ #include "ui/base/win/hidden_window.h"
++#include "ui/base/win/shell.h"
+ #include "ui/base/win/message_box_win.h"
+ #include "ui/gfx/switches.h"
+ #include "ui/gfx/system_fonts_win.h"
+@@ -927,7 +928,13 @@
+     const UINT flags = MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST;
+     if (IDOK == ui::MessageBox(NULL, base::AsWString(msg),
+                                base::AsWString(caption), flags)) {
+-      ShellExecute(NULL, NULL, L"appwiz.cpl", NULL, NULL, SW_SHOWNORMAL);
++      if (chrome::IsRunningIsolated()) {
++        ui::win::ShellExecuteViaExplorer(L"appwiz.cpl", std::wstring(),
++                                         std::wstring(), std::wstring(),
++                                         SW_SHOWNORMAL);
++      } else {
++        ShellExecute(NULL, NULL, L"appwiz.cpl", NULL, NULL, SW_SHOWNORMAL);
++      }
+     }
+ 
+     // Exit as we are not launching the browser.
+@@ -975,8 +982,15 @@
+         sei.lpFile = setup_exe.value().c_str();
+         sei.lpParameters = params.c_str();
+ 
+-        if (!::ShellExecuteEx(&sei))
++        if (chrome::IsRunningIsolated()) {
++          if (!ui::win::ShellExecuteViaExplorer(
++                  setup_exe.value(), std::wstring(), params, std::wstring(),
++                  SW_SHOWNORMAL)) {
++            DPCHECK(false);
++          }
++        } else if (!::ShellExecuteEx(&sei)) {
+           DPCHECK(false);
++        }
+       }
+       return true;
+     }

@@ -212,10 +212,13 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-win-hello-biometric-default.patch"
 # Enable Windows Isolated Browser (token security attribute, DACL lockdown, sanitized env).
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-isolated-browser.patch"
 
-# Tier 1 Windows session-exfil hardening (encrypted-only sessions, no user roots, disable recovery CRX).
+# Tier 1 Windows session-exfil hardening (encrypted-only sessions, no user roots, disable recovery CRX,
+# unisolated external shell/child launches, disable legacy v10 DPAPI key when App-Bound is supported).
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-encrypt-session-storage.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-no-user-roots.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-disable-recovery-crx.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-unisolated-shell-launch.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-disable-v10-dpapi.patch"
 
 # chrome://pearmium-faq page.
 apply_pear_patch "$PEAR_PATCHES/pearmium-faq-page.patch"

@@ -1,0 +1,71 @@
+diff --git a/chrome/browser/chrome_browser_main_win.cc b/chrome/browser/chrome_browser_main_win.cc
+--- a/chrome/browser/chrome_browser_main_win.cc
++++ b/chrome/browser/chrome_browser_main_win.cc
+@@ -63,6 +63,7 @@
+ #include "chrome/browser/first_run/first_run.h"
+ #include "chrome/browser/first_run/upgrade_util.h"
+ #include "chrome/browser/first_run/upgrade_util_win.h"
++#include "chrome/browser/os_crypt/app_bound_encryption_win.h"
+ #include "chrome/browser/performance_manager/public/dll_pre_read_policy_win.h"
+ #include "chrome/browser/platform_experience/features.h"
+ #include "chrome/browser/platform_experience/prefs.h"
+@@ -671,11 +672,19 @@
+   PrefService* local_state = g_browser_process->local_state();
+   CHECK(local_state, base::NotFatalUntil::M162);
+ 
+-  // Initialize the OSCrypt.
+-  bool os_crypt_init = os_crypt_async::Init(local_state);
+-  // TODO(crbug.com/574803658): CHECK-exclusion: Convert to a CHECK once we are
+-  // confident it won't be triggered.
+-  DCHECK(os_crypt_init);
++  if (os_crypt::GetAppBoundEncryptionSupportLevel(local_state) ==
++      os_crypt::SupportLevel::kSupported) {
++    // Pearmium Tier 1.4c: disable legacy user-DPAPI v10 key when App-Bound
++    // encryption is supported and purge any previously persisted key.
++    local_state->ClearPref("os_crypt.encrypted_key");
++    local_state->ClearPref("os_crypt.audit_enabled");
++  } else {
++    // Initialize the OSCrypt.
++    bool os_crypt_init = os_crypt_async::Init(local_state);
++    // TODO(crbug.com/574803658): CHECK-exclusion: Convert to a CHECK once we are
++    // confident it won't be triggered.
++    DCHECK(os_crypt_init);
++  }
+ 
+   base::SetExtraNoExecuteAllowedPath(chrome::DIR_USER_DATA);
+ 
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -172,6 +172,7 @@
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/os_crypt/app_bound_encryption_provider_win.h"
++#include "chrome/browser/os_crypt/app_bound_encryption_win.h"
+ #include "chrome/installer/util/install_util.h"
+ #include "components/os_crypt/async/browser/dpapi_key_provider.h"
+ #elif BUILDFLAG(IS_MAC)
+@@ -1646,12 +1647,17 @@
+   }
+ 
+ #if BUILDFLAG(IS_WIN)
+-  // The DPAPI key provider requires os_crypt_async::Init to have already been
+-  // called to initialize the key storage. This happens in
+-  // ChromeBrowserMainPartsWin::PreCreateMainMessageLoop.
+-  providers.emplace_back(std::make_pair(
+-      /*precedence=*/10u,
+-      std::make_unique<os_crypt_async::DPAPIKeyProvider>(local_state())));
++  // Pearmium Tier 1.4c: only register legacy user-DPAPI v10 key provider when
++  // App-Bound encryption is unavailable (e.g., non-default --user-data-dir).
++  if (os_crypt::GetAppBoundEncryptionSupportLevel(local_state()) !=
++      os_crypt::SupportLevel::kSupported) {
++    // The DPAPI key provider requires os_crypt_async::Init to have already been
++    // called to initialize the key storage. This happens in
++    // ChromeBrowserMainPartsWin::PreCreateMainMessageLoop.
++    providers.emplace_back(std::make_pair(
++        /*precedence=*/10u,
++        std::make_unique<os_crypt_async::DPAPIKeyProvider>(local_state())));
++  }
+ 
+   providers.emplace_back(std::make_pair(
+       // Note: 15 is chosen to be higher than the 10 precedence above for
