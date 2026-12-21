@@ -136,8 +136,10 @@ function Pear-SecureDataDir {
   # pre-existing explicit ACEs or non-admin owners without breaking file ACEs.
   foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
     Pear-AssertNoReparsePoint $child.FullName
-    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q | Out-Null
-    & icacls.exe $child.FullName /reset /T /C /Q | Out-Null
+    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
+    & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
   if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE | Out-Null }
   Pear-AssertNoReparsePoint $PEAR_STAGE
@@ -460,14 +462,21 @@ function Pear-EnsurePolicies {
         if (-not $k) { return $null }
         try { return $k.GetValue($name) } finally { $k.Close() }
       }
+      $wantIso = & $getVal 'SOFTWARE\Pearmium' 'ProcessIsolationEnabled'
+      if ($null -eq $wantIso) { $wantIso = 1 }
+      $wantProxy = & $getVal 'SOFTWARE\Pearmium' 'ProxyMode'
+      if (-not $wantProxy) { $wantProxy = 'direct' }
       $ok = ($null -ne (& $getVal 'SOFTWARE\Pearmium' 'ExtensionPolicyMode')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ApplicationBoundEncryptionEnabled')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'DynamicCodeSettings')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProcessIsolationEnabled')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BlockExternalExtensions')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BrowserLegacyExtensionPointsBlocked')) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'ApplicationBoundEncryptionEnabled') -eq 1) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'DynamicCodeSettings') -eq 1) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'ProcessIsolationEnabled') -eq [int]$wantIso) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'BlockExternalExtensions') -eq 1) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'BrowserLegacyExtensionPointsBlocked') -eq 1) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'RemoteDebuggingAllowed') -eq 0) -and
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'NativeMessagingUserLevelHosts') -eq 0) -and
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxyMode'))
+            ((& $getVal 'SOFTWARE\Policies\Chromium' 'ProxyMode') -eq [string]$wantProxy) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxySettings'))
     } finally {
       $hklm.Close()
     }

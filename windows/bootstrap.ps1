@@ -8,6 +8,9 @@ $ProgressPreference = 'SilentlyContinue'
 # Injected by 21-package-win.py from signing/win/pearmium-win.crt and PEAR_BASEURL at package time.
 $PEAR_WIN_SIGNER_CERT = '@PEAR_WIN_SIGNER_CERT@'
 $PEAR_BASEURL = '@PEAR_BASEURL@'
+if ($PEAR_BASEURL -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?$') {
+  throw "invalid PEAR_BASEURL '$PEAR_BASEURL'"
+}
 $PEAR_SELF_URL = "$PEAR_BASEURL/win/install.ps1"
 
 function Pear-Pause { if ([Environment]::UserInteractive) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null } }
@@ -26,7 +29,9 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 }
 
 try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $tls = [Net.SecurityProtocolType]::Tls12
+  try { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 } catch { }
+  [Net.ServicePointManager]::SecurityProtocol = $tls
   # x64 builds run on ARM64 Windows under emulation; prefer the native arm64
   # build when published, and fall back to x64.
   $cpu = 'x64'
@@ -37,6 +42,7 @@ try {
 
   $raw = (Invoke-WebRequest -UseBasicParsing -Uri "$PEAR_BASEURL/win/$cpu/manifest.json" -Headers @{ 'Cache-Control' = 'no-cache' }).Content
   $envelope = $raw | ConvertFrom-Json
+  if ($envelope.schema -ne 1) { throw "unsupported manifest schema '$($envelope.schema)'" }
   $payload = [Convert]::FromBase64String($envelope.payload)
   $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, [Convert]::FromBase64String($PEAR_WIN_SIGNER_CERT))
   $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($cert)
@@ -47,6 +53,7 @@ try {
   $p = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
   if ($p.platform -ne 'win' -or $p.cpu -ne $cpu) { throw "manifest is for $($p.platform)/$($p.cpu)" }
   if ($p.version -notmatch '^[0-9]{1,9}(\.[0-9]{1,9}){3}$') { throw 'manifest version has an unexpected shape' }
+  if ($envelope.version -and $envelope.version -ne $p.version) { throw 'manifest envelope version disagrees with signed payload' }
   if ($p.top -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$' -or $p.top -match '\.\.' -or $p.filename -ne ($p.top + '.zip')) { throw 'manifest names have an unexpected shape' }
   if ($p.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'manifest sha256 has an unexpected shape' }
   Write-Host "Pearmium $($p.version): signature verified"
@@ -55,7 +62,7 @@ try {
   # updater reuses this zip instead of fetching it again.
   $data = Join-Path $env:ProgramData 'Pearmium'
   $stage = Join-Path $data 'stage'
-  $sddl = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  $sddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
   if (-not (Test-Path -LiteralPath $data)) {
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $sec.SetSecurityDescriptorSddlForm($sddl)
@@ -73,10 +80,18 @@ try {
     }
   }
   foreach ($child in @(Get-ChildItem -LiteralPath $data -Force -ErrorAction SilentlyContinue)) {
-    & icacls.exe $child.FullName /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
-    & icacls.exe $child.FullName /reset /T /C /Q | Out-Null
+    if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point inside data dir: $($child.FullName)"
+    }
+    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
+    & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
   if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }
+  if (((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing reparse point: $stage"
+  }
   $zip = Join-Path $stage $p.filename
   if (-not ((Test-Path -LiteralPath $zip) -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $p.sha256)) {
     Write-Host "Downloading $($p.filename) ($([int]($p.size_bytes / 1MB)) MB)..."
@@ -90,7 +105,12 @@ try {
   # Take ONLY the installer files out of the zip, and check each against the
   # signed list before running anything.
   $boot = Join-Path $stage 'bootstrap'
-  if (Test-Path -LiteralPath $boot) { Remove-Item -LiteralPath $boot -Recurse -Force }
+  if (Test-Path -LiteralPath $boot) {
+    if (((Get-Item -LiteralPath $boot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point: $boot"
+    }
+    Remove-Item -LiteralPath $boot -Recurse -Force
+  }
   New-Item -ItemType Directory -Path (Join-Path $boot 'updater') -Force | Out-Null
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $z = [System.IO.Compression.ZipFile]::OpenRead($zip)

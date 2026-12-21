@@ -156,7 +156,11 @@ function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsaf
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'BrowserLegacyExtensionPointsBlocked' -Value 1 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'DynamicCodeSettings' -Value 1 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProcessIsolationEnabled' -Value ([int]$isoVal) -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'RemoteDebuggingAllowed' -Value 0 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'NativeMessagingUserLevelHosts' -Value 0 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProxyMode' -Value ([string]$proxyVal)
+  $proxySettingsJson = (@{ ProxyMode = [string]$proxyVal } | ConvertTo-Json -Compress)
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProxySettings' -Value $proxySettingsJson
 
   if ($mode -eq 'unlocked') {
     Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @()
@@ -683,7 +687,13 @@ try {
 
   if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
   Set-ItemProperty -LiteralPath $PEAR_REG -Name Cpu -Value $Cpu
-  if ($BaseUrl) { Set-ItemProperty -LiteralPath $PEAR_REG -Name BaseUrl -Value $BaseUrl }
+  if ($BaseUrl) {
+    $normBase = $BaseUrl.TrimEnd('/')
+    if ($normBase -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?$') {
+      throw "invalid BaseUrl '$BaseUrl' (must be https://host[:port])"
+    }
+    Set-ItemProperty -LiteralPath $PEAR_REG -Name BaseUrl -Value $normBase
+  }
 
   # Preserve admin's existing HKLM policy choices on reinstall, or initialize locked-down defaults.
   $mode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' ''
