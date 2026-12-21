@@ -465,8 +465,10 @@ if (-not $isElevated) {
   if ($Cpu) { $a += @('-Cpu', $Cpu) }
   $quoteArg = {
     param([string]$v)
-    $esc = $v -replace '"', '\"'
-    if ($esc.EndsWith('\')) { $esc += '\' }
+    # Escape backslashes before quotes and trailing backslashes per Win32 CommandLineToArgvW.
+    $esc = [regex]::Replace($v, '(\\+)"', '$1$1\"')
+    $esc = [regex]::Replace($esc, '(?<!\\)"', '\"')
+    $esc = [regex]::Replace($esc, '(\\+)$', '$1$1')
     return ('"{0}"' -f $esc)
   }
   if ($BaseUrl) { $a += @('-BaseUrl', (& $quoteArg $BaseUrl)) }
@@ -590,7 +592,23 @@ if ($Uninstall) {
   Pear-RemoveManagedPolicies
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
   foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
-  foreach ($d in $PEAR_INSTALL, $PEAR_DATA) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+  foreach ($d in $PEAR_INSTALL, $PEAR_DATA) {
+    if (-not (Test-Path -LiteralPath $d)) { continue }
+    $item = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+    if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+      Write-Host "WARN: refusing to recursively delete reparse point: $d"
+      continue
+    }
+    $hasReparse = $false
+    foreach ($sub in @(Get-ChildItem -LiteralPath $d -Force -Recurse -ErrorAction SilentlyContinue)) {
+      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $hasReparse = $true; break }
+    }
+    if ($hasReparse) {
+      Write-Host "WARN: refusing to recursively delete directory containing reparse point: $d"
+      continue
+    }
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+  }
   Write-Host 'Pearmium is uninstalled. Profiles in %LOCALAPPDATA%\Chromium\User Data were left alone.'
   Pear-Done 0
 }

@@ -29,13 +29,17 @@ if [ -z "${PEAR_DIST:-}" ]; then
 fi
 PEAR_SIGNDIR="$PEAR_ROOT/signing"
 PEAR_P12="$PEAR_SIGNDIR/pearsign.p12"
-PEAR_P12_PASS_FILE="${PEAR_P12_PASS_FILE:-}"
-PEAR_P12_PASS="${PEAR_P12_PASS:-pear}"
-if [ -n "$PEAR_P12_PASS_FILE" ] && [ -f "$PEAR_P12_PASS_FILE" ]; then
-  PEAR_PW_ARGS=(--p12-password-file "$PEAR_P12_PASS_FILE")
-else
-  PEAR_PW_ARGS=(--p12-password "$PEAR_P12_PASS")
+PEAR_P12_PASS_FILE="${PEAR_P12_PASS_FILE:-$PEAR_SIGNDIR/pearsign.pass}"
+if [ ! -f "$PEAR_P12_PASS_FILE" ]; then
+  echo "SIGNING FAILED: missing password file $PEAR_P12_PASS_FILE (refusing hardcoded/CLI passphrase)" >&2
+  exit 1
 fi
+PEAR_PW_PERM=$(stat -c '%a' "$PEAR_P12_PASS_FILE" 2>/dev/null || stat -f '%Lp' "$PEAR_P12_PASS_FILE" 2>/dev/null || echo 777)
+case "$PEAR_PW_PERM" in
+  400|600) ;;
+  *) echo "SIGNING FAILED: $PEAR_P12_PASS_FILE must be chmod 600 or 400 (got $PEAR_PW_PERM)" >&2; exit 1 ;;
+esac
+PEAR_PW_ARGS=(--p12-password-file "$PEAR_P12_PASS_FILE")
 PEAR_CSREQ="$PEAR_SIGNDIR/pearmium-designated.csreq"
 PEAR_ENT="${PEAR_ENT:-$PEAR_DIST/entitlements}"
 
@@ -70,8 +74,11 @@ file "$PEAR_APP/Contents/MacOS/$PEAR_BRAND" 2>/dev/null | grep -q "$PEAR_WANT_FI
   || pear_fail "$PEAR_APP/Contents/MacOS/$PEAR_BRAND is not $PEAR_WANT_FILE_ARCH Mach-O"
 
 # ---------------------------------------------------------------- key check
-PEAR_GOT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" 2>/dev/null \
-  | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
+PEAR_CERT_INFO=$(rcodesign analyze-certificate --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" 2>/dev/null || true)
+PEAR_GOT_SHA1=$(printf '%s
+' "$PEAR_CERT_INFO" | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
+PEAR_TEAM_ID=$(printf '%s
+' "$PEAR_CERT_INFO" | awk -F': *' '/Team ID/{v=$2} END{print v}')
 [ -n "$PEAR_GOT_SHA1" ] || pear_fail "could not read the certificate fingerprint (wrong p12 password?)"
 if [ "$PEAR_GOT_SHA1" != "$PEAR_WANT_SHA1" ]; then
   pear_fail "certificate mismatch.
@@ -94,6 +101,34 @@ done
 # that is a symlink, and scoping wants the actual path.
 PEAR_HELPERS="Contents/Frameworks/$PEAR_BRAND Framework.framework/Versions/$PEAR_VERSION/Helpers"
 
+# When Hardened Runtime is enabled on a self-signed cert (no Apple Team ID),
+# macOS AMFI rejects even same-cert dylibs (Pearmium Framework) under default
+# library validation ("different Team IDs"). Adding disable-library-validation
+# keeps Hardened Runtime's DYLD_INSERT_LIBRARIES stripping, allow-jit enforcement,
+# and anti-debugging intact while allowing the bundle's own framework to load.
+PEAR_SIGN_ENT="$PEAR_ENT"
+PEAR_TMP_ENT=""
+PEAR_NEED_DLV=0
+if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ] && { [ -z "$PEAR_TEAM_ID" ] || [ "$PEAR_TEAM_ID" = "<missing>" ]; }; then
+  PEAR_NEED_DLV=1
+  PEAR_TMP_ENT=$(mktemp -d)
+  trap 'rm -rf "$PEAR_TMP_ENT"' EXIT
+  python3 - "$PEAR_ENT" "$PEAR_TMP_ENT" <<'PYEOF' || pear_fail "could not prepare hardened-runtime entitlements"
+import os, plistlib, sys
+src, dst = sys.argv[1], sys.argv[2]
+for name in ("app-entitlements.plist", "helper-renderer-entitlements.plist", "helper-gpu-entitlements.plist"):
+    with open(os.path.join(src, name), "rb") as fh:
+        d = plistlib.load(fh)
+    d["com.apple.security.cs.disable-library-validation"] = True
+    with open(os.path.join(dst, name), "wb") as fh:
+        plistlib.dump(d, fh)
+with open(os.path.join(dst, "helper-bare-entitlements.plist"), "wb") as fh:
+    plistlib.dump({"com.apple.security.cs.disable-library-validation": True}, fh)
+PYEOF
+  PEAR_SIGN_ENT="$PEAR_TMP_ENT"
+  pear_say "self-signed cert (no Team ID): enabling disable-library-validation under Hardened Runtime"
+fi
+
 # Classify helpers by role substring so multi-variant Chromium helper families (e.g. Aperitif) get entitlements.
 PEAR_ENT_ARGS=()
 PEAR_N_RENDERER=0
@@ -107,21 +142,34 @@ for pear_h in "$PEAR_APP/$PEAR_HELPERS"/*.app; do
   PEAR_N_TOTAL=$((PEAR_N_TOTAL + 1))
   case "$pear_hb" in
     *Renderer*)
-      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_ENT/helper-renderer-entitlements.plist" )
+      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_SIGN_ENT/helper-renderer-entitlements.plist" )
       PEAR_N_RENDERER=$((PEAR_N_RENDERER + 1))
       printf '    %-44s -> helper-renderer-entitlements\n' "$pear_hb"
       ;;
     *GPU*)
-      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_ENT/helper-gpu-entitlements.plist" )
+      PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_SIGN_ENT/helper-gpu-entitlements.plist" )
       PEAR_N_GPU=$((PEAR_N_GPU + 1))
       printf '    %-44s -> helper-gpu-entitlements\n' "$pear_hb"
       ;;
     *)
+      if [ "$PEAR_NEED_DLV" = "1" ]; then
+        PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_hb:$PEAR_SIGN_ENT/helper-bare-entitlements.plist" )
+        printf '    %-44s -> helper-bare-entitlements (dlv)\n' "$pear_hb"
+      else
+        printf '    %-44s -> (none, by design)\n' "$pear_hb"
+      fi
       PEAR_N_BARE=$((PEAR_N_BARE + 1))
-      printf '    %-44s -> (none, by design)\n' "$pear_hb"
       ;;
   esac
 done
+if [ "$PEAR_NEED_DLV" = "1" ]; then
+  for pear_bin in "$PEAR_APP/$PEAR_HELPERS"/*; do
+    [ -f "$pear_bin" ] && [ ! -L "$pear_bin" ] && [ -x "$pear_bin" ] || continue
+    pear_bb=$(basename "$pear_bin")
+    PEAR_ENT_ARGS+=( -e "$PEAR_HELPERS/$pear_bb:$PEAR_SIGN_ENT/helper-bare-entitlements.plist" )
+    printf '    %-44s -> helper-bare-entitlements (dlv)\n' "$pear_bb"
+  done
+fi
 pear_say "helpers: $PEAR_N_TOTAL total, $PEAR_N_RENDERER renderer, $PEAR_N_GPU gpu, $PEAR_N_BARE bare"
 
 [ "$PEAR_N_TOTAL"    -gt 0 ] || pear_fail "no helper .app bundles found under $PEAR_HELPERS"
@@ -146,11 +194,18 @@ else:
 PYEOF
 
 # ---------------------------------------------------------------- sign
-pear_say "signing (recursive, inside-out, hardened runtime OFF)"
+PEAR_RUNTIME_ARGS=()
+if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
+  PEAR_RUNTIME_ARGS=(--code-signature-flags runtime)
+  pear_say "signing (recursive, inside-out, hardened runtime ON)"
+else
+  pear_warn "signing with hardened runtime OFF (PEAR_HARDENED_RUNTIME=0): DYLD injection / Keychain ACL bypass is NOT blocked"
+fi
 rcodesign sign \
   --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" \
   --code-requirements-file "$PEAR_CSREQ" \
-  -e "$PEAR_ENT/app-entitlements.plist" \
+  "${PEAR_RUNTIME_ARGS[@]}" \
+  -e "$PEAR_SIGN_ENT/app-entitlements.plist" \
   "${PEAR_ENT_ARGS[@]}" \
   "$PEAR_APP" 2>&1 | tail -5
 

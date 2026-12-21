@@ -124,8 +124,9 @@ echo "=== [5/8] sign the bundle (on Linux, with rcodesign) ==="
 PEAR_MAC_CPU="$PEAR_MAC_CPU" PEAR_OUT="$PEAR_OUT" PEAR_DIST="$PEAR_DIST" PEAR_ENT="$PEAR_DIST/entitlements" \
   bash "$PEAR_ROOT/15-sign-bundle.sh" || { echo "PACKAGING FAILED: signing failed"; exit 1; }
 PEAR_SIGNED=true
+PEAR_P12_PASS_FILE="${PEAR_P12_PASS_FILE:-$PEAR_ROOT/signing/pearsign.pass}"
 PEAR_CERT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_ROOT/signing/pearsign.p12" \
-  --p12-password "${PEAR_P12_PASS:-pear}" 2>/dev/null \
+  --p12-password-file "$PEAR_P12_PASS_FILE" 2>/dev/null \
   | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
 
 echo "=== [6/8] create archives (.tar.zst + .app.zip) ==="

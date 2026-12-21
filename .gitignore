@@ -48,6 +48,7 @@ id_*
 *.pem
 *.key
 *.p12
+*.pass
 *.mobileprovision
 *.cer
 known_hosts

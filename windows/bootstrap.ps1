@@ -55,24 +55,25 @@ try {
   # updater reuses this zip instead of fetching it again.
   $data = Join-Path $env:ProgramData 'Pearmium'
   $stage = Join-Path $data 'stage'
-  if (-not (Test-Path -LiteralPath $data)) { New-Item -ItemType Directory -Path $data -Force | Out-Null }
+  $sddl = 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  if (-not (Test-Path -LiteralPath $data)) {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm($sddl)
+    [void][System.IO.Directory]::CreateDirectory($data, $sec)
+  }
   if (((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw "refusing to use reparse point/junction: $data"
   }
-  if (Test-Path -LiteralPath $stage) {
-    if (((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-      throw "refusing to use reparse point/junction: $stage"
-    }
-    foreach ($sub in @(Get-ChildItem -LiteralPath $stage -Force -Recurse -ErrorAction SilentlyContinue)) {
-      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "refusing reparse point inside stage: $($sub.FullName)"
-      }
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetSecurityDescriptorSddlForm($sddl)
+  Set-Acl -LiteralPath $data -AclObject $acl
+  foreach ($sub in @(Get-ChildItem -LiteralPath $data -Force -Recurse -ErrorAction SilentlyContinue)) {
+    if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point inside data dir: $($sub.FullName)"
     }
   }
-  & icacls.exe $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "icacls on $data failed" }
-  # Reset descendants instead of passing (OI)(CI) with /T (which clears file ACEs).
   foreach ($child in @(Get-ChildItem -LiteralPath $data -Force -ErrorAction SilentlyContinue)) {
+    & icacls.exe $child.FullName /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
     & icacls.exe $child.FullName /reset /T /C /Q | Out-Null
   }
   if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }

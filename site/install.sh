@@ -338,6 +338,10 @@ fi
 
 say "[6/6] registering hourly LaunchAgent"
 mkdir -p "$PEAR_AGENT_DIR"
+case "$PEAR_PROGRAM$PEAR_LOCAL" in
+  *'|'*|*'&'*|*'<'*|*'>'*|*'"'*|*'$'*|*$PEAR_NL*)
+    die "install path contains unsafe characters for LaunchAgent plist: $PEAR_LOCAL" ;;
+esac
 /usr/bin/sed \
   -e "s|PEAR_PROGRAM_PATH|$PEAR_PROGRAM|g" \
   -e "s|PEAR_LOG_PATH|$PEAR_LOCAL/launchd.log|g" \

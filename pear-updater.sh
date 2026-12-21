@@ -739,6 +739,10 @@ if [ -n "$PEAR_JIT_MISSING" ]; then
   pear_warn "fix 15-sign-bundle.sh's helper classification and rebuild"
   exit 1
 fi
+if [ "$PEAR_JIT_OK" -le 0 ]; then
+  pear_warn "no renderer/GPU helpers found under Frameworks - refusing to install"
+  exit 1
+fi
 pear_say "all $PEAR_JIT_OK renderer/GPU helpers carry allow-jit"
 
 # Verify CrProductDirName (editing Info.plist after signing would invalidate signature).

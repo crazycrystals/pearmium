@@ -17,14 +17,16 @@ import UserNotifications
 
 // MARK: - Paths and constants
 
-// PEAR_LOCAL_DIR exists only so the app can be exercised against a sandbox
-// (NSHomeDirectory() ignores $HOME). Nothing in production sets it.
+// PEAR_LOCAL_DIR / PEAR_NOTIFY_LOG_ONLY are test-only hooks; gate them behind
+// DEBUG so production builds cannot be redirected via environment variables.
+#if DEBUG
 let localDir = ProcessInfo.processInfo.environment["PEAR_LOCAL_DIR"]
   ?? NSHomeDirectory() + "/Library/Application Support/PearChromium"
-// Same purpose: PEAR_NOTIFY_LOG_ONLY=1 writes notifications to the log instead
-// of posting them, so a sandbox run does not put test notices in front of the
-// user. It is inherited by pear-updater.sh and by the --notify calls it makes.
 let notifyLogOnly = ProcessInfo.processInfo.environment["PEAR_NOTIFY_LOG_ONLY"] == "1"
+#else
+let localDir = NSHomeDirectory() + "/Library/Application Support/PearChromium"
+let notifyLogOnly = false
+#endif
 let updaterScript = localDir + "/pear-updater.sh"
 let logPath = localDir + "/updater.log"
 let deferMark = localDir + "/last-notified-deferred"
@@ -298,13 +300,26 @@ func kernelPath(_ path: String) -> String {
   return String(cString: real)
 }
 
-// Only something that is plainly an app bundle on disk. The value comes from
-// our own notification (and from a manifest field that pear-updater.sh has
-// validated), but it decides what gets quit and reopened, so check anyway.
+// Verify the target is a real app bundle on disk AND satisfies our pinned
+// designated requirement before quitting or relaunching it.
 func sanitizedAppPath(_ raw: String) -> String? {
   guard raw.hasPrefix("/"), raw.hasSuffix(".app"), !raw.contains("/../"), !raw.contains("\n") else { return nil }
   var isDir: ObjCBool = false
   guard FileManager.default.fileExists(atPath: raw, isDirectory: &isDir), isDir.boolValue else { return nil }
+  let csreqPath = localDir + "/pearmium-designated.csreq"
+  guard FileManager.default.fileExists(atPath: csreqPath) else { return nil }
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+  p.arguments = ["--verify", "-R", csreqPath, raw]
+  p.standardOutput = FileHandle.nullDevice
+  p.standardError = FileHandle.nullDevice
+  do {
+    try p.run()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+  } catch {
+    return nil
+  }
   return raw
 }
 

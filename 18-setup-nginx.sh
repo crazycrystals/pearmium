@@ -226,6 +226,7 @@ server {
     server_tokens off;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
     access_log /var/log/nginx/pearmium.access.log;
     error_log  /var/log/nginx/pearmium.error.log;
 
@@ -244,18 +245,21 @@ server {
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
     location ~ "^/(x64|arm64)/manifest\.json\$" {
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
     location = /status.json {
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
 
     # Artifacts matched by extension so brand changes don't break serving.
@@ -264,12 +268,14 @@ server {
         add_header Cache-Control "public, max-age=86400" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
     location ~ "\.app\.zip\$" {
         default_type application/zip;
         add_header Cache-Control "public, max-age=86400" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
 
     # Windows channel (/win/x64, /win/arm64, installer, redirects).
@@ -281,6 +287,7 @@ server {
             add_header Cache-Control "no-store" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
         }
         # The front doors (21-package-win.py). install.ps1 MUST be text/plain:
         # Invoke-RestMethod returns bytes, not a string, for other types, and
@@ -290,18 +297,21 @@ server {
             add_header Cache-Control "no-store" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
         }
         location = /win/PearmiumSetup.exe {
             default_type application/vnd.microsoft.portable-executable;
             add_header Cache-Control "no-store" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
         }
         location ~ "^/win/(x64|arm64)/[^/]+\.zip\$" {
             default_type application/zip;
             add_header Cache-Control "public, max-age=86400" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
         }
         return 404;
     }
@@ -315,6 +325,7 @@ server {
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
     }
 
     # Landing site (site/ deployed via 16-deploy-to-box.sh, ro bind-mounted).
@@ -326,6 +337,8 @@ server {
         add_header Cache-Control "no-cache" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
     }
 }
 PEAREOF

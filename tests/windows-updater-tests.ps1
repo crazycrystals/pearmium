@@ -242,6 +242,19 @@ Ok 'pear-notify.ps1 resolves --isolated process paths via QueryFullProcessImageN
   if ($raw -notmatch 'Pear-ProcessImagePath') { throw 'pear-notify.ps1 missing Pear-ProcessImagePath helper' }
   if ($raw -notmatch 'isoPids') { throw 'pear-notify.ps1 missing top-level isolated PID selection' }
 }
+Ok 'pear-updater.ps1 and bootstrap.ps1 replace ProgramData DACL+Owner via SDDL' {
+  foreach ($fn in 'pear-updater.ps1', 'bootstrap.ps1') {
+    $raw = Get-Content -LiteralPath (Join-Path $here "..\windows\$fn") -Raw
+    if ($raw -notmatch 'SetSecurityDescriptorSddlForm') { throw "$fn does not replace ACL via SDDL" }
+    if ($raw -notmatch 'Set-Acl -LiteralPath') { throw "$fn does not apply SDDL via Set-Acl" }
+    if ($raw -notmatch '/setowner') { throw "$fn does not reset descendant ownership" }
+  }
+}
+Ok 'install.ps1 guards uninstall recursion against reparse points and escapes Win32 quotes' {
+  $raw = Get-Content -LiteralPath (Join-Path $here '..\windows\install.ps1') -Raw
+  if ($raw -notmatch 'refusing to recursively delete reparse point') { throw 'install.ps1 missing uninstall reparse-point guard' }
+  if ($raw -notmatch 'CommandLineToArgvW') { throw 'install.ps1 missing Win32 backslash-before-quote escaping' }
+}
 Ok 'install.ps1 default browser registry spec matches Chromium ShellUtil' {
   $instPath = Join-Path $here '..\windows\install.ps1'
   $ie = $null; $it = $null

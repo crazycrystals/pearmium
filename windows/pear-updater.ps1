@@ -113,22 +113,30 @@ function Pear-AssertNoReparsePoint([string]$path) {
 }
 
 function Pear-SecureDataDir {
-  # ProgramData lets ordinary users CREATE files by default. Reject junctions,
-  # cut inheritance recursively, and grant Users read-only (notifier reads state.json).
-  if (-not (Test-Path -LiteralPath $PEAR_DATA)) { New-Item -ItemType Directory -Path $PEAR_DATA | Out-Null }
+  # ProgramData lets ordinary users CREATE folders by default. Replace the
+  # entire DACL and Owner via SDDL (icacls /inheritance:r /grant:r leaves
+  # pre-existing explicit ACEs and non-admin Ownership intact) and reject
+  # reparse points anywhere under $PEAR_DATA before resetting descendants.
+  $sddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  if (-not (Test-Path -LiteralPath $PEAR_DATA)) {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm($sddl)
+    [void][System.IO.Directory]::CreateDirectory($PEAR_DATA, $sec)
+  }
   Pear-AssertNoReparsePoint $PEAR_DATA
-  if (Test-Path -LiteralPath $PEAR_STAGE) {
-    Pear-AssertNoReparsePoint $PEAR_STAGE
-    foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_STAGE -Force -Recurse -ErrorAction SilentlyContinue)) {
-      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "refusing reparse point inside stage: $($sub.FullName)"
-      }
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetSecurityDescriptorSddlForm($sddl)
+  Set-Acl -LiteralPath $PEAR_DATA -AclObject $acl
+  foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -Recurse -ErrorAction SilentlyContinue)) {
+    if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point inside data dir: $($sub.FullName)"
     }
   }
-  & icacls.exe $PEAR_DATA /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "icacls on $PEAR_DATA failed ($LASTEXITCODE)" }
-  # Reset descendants instead of passing (OI)(CI) with /T (which clears file ACEs).
+  # Reset descendants so inherited protected ACL from $PEAR_DATA replaces any
+  # pre-existing explicit ACEs or non-admin owners without breaking file ACEs.
   foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
+    Pear-AssertNoReparsePoint $child.FullName
+    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q | Out-Null
     & icacls.exe $child.FullName /reset /T /C /Q | Out-Null
   }
   if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE | Out-Null }
