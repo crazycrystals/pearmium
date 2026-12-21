@@ -233,6 +233,15 @@ Ok 'a locked updater helper cannot fail an already verified install' {
   if ($block -notmatch 'Pear-ReplaceFile') { throw 'post-install sync does not use Pear-ReplaceFile' }
   if ($block -notmatch 'catch\s*\{\s*Pear-Log "WARN') { throw 'post-install sync does not downgrade failures to WARN' }
 }
+Ok 'pear-notify.ps1 resolves --isolated process paths via QueryFullProcessImageNameW' {
+  # Under --isolated, WMI ExecutablePath and CommandLine are empty for non-elevated
+  # callers, so Pear-Browser must fall back to PROCESS_QUERY_LIMITED_INFORMATION +
+  # QueryFullProcessImageNameW and Pear-InstallUi must close top-level isolated PIDs.
+  $raw = Get-Content -LiteralPath (Join-Path $here '..\windows\pear-notify.ps1') -Raw
+  if ($raw -notmatch 'QueryFullProcessImageNameW') { throw 'pear-notify.ps1 missing QueryFullProcessImageNameW fallback' }
+  if ($raw -notmatch 'Pear-ProcessImagePath') { throw 'pear-notify.ps1 missing Pear-ProcessImagePath helper' }
+  if ($raw -notmatch 'isoPids') { throw 'pear-notify.ps1 missing top-level isolated PID selection' }
+}
 Ok 'install.ps1 default browser registry spec matches Chromium ShellUtil' {
   $instPath = Join-Path $here '..\windows\install.ps1'
   $ie = $null; $it = $null

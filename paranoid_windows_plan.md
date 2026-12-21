@@ -99,9 +99,9 @@ Live profile check on `<windows-test-host>`:
 - `Web Data`: `v10_hits=0`, `v20_hits=3` (`163,840` bytes).
 - `Login Data`: `v10_hits=0`, `v20_hits=0` (`40,960` bytes; empty).
 - `Local State`: contains `app_bound_encrypted_key` (`APPB`, `554` bytes) and legacy `encrypted_key` (`v10`).
-- `Network\Cookies`: locked exclusively while Pearmium was running; re-run offline scan when browser closes to confirm `v10_hits=0`.
+- `Network\Cookies` (offline scan): `32,768` bytes, **`v10_hits=18`** (legacy pre-isolation cookies such as `kagi_session`, `logged_in`, `PREF`), **`v20_hits=10`** (newer App-Bound cookies such as `AEC`, `NID`, `__Secure-STRP`) — confirms legacy `v10` rows remain until re-encrypted or expired (tracked in Tier 1.4c).
 - `Local Storage\leveldb` (`9` files, `349,701` bytes) and `IndexedDB` (`57` files, `34,095,807` bytes): plaintext on disk (tracked in Tier 1.2 / Tier 2).
-- `Sessions\` (`6` files, `221 KB`+ plaintext) existed alongside `Sessions_Encrypted\` (`6` files) because default stage was `write_both_read_only_clear` (fixed by Tier 1.1).
+- `Sessions\` vs `Sessions_Encrypted\` (verified live after Tier 1.1 cutover): `Session_*` and `Tabs_*` are now written exclusively to `Sessions_Encrypted\` (plaintext `Session_*`/`Tabs_*` removed from `Sessions\`; only two older `Apps_*` files remained).
 
 ### 2. Windows Child-Spawn `GetUnisolatedAccessToken()` Audit
 

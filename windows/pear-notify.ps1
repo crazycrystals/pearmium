@@ -174,11 +174,45 @@ function Pear-Check {
 }
 
 # ---------------------------------------------------------- restart & update
+function Pear-ProcessImagePath([uint32]$procId) {
+  # WMI ExecutablePath and Get-Process.Path return empty for --isolated processes
+  # from a non-elevated caller because their process DACL denies VM_READ;
+  # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) + QueryFullProcessImageNameW succeeds.
+  if (-not ('PearProcPath' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PearProcPath {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder buf, ref uint size);
+  [DllImport("kernel32.dll")]
+  private static extern bool CloseHandle(IntPtr h);
+  public static string Get(uint pid) {
+    IntPtr h = OpenProcess(0x1000u, false, pid);
+    if (h == IntPtr.Zero) return null;
+    try {
+      var sb = new StringBuilder(1024);
+      uint sz = (uint)sb.Capacity;
+      return QueryFullProcessImageNameW(h, 0, sb, ref sz) ? sb.ToString() : null;
+    } finally { CloseHandle(h); }
+  }
+}
+'@
+  }
+  return [PearProcPath]::Get($procId)
+}
+
 function Pear-Browser {
-  # The browser process is the chrome.exe under our install with no --type=.
+  # Match every chrome.exe under our install, including --isolated processes whose
+  # WMI ExecutablePath/CommandLine are hidden from non-elevated callers.
   $prefix = $PEAR_APP + '\'
   @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object {
-      $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+      $ep = $_.ExecutablePath
+      if (-not $ep) { $ep = Pear-ProcessImagePath ([uint32]$_.ProcessId) }
+      $ep -and $ep.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
     })
 }
 
@@ -241,8 +275,20 @@ function Pear-InstallUi([string]$uiToken) {
 
   # 1. Close politely via WM_CLOSE (never /F) so profile/downloads flush cleanly.
   Write-Host '[1/3] Closing Pearmium cleanly...'
-  $main = @(Pear-Browser | Where-Object { $_.CommandLine -notmatch '--type=' })
-  foreach ($m in $main) { & taskkill.exe /PID $m.ProcessId | Out-Null }
+  $all = @(Pear-Browser)
+  $isoPids = @{}
+  foreach ($p in $all) { if (-not $p.CommandLine) { $isoPids[[int]$p.ProcessId] = $true } }
+  $main = @($all | Where-Object {
+      if ($_.CommandLine) { $_.CommandLine -notmatch '--type=' }
+      else { -not $isoPids.ContainsKey([int]$_.ParentProcessId) }
+    })
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    foreach ($m in $main) { & taskkill.exe /PID $m.ProcessId 2>&1 | Out-Null }
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   $deadline = (Get-Date).AddSeconds(90)
   $announcedSlow = $false
   while (@(Pear-Browser).Count -gt 0 -and (Get-Date) -lt $deadline) {
