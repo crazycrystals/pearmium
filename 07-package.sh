@@ -177,6 +177,8 @@ PEAR_PATCH_COMMIT=$(sed -n 's/^trivalent_commit="\(.*\)"$/\1/p' "$PEAR_PSTAMP" 2
 : "${PEAR_PATCH_COMMIT:=unknown}"
 echo "  patch provenance: $PEAR_PATCH_SRC @ $PEAR_PATCH_COMMIT"
 PEAR_MIN_MACOS=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("LSMinimumSystemVersion",""))' "$PEAR_APP/Contents/Info.plist" 2>/dev/null || true)
+PEAR_UPDATER_SH_SHA=$(sha256sum "$PEAR_ROOT/pear-updater.sh" | awk '{print $1}')
+PEAR_UPDATER_PLIST_SHA=$(sha256sum "$PEAR_ROOT/com.pear.chromium.updater.plist" | awk '{print $1}')
 cat > "$PEAR_DIST/manifest.json.tmp" <<PEAREOF
 {
   "version": "$PEAR_VERSION",
@@ -187,6 +189,8 @@ cat > "$PEAR_DIST/manifest.json.tmp" <<PEAREOF
   "size_bytes": $PEAR_SIZE,
   "zip_sha256": "$PEAR_ZIP_SHA",
   "zip_size_bytes": $PEAR_ZIP_SIZE,
+  "updater_sh_sha256": "$PEAR_UPDATER_SH_SHA",
+  "updater_plist_sha256": "$PEAR_UPDATER_PLIST_SHA",
   "arch": "$PEAR_MAC_CPU",
   "min_macos": "${PEAR_MIN_MACOS:-13.0}",
   "built_at": "$(date -Is)",
@@ -201,6 +205,37 @@ cat > "$PEAR_DIST/manifest.json.tmp" <<PEAREOF
 PEAREOF
 mv -f "$PEAR_DIST/manifest.json.tmp" "$PEAR_DIST/manifest.json"
 cat "$PEAR_DIST/manifest.json"
+
+# Sign manifest.json into manifest.sig.json envelope (reusing pearsign.p12).
+PEAR_P12="$PEAR_ROOT/signing/pearsign.p12"
+PEAR_PASS_FILE="$PEAR_ROOT/signing/pearsign.pass"
+if [ -f "$PEAR_P12" ] && [ -f "$PEAR_PASS_FILE" ]; then
+  PEAR_SIG_TMP=$(mktemp -d)
+  chmod 700 "$PEAR_SIG_TMP"
+  PEAR_P12_PASS=$(cat "$PEAR_PASS_FILE")
+  export PEAR_P12_PASS
+  openssl pkcs12 -legacy -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null \
+    || openssl pkcs12 -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null
+  unset PEAR_P12_PASS
+  openssl dgst -sha256 -sign "$PEAR_SIG_TMP/key.pem" -binary "$PEAR_DIST/manifest.json" > "$PEAR_SIG_TMP/sig.bin"
+  python3 - "$PEAR_DIST/manifest.json" "$PEAR_SIG_TMP/sig.bin" "$PEAR_VERSION" "$PEAR_DIST/manifest.sig.json.tmp" <<'PYEOF'
+import base64, json, sys
+manifest_bytes = open(sys.argv[1], "rb").read()
+sig_bytes = open(sys.argv[2], "rb").read()
+env = {
+    "schema": 1,
+    "version": sys.argv[3],
+    "payload": base64.b64encode(manifest_bytes).decode("ascii"),
+    "sig": base64.b64encode(sig_bytes).decode("ascii"),
+}
+with open(sys.argv[4], "w", encoding="utf-8") as f:
+    json.dump(env, f, indent=2)
+    f.write("\n")
+PYEOF
+  mv -f "$PEAR_DIST/manifest.sig.json.tmp" "$PEAR_DIST/manifest.sig.json"
+  rm -rf "$PEAR_SIG_TMP"
+  echo "  signed envelope: $PEAR_DIST/manifest.sig.json"
+fi
 
 echo
 echo "=== [8/8] prune old artifacts (keep current + 1 previous) ==="

@@ -21,6 +21,7 @@ PEAR_PROFILE_DIR="${PEAR_PROFILE_DIR:-Chromium}"
 PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
 PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
 PEAR_CSREQ_EXPR='identifier "org.chromium.Chromium" and certificate leaf = H"26f714531624b1b35f859bfc19188c2ece6608c8"'
+PEAR_MAC_SIGNER_PUBKEY='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy1AIzCfkxBlyD8C+Zls8pGC92fR2+q8TKvuSLRcew8h3EuiTbk3h1Tm73y0fJoHaD4/eCfhwbFkgKspDfUgBhvZlNIIg5oHgJfaoIc+6SPpTVWGEdO4g0sKJ0CmK0NvdFWnW4u8IbJrpqJzRK8AD/C8zRjBLP26XktxQGvWvILNygtg/VylCub9mvaUu+2Nf0eXpn9xFDwi1Q4Rsl0Ecd14mNwPF4XtAAJe8l15jNAMAUgsk/qGhgvzSj6rmioqBmK9R9RJSR8kWNXuSCJwlzMqJkDkTFzKgeUsnnT7HTOAeIuo4AJGkiVQu/u1Da/UpCQnbNyejWZ5EuLOUZ9x0vb0ig/8Ob2L+ehaD5f/vKcofsSjVk1JfOpmXEx4ijeKRnjU3rZEJSO6stqGCBl9Xxk1dli3Y0mEaBq0Vm6Gkk61vM/dDEjP/WAfzYO2PynIi5xD2t4MF63QljSA0QPCDFTBb4aXV6uQ+r7N1w3HZMmLiDicKz56BRrOlAHOE+lfdAgMBAAE='
 
 if [ -t 1 ]; then
   say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -126,12 +127,42 @@ PEAR_NL="${PEAR_NL%_}"
 
 say "Pearmium installer ($PEAR_ARCH, source: $PEAR_BASEURL)"
 
-say "[1/6] fetching manifest"
-PEAR_MANIFEST=$(/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
-  || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json"
+say "[1/6] fetching & verifying signed manifest"
+PEAR_ENV_JSON=$(/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json") \
+  || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json"
+PEAR_ENV_SCHEMA=$(pear_json_get "$PEAR_ENV_JSON" schema 0)
+[ "$PEAR_ENV_SCHEMA" = "1" ] || die "unsupported manifest envelope schema '$PEAR_ENV_SCHEMA'"
+PEAR_ENV_PAYLOAD=$(pear_json_get "$PEAR_ENV_JSON" payload __REQ__) \
+  || die "signed manifest envelope missing payload"
+PEAR_ENV_SIG=$(pear_json_get "$PEAR_ENV_JSON" sig __REQ__) \
+  || die "signed manifest envelope missing sig"
+PEAR_ENV_VER=$(pear_json_get "$PEAR_ENV_JSON" version "")
+
+PEAR_SIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX")
+chmod 700 "$PEAR_SIG_DIR"
+printf '%s' "$PEAR_ENV_PAYLOAD" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/payload.json" \
+  || { rm -rf "$PEAR_SIG_DIR"; die "invalid base64 manifest payload"; }
+printf '%s' "$PEAR_ENV_SIG" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/sig.bin" \
+  || { rm -rf "$PEAR_SIG_DIR"; die "invalid base64 manifest signature"; }
+printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/pub.der" \
+  || { rm -rf "$PEAR_SIG_DIR"; die "invalid embedded macOS public key"; }
+/usr/bin/openssl pkey -pubin -inform DER -in "$PEAR_SIG_DIR/pub.der" -out "$PEAR_SIG_DIR/pub.pem" >/dev/null 2>&1 \
+  || { rm -rf "$PEAR_SIG_DIR"; die "cannot parse embedded macOS public key"; }
+/usr/bin/openssl dgst -sha256 -verify "$PEAR_SIG_DIR/pub.pem" -signature "$PEAR_SIG_DIR/sig.bin" "$PEAR_SIG_DIR/payload.json" >/dev/null 2>&1 \
+  || { rm -rf "$PEAR_SIG_DIR"; die "manifest signature verification FAILED - refusing"; }
+PEAR_MANIFEST=$(/bin/cat "$PEAR_SIG_DIR/payload.json")
+rm -rf "$PEAR_SIG_DIR"
 
 PEAR_VERSION=$(pear_json_get "$PEAR_MANIFEST" version __REQ__) \
   || die "manifest is missing version"
+[ -z "$PEAR_ENV_VER" ] || [ "$PEAR_ENV_VER" = "$PEAR_VERSION" ] \
+  || die "manifest envelope version disagrees with signed payload"
+PEAR_UPDATER_SH_SHA=$(pear_json_get "$PEAR_MANIFEST" updater_sh_sha256 "")
+PEAR_UPDATER_PLIST_SHA=$(pear_json_get "$PEAR_MANIFEST" updater_plist_sha256 "")
+pear_valid "$PEAR_UPDATER_SH_SHA" '^[0-9a-f]{64}$' \
+  || die "signed manifest missing valid updater_sh_sha256"
+pear_valid "$PEAR_UPDATER_PLIST_SHA" '^[0-9a-f]{64}$' \
+  || die "signed manifest missing valid updater_plist_sha256"
 PEAR_ZIP=$(pear_json_get "$PEAR_MANIFEST" zip_filename "")
 PEAR_WANT_SHA=$(pear_json_get "$PEAR_MANIFEST" zip_sha256 "")
 PEAR_APP_NAME=$(pear_json_get "$PEAR_MANIFEST" app_name "")
@@ -296,6 +327,12 @@ say "[5/6] installing standalone auto-updater"
   || die "fetched pear-updater.sh is invalid"
 /usr/bin/plutil -lint "$PEAR_TMP/com.pear.chromium.updater.plist" >/dev/null \
   || die "fetched LaunchAgent plist template is invalid"
+PEAR_GOT_UPDATER_SH=$(/usr/bin/shasum -a 256 "$PEAR_TMP/pear-updater.sh" | /usr/bin/awk '{print $1}')
+[ "$PEAR_GOT_UPDATER_SH" = "$PEAR_UPDATER_SH_SHA" ] \
+  || die "pear-updater.sh sha256 mismatch (got $PEAR_GOT_UPDATER_SH, want $PEAR_UPDATER_SH_SHA)"
+PEAR_GOT_UPDATER_PLIST=$(/usr/bin/shasum -a 256 "$PEAR_TMP/com.pear.chromium.updater.plist" | /usr/bin/awk '{print $1}')
+[ "$PEAR_GOT_UPDATER_PLIST" = "$PEAR_UPDATER_PLIST_SHA" ] \
+  || die "com.pear.chromium.updater.plist sha256 mismatch (got $PEAR_GOT_UPDATER_PLIST, want $PEAR_UPDATER_PLIST_SHA)"
 
 cp -f "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh"
 chmod 700 "$PEAR_LOCAL/pear-updater.sh"

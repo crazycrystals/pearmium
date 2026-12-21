@@ -248,7 +248,21 @@ server {
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;
     }
+    location = /manifest.sig.json {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+    }
     location ~ "^/(x64|arm64)/manifest\.json\$" {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "no-referrer" always;
+    }
+    location ~ "^/(x64|arm64)/manifest\.sig\.json\$" {
         default_type application/json;
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;

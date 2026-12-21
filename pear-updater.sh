@@ -113,7 +113,36 @@ pear_curl() {
   /usr/bin/curl -fsSL --max-time 1800 --retry 2 --retry-delay 3 "$@"
 }
 
-pear_fetch_manifest() { pear_curl "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json"; }
+PEAR_MAC_SIGNER_PUBKEY='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy1AIzCfkxBlyD8C+Zls8pGC92fR2+q8TKvuSLRcew8h3EuiTbk3h1Tm73y0fJoHaD4/eCfhwbFkgKspDfUgBhvZlNIIg5oHgJfaoIc+6SPpTVWGEdO4g0sKJ0CmK0NvdFWnW4u8IbJrpqJzRK8AD/C8zRjBLP26XktxQGvWvILNygtg/VylCub9mvaUu+2Nf0eXpn9xFDwi1Q4Rsl0Ecd14mNwPF4XtAAJe8l15jNAMAUgsk/qGhgvzSj6rmioqBmK9R9RJSR8kWNXuSCJwlzMqJkDkTFzKgeUsnnT7HTOAeIuo4AJGkiVQu/u1Da/UpCQnbNyejWZ5EuLOUZ9x0vb0ig/8Ob2L+ehaD5f/vKcofsSjVk1JfOpmXEx4ijeKRnjU3rZEJSO6stqGCBl9Xxk1dli3Y0mEaBq0Vm6Gkk61vM/dDEjP/WAfzYO2PynIi5xD2t4MF63QljSA0QPCDFTBb4aXV6uQ+r7N1w3HZMmLiDicKz56BRrOlAHOE+lfdAgMBAAE='
+
+pear_verify_manifest_sig() {
+  local env_json="$1" schema payload sig env_ver tmp
+  schema=$(pear_json_get "$env_json" schema 0) || return 1
+  [ "$schema" = "1" ] || return 1
+  payload=$(pear_json_get "$env_json" payload __REQ__) || return 1
+  sig=$(pear_json_get "$env_json" sig __REQ__) || return 1
+  env_ver=$(pear_json_get "$env_json" version "")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX") || return 1
+  chmod 700 "$tmp"
+  if ! printf '%s' "$payload" | /usr/bin/base64 -d > "$tmp/payload.json" \
+     || ! printf '%s' "$sig" | /usr/bin/base64 -d > "$tmp/sig.bin" \
+     || ! printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -d > "$tmp/pub.der" \
+     || ! /usr/bin/openssl pkey -pubin -inform DER -in "$tmp/pub.der" -out "$tmp/pub.pem" >/dev/null 2>&1 \
+     || ! /usr/bin/openssl dgst -sha256 -verify "$tmp/pub.pem" -signature "$tmp/sig.bin" "$tmp/payload.json" >/dev/null 2>&1; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  local inner_ver
+  inner_ver=$(pear_json_get "$(/bin/cat "$tmp/payload.json")" version "")
+  if [ -n "$env_ver" ] && [ "$env_ver" != "$inner_ver" ]; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  /bin/cat "$tmp/payload.json"
+  rm -rf "$tmp"
+}
+
+pear_fetch_manifest() { pear_curl "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json"; }
 pear_fetch_status()   { pear_curl "$PEAR_BASEURL/status.json"; }
 
 # Resumable artifact download; caller verifies sha256 before promoting .part.
@@ -464,6 +493,11 @@ if [ "$pear_rc" -ne 0 ]; then
   exit 0
 fi
 pear_contact_ok
+PEAR_MANIFEST_ENV="$PEAR_MANIFEST"
+PEAR_MANIFEST=$(pear_verify_manifest_sig "$PEAR_MANIFEST_ENV") || {
+  pear_warn "manifest.sig.json signature verification FAILED - refusing"
+  exit 1
+}
 echo "$PEAR_MANIFEST" | sed 's/^/    /'
 
 pear_json_get() {
