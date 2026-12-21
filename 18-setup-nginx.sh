@@ -69,6 +69,7 @@ def redirect_block(route, target):
         f"    add_header Cache-Control \"no-store\" always;\n"
         f"    add_header X-Content-Type-Options \"nosniff\" always;\n"
         f"    add_header X-Frame-Options \"DENY\" always;\n"
+        f"    add_header Referrer-Policy \"no-referrer\" always;\n"
         f"    return 302 {target};\n"
         f"}}\n"
     )
@@ -146,7 +147,7 @@ PEAREOF
   cat >> /etc/systemd/system/nginx.service.d/10-pear-docroot.conf <<PEAREOF
 RequiresMountsFor=$dst
 PEAREOF
-  if ! grep -q " $dst " /etc/fstab 2>/dev/null; then
+  if ! grep -Fq " $dst " /etc/fstab 2>/dev/null; then
     printf '%s\n' "$src $dst none bind,ro 0 0" >> /etc/fstab
   fi
 }

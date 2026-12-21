@@ -33,13 +33,16 @@ if ! git remote get-url "$PEAR_GIT_REMOTE" >/dev/null 2>&1; then
   echo "  added SSH git remote $PEAR_GIT_REMOTE -> $PEAR_GIT_URL"
 fi
 
-pear_box_dirty=$(ssh "$PEAR_BOX" "
-  if [ ! -d '$PEAR_REMOTE/.git' ]; then
-    echo MISSING_GIT
-  else
-    git -C '$PEAR_REMOTE' status --porcelain
-  fi
-")
+pear_box_dirty=$(ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" <<'REMOTE_CHECK'
+set -euo pipefail
+remote="$1"
+if [ ! -d "$remote/.git" ]; then
+  echo MISSING_GIT
+else
+  git -C "$remote" status --porcelain
+fi
+REMOTE_CHECK
+)
 if [ "$pear_box_dirty" = "MISSING_GIT" ]; then
   die "$PEAR_BOX:$PEAR_REMOTE is not initialized as a git checkout yet"
 elif [ -n "$pear_box_dirty" ]; then
@@ -51,18 +54,20 @@ echo "  local ($PEAR_BRANCH) & remote working trees clean"
 
 say "[2/4] push & fast-forward over SSH git ($PEAR_GIT_REMOTE -> $PEAR_REMOTE)"
 git push "$PEAR_GIT_REMOTE" "$PEAR_BRANCH"
-ssh "$PEAR_BOX" "
-  set -euo pipefail
-  cd '$PEAR_REMOTE'
-  git pull --ff-only origin '$PEAR_BRANCH'
-  mkdir -p site/updater
-  git ls-files -z 'pear-*.sh' 'com.pear.*.plist' | xargs -0 -I{} cp -f '{}' site/updater/
-  chmod -R a+rX site
-"
+ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" "$PEAR_BRANCH" <<'REMOTE_DEPLOY'
+set -euo pipefail
+remote="$1"
+branch="$2"
+cd "$remote"
+git pull --ff-only origin "$branch"
+mkdir -p site/updater
+git ls-files -z 'pear-*.sh' 'com.pear.*.plist' | xargs -0 -I{} cp -f '{}' site/updater/
+chmod -R a+rX site
+REMOTE_DEPLOY
 
 say "[3/4] verify commit & checksum parity"
 pear_local_head=$(git rev-parse HEAD)
-pear_remote_head=$(ssh "$PEAR_BOX" "git -C '$PEAR_REMOTE' rev-parse HEAD")
+pear_remote_head=$(ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" <<< 'git -C "$1" rev-parse HEAD')
 if [ "$pear_local_head" = "$pear_remote_head" ]; then
   echo "  HEAD commit   : $pear_local_head (matched)"
 else
@@ -70,7 +75,7 @@ else
 fi
 
 pear_local_sums=$(git ls-files -z | xargs -0 sha256sum | LC_ALL=C sort)
-pear_remote_sums=$(ssh "$PEAR_BOX" "cd '$PEAR_REMOTE' && git ls-files -z | xargs -0 sha256sum | LC_ALL=C sort")
+pear_remote_sums=$(ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" <<< 'cd "$1" && git ls-files -z | xargs -0 sha256sum | LC_ALL=C sort')
 if [ "$pear_remote_sums" = "$pear_local_sums" ]; then
   echo "  tracked files : $(printf '%s\n' "$pear_local_sums" | wc -l | tr -d ' ') files byte-identical"
 else

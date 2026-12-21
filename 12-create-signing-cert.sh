@@ -46,6 +46,7 @@ keyUsage               = critical,digitalSignature
 subjectKeyIdentifier   = hash
 PEAREOF
 
+umask 077
 say "[2/5] generating key + self-signed certificate (valid ${PEAR_DAYS}d)"
 /usr/bin/openssl req -x509 -newkey rsa:3072 -sha256 \
   -days "$PEAR_DAYS" -nodes \
@@ -58,13 +59,15 @@ chmod 600 "$PEAR_KEY"
   | grep -A1 "Extended Key Usage" | sed 's/^/    /'
 
 say "[3/5] bundling into PKCS#12 for keychain import"
+PEAR_P12_PASS=$(/usr/bin/openssl rand -hex 24)
+export PEAR_P12_PASS
 /usr/bin/openssl pkcs12 -export -legacy \
   -inkey "$PEAR_KEY" -in "$PEAR_CRT" \
-  -name "$PEAR_CN" -passout pass:pear \
+  -name "$PEAR_CN" -passout env:PEAR_P12_PASS \
   -out "$PEAR_P12" 2>/dev/null \
   || /usr/bin/openssl pkcs12 -export \
        -inkey "$PEAR_KEY" -in "$PEAR_CRT" \
-       -name "$PEAR_CN" -passout pass:pear \
+       -name "$PEAR_CN" -passout env:PEAR_P12_PASS \
        -out "$PEAR_P12"
 chmod 600 "$PEAR_P12"
 
@@ -73,10 +76,11 @@ say "[4/5] importing into login keychain"
 # does not prompt on every single nested binary.
 security import "$PEAR_P12" \
   -k "$PEAR_KEYCHAIN" \
-  -P pear \
+  -P "$PEAR_P12_PASS" \
   -T /usr/bin/codesign \
   -T /usr/bin/security \
   2>&1 | sed 's/^/    /'
+unset PEAR_P12_PASS
 
 say "[5/5] trusting it for code signing"
 warn "macOS will ask for your login password to modify the trust settings"

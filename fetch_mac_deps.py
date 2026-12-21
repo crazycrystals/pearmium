@@ -130,28 +130,52 @@ def pear_fetch_gcs(dep_path, bucket, objects, dry_run):
             ok = False
             continue
         want = obj.get("sha256sum")
-        if want:
-            h = hashlib.sha256()
-            with open(dest, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-            if h.hexdigest() != want:
-                pear_log("    SHA256 MISMATCH (got %s want %s)"
-                         % (h.hexdigest(), want))
-                ok = False
-                continue
-        # gclient extracts archives in place
+        if not want:
+            pear_log("    REFUSED: missing sha256sum for %s" % output_file)
+            if os.path.exists(dest):
+                os.remove(dest)
+            ok = False
+            continue
+        h = hashlib.sha256()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != want:
+            pear_log("    SHA256 MISMATCH (got %s want %s)"
+                     % (h.hexdigest(), want))
+            os.remove(dest)
+            ok = False
+            continue
+        # gclient extracts archives in place; enforce path-traversal protection.
+        root_real = os.path.realpath(abs_path)
         try:
             if dest.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
                 with tarfile.open(dest) as tf:
-                    tf.extractall(abs_path)
+                    if hasattr(tarfile, "data_filter"):
+                        tf.extractall(abs_path, filter="data")
+                    else:
+                        for member in tf.getmembers():
+                            target = os.path.realpath(os.path.join(root_real, member.name))
+                            if target != root_real and not target.startswith(root_real + os.sep):
+                                raise ValueError("unsafe tar member path: %s" % member.name)
+                            if member.issym() or member.islnk():
+                                link_target = os.path.realpath(
+                                    os.path.join(os.path.dirname(target), member.linkname))
+                                if link_target != root_real and not link_target.startswith(root_real + os.sep):
+                                    raise ValueError("unsafe tar link target: %s" % member.linkname)
+                        tf.extractall(abs_path)
                 pear_log("    extracted tar")
             elif dest.endswith(".zip"):
                 with zipfile.ZipFile(dest) as zf:
+                    for info in zf.infolist():
+                        target = os.path.realpath(os.path.join(root_real, info.filename))
+                        if target != root_real and not target.startswith(root_real + os.sep):
+                            raise ValueError("unsafe zip member path: %s" % info.filename)
                     zf.extractall(abs_path)
                 pear_log("    extracted zip")
         except Exception as exc:  # noqa: BLE001
-            pear_log("    extract warning: %s" % exc)
+            pear_log("    EXTRACT FAILED: %s" % exc)
+            ok = False
     return ok
 
 
