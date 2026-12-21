@@ -402,6 +402,11 @@ function Pear-EnsureBrowserRegistration {
   }
 }
 
+function Pear-KickNotifier {
+  # Wake the user's notifier immediately instead of waiting for the hourly trigger.
+  try { Start-ScheduledTask -TaskPath '\Pearmium\' -TaskName 'Pearmium Notifier' -ErrorAction SilentlyContinue } catch { }
+}
+
 function Pear-EnsurePolicies {
   $inst = Join-Path $PEAR_UPD 'install.ps1'
   if (-not (Test-Path -LiteralPath $inst)) { return }
@@ -577,17 +582,19 @@ try {
   $vWant = Pear-ParseVersion $want
   $vHave = Pear-ParseVersion $installed
 
-  if ($vHave -and $vWant -eq $vHave -and -not $Force) {
+  $forced = ($state.ContainsKey('forced') -and [bool]$state['forced'])
+  if ($vHave -and $vWant -eq $vHave -and -not $Force -and -not $forced) {
     if ($staged) { Pear-Log "staged $staged no longer needed; $installed is installed" }
     Get-ChildItem -LiteralPath $PEAR_STAGE -Force | Remove-Item -Recurse -Force
-    $state['staged'] = $null; $state['state'] = 'current'; $state['failure'] = $null
+    $state['staged'] = $null; $state['forced'] = $false; $state['state'] = 'current'; $state['failure'] = $null
     Pear-WriteState $state
     Pear-Log "already current: $installed"
     exit 0
   }
   if ($vHave -and $vWant -lt $vHave -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
-    $state['state'] = 'downgrade-refused'; $state['staged'] = $null
+    $state['state'] = 'downgrade-refused'; $state['staged'] = $null; $state['forced'] = $false
     Pear-WriteState $state
+    Pear-KickNotifier
     Pear-Log "REFUSING downgrade: offered $want, installed $installed (HKLM AllowDowngrade=1 to allow)"
     exit 0
   }
@@ -628,8 +635,10 @@ try {
   if ($r -eq 'in-use') {
     Remove-Item -LiteralPath $x -Recurse -Force
     $state['state'] = 'update-ready'
+    if ($Force -or $forced) { $state['forced'] = $true }
     Pear-WriteState $state
     Pear-Log "update $want ready; Pearmium is running, so it installs when it is closed"
+    Pear-KickNotifier
     exit 0
   }
   Remove-Item -LiteralPath $x -Recurse -Force -ErrorAction SilentlyContinue
@@ -638,9 +647,11 @@ try {
   $state['installed'] = $want
   $state['installed_at'] = Pear-Now
   $state['staged'] = $null
+  $state['forced'] = $false
   $state['state'] = 'installed'
   $state['failure'] = $null
   Pear-WriteState $state
+  Pear-KickNotifier
   Pear-Log "INSTALLED $want (was $installed)"
   exit 0
 } catch {
@@ -651,9 +662,10 @@ try {
     # there looking "ready".
     try { Get-ChildItem -LiteralPath $PEAR_STAGE -Force | Remove-Item -Recurse -Force } catch { }
     $state['staged'] = $null
+    $state['forced'] = $false
     $state['state'] = 'failed'
     $state['failure'] = @{ at = (Pear-Now); reason = $why; version = $state['available'] }
-    try { Pear-WriteState $state } catch { }
+    try { Pear-WriteState $state; Pear-KickNotifier } catch { }
   }
   exit 1
 } finally {
