@@ -149,8 +149,8 @@ pear_valid "$PEAR_ZIP" '^[A-Za-z0-9][A-Za-z0-9._+-]*\.app\.zip$' \
   || die "manifest zip_filename is invalid: '$PEAR_ZIP'"
 pear_valid "$PEAR_WANT_SHA" '^[0-9a-f]{64}$' \
   || die "manifest zip_sha256 is invalid: '$PEAR_WANT_SHA'"
-pear_valid "$PEAR_APP_NAME" '^[A-Za-z0-9][A-Za-z0-9 ._+()-]*\.app$' \
-  || die "manifest app_name is invalid: '$PEAR_APP_NAME'"
+pear_valid "$PEAR_APP_NAME" '^(Pearmium|Chromium)\.app$' \
+  || die "manifest app_name is not allowed: '$PEAR_APP_NAME'"
 
 if [ -n "$PEAR_MANIFEST_ARCH" ] && [ "$PEAR_MANIFEST_ARCH" != "$PEAR_ARCH" ]; then
   die "manifest arch is '$PEAR_MANIFEST_ARCH', expected '$PEAR_ARCH'"
@@ -287,23 +287,18 @@ if [ "${PEAR_NO_UPDATER:-0}" = "1" ]; then
 fi
 
 say "[5/6] installing standalone auto-updater"
-/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/pear-updater.sh" \
+/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/pear-updater.sh" \
   -o "$PEAR_TMP/pear-updater.sh" || die "failed to fetch pear-updater.sh"
-/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/pear-codesign.sh" \
-  -o "$PEAR_TMP/pear-codesign.sh" || die "failed to fetch pear-codesign.sh"
-/usr/bin/curl -fsSL --max-time 30 "$PEAR_BASEURL/updater/com.pear.chromium.updater.plist" \
+/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/com.pear.chromium.updater.plist" \
   -o "$PEAR_TMP/com.pear.chromium.updater.plist" || die "failed to fetch updater LaunchAgent plist"
 
 /usr/bin/head -n1 "$PEAR_TMP/pear-updater.sh" | /usr/bin/grep -q '^#!' \
   || die "fetched pear-updater.sh is invalid"
-/usr/bin/head -n1 "$PEAR_TMP/pear-codesign.sh" | /usr/bin/grep -q '^#!' \
-  || die "fetched pear-codesign.sh is invalid"
 /usr/bin/plutil -lint "$PEAR_TMP/com.pear.chromium.updater.plist" >/dev/null \
   || die "fetched LaunchAgent plist template is invalid"
 
 cp -f "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh"
-cp -f "$PEAR_TMP/pear-codesign.sh" "$PEAR_LOCAL/pear-codesign.sh"
-chmod 700 "$PEAR_LOCAL/pear-updater.sh" "$PEAR_LOCAL/pear-codesign.sh"
+chmod 700 "$PEAR_LOCAL/pear-updater.sh"
 
 PEAR_IDENTITY=""
 if [ -f "$PEAR_LOCAL/updater.conf" ]; then

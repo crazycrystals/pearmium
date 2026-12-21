@@ -51,8 +51,6 @@ esac
 mkdir -p "$PEAR_LOCAL" "$PEAR_STAGE"
 exec >> "$PEAR_LOG" 2>&1
 
-# shellcheck source=/dev/null
-. "$PEAR_LOCAL/pear-codesign.sh"
 
 # Track contiguous warnings so pear_on_exit can summarize what failed.
 PEAR_LAST_WARN=""
@@ -514,8 +512,8 @@ pear_valid "$PEAR_VERSION"  '^[0-9]+(\.[0-9]+){1,3}$' \
   || { pear_warn "manifest version is not a version: '$PEAR_VERSION' - refusing"
        PEAR_VERSION="update"   # so the failure notice reads "Pearmium update was not installed"
        exit 1; }
-pear_valid "$PEAR_APP_NAME" '^[A-Za-z0-9][A-Za-z0-9 ._+()-]*\.app$' \
-  || { pear_warn "manifest app_name is not a plain bundle name: '$PEAR_APP_NAME' - refusing"; exit 1; }
+pear_valid "$PEAR_APP_NAME" '^(Pearmium|Chromium)\.app$' \
+  || { pear_warn "manifest app_name '$PEAR_APP_NAME' is not an allowed bundle name - refusing"; exit 1; }
 if [ -n "$PEAR_MANIFEST_ARCH" ] && [ "$PEAR_MANIFEST_ARCH" != "$PEAR_ARCH" ]; then
   pear_warn "manifest arch is '$PEAR_MANIFEST_ARCH', expected '$PEAR_ARCH' - refusing"
   exit 1
@@ -668,27 +666,36 @@ fi
 pear_say "sha256 verified"
 
 # ------------------------------------------------------------ extract
-rm -rf "$PEAR_STAGE/$PEAR_APP_NAME" "$PEAR_STAGE/entitlements"
+# Extract untrusted archives into a fresh isolated directory and verify the
+# bundle signature before promoting it into $PEAR_STAGE/$PEAR_APP_NAME.
+PEAR_EXTRACT_DIR=$(mktemp -d "$PEAR_STAGE/extract.XXXXXX")
 if [ "$PEAR_USE_ZIP" = "1" ]; then
-  if ! /usr/bin/ditto -xk "$PEAR_STAGE/$PEAR_FILE" "$PEAR_STAGE"; then
-    pear_warn "extraction failed"; rm -f "$PEAR_STAGE/$PEAR_FILE"; exit 1
+  if ! /usr/bin/ditto -xk "$PEAR_STAGE/$PEAR_FILE" "$PEAR_EXTRACT_DIR"; then
+    rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
+    pear_warn "extraction failed"; exit 1
   fi
 else
-  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar -C "$PEAR_STAGE" -xf -; then
-    pear_warn "extraction failed"; rm -f "$PEAR_STAGE/$PEAR_FILE"; exit 1
+  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar -C "$PEAR_EXTRACT_DIR" -xf -; then
+    rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
+    pear_warn "extraction failed"; exit 1
   fi
 fi
-[ -d "$PEAR_STAGE/$PEAR_APP_NAME" ] || { pear_warn "no app in archive"; exit 1; }
+if [ -L "$PEAR_EXTRACT_DIR/$PEAR_APP_NAME" ] || [ ! -d "$PEAR_EXTRACT_DIR/$PEAR_APP_NAME" ]; then
+  rm -rf "$PEAR_EXTRACT_DIR"
+  pear_warn "no valid app directory in archive"; exit 1
+fi
 
 # Fail closed: require build-box signing and pinned designated requirement.
 PEAR_IS_SIGNED=$(pear_json_get "$PEAR_MANIFEST" signed 0) || PEAR_IS_SIGNED=0
 if [ "$PEAR_IS_SIGNED" != "1" ]; then
+  rm -rf "$PEAR_EXTRACT_DIR"
   pear_warn "manifest does not advertise a build-box signature (signed=$PEAR_IS_SIGNED) - refusing unsigned fallback"
   exit 1
 fi
 pear_say "artifact is signed on the build box - verifying pinned signature"
 
 if [ ! -f "$PEAR_CSREQ" ]; then
+  rm -rf "$PEAR_EXTRACT_DIR"
   pear_warn "no designated-requirement blob at $PEAR_CSREQ"
   pear_warn "cannot verify provenance - refusing (re-run 09-setup-autoupdate.sh)"
   exit 1
@@ -696,8 +703,9 @@ fi
 
 # 1. Is the signature structurally sound, all the way down? This is the check
 #    rcodesign cannot do on Linux, so it is the authoritative one.
-if ! /usr/bin/codesign --verify --deep --strict "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
+if ! /usr/bin/codesign --verify --deep --strict "$PEAR_EXTRACT_DIR/$PEAR_APP_NAME" 2>&1 \
       | sed 's/^/    /'; then
+  rm -rf "$PEAR_EXTRACT_DIR"
   pear_warn "codesign --verify --deep --strict FAILED - refusing to install"
   exit 1
 fi
@@ -705,12 +713,16 @@ pear_say "signature is valid and complete"
 
 # 2. Was it signed by OUR certificate? --verify alone would happily accept a
 #    bundle signed by anyone, so this is the step that establishes provenance.
-if ! /usr/bin/codesign --verify -R "$PEAR_CSREQ" "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 \
+if ! /usr/bin/codesign --verify -R "$PEAR_CSREQ" "$PEAR_EXTRACT_DIR/$PEAR_APP_NAME" 2>&1 \
       | sed 's/^/    /'; then
+  rm -rf "$PEAR_EXTRACT_DIR"
   pear_warn "bundle does not satisfy the pinned designated requirement"
   pear_warn "it was NOT signed by our certificate - refusing to install"
   exit 1
 fi
+rm -rf "$PEAR_STAGE/$PEAR_APP_NAME" "$PEAR_STAGE/entitlements"
+mv "$PEAR_EXTRACT_DIR/$PEAR_APP_NAME" "$PEAR_STAGE/$PEAR_APP_NAME"
+rm -rf "$PEAR_EXTRACT_DIR"
 pear_say "satisfies the pinned designated requirement (org.chromium.Chromium + our leaf)"
 
 # Verify every Renderer/GPU helper carries allow-jit.

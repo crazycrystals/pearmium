@@ -56,7 +56,7 @@ func logLine(_ prefix: String, _ message: String) {
   let line = "\(prefix) [Pearmium Updater] \(message)\n"
   // O_APPEND, so lines from this process and from pear-updater.sh (whose
   // output is also appended here) interleave whole rather than overwrite.
-  let fd = open(logPath, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+  let fd = open(logPath, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
   if fd >= 0 {
     _ = line.withCString { write(fd, $0, strlen($0)) }
     close(fd)
@@ -304,13 +304,13 @@ func kernelPath(_ path: String) -> String {
 // designated requirement before quitting or relaunching it.
 func sanitizedAppPath(_ raw: String) -> String? {
   guard raw.hasPrefix("/"), raw.hasSuffix(".app"), !raw.contains("/../"), !raw.contains("\n") else { return nil }
-  var isDir: ObjCBool = false
-  guard FileManager.default.fileExists(atPath: raw, isDirectory: &isDir), isDir.boolValue else { return nil }
+  var st = stat()
+  guard lstat(raw, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
   let csreqPath = localDir + "/pearmium-designated.csreq"
   guard FileManager.default.fileExists(atPath: csreqPath) else { return nil }
   let p = Process()
   p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-  p.arguments = ["--verify", "-R", csreqPath, raw]
+  p.arguments = ["--verify", "--strict", "-R", csreqPath, raw]
   p.standardOutput = FileHandle.nullDevice
   p.standardError = FileHandle.nullDevice
   do {
