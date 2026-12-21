@@ -1,7 +1,7 @@
 Pearmium: Refuse elevated/root browser launches and filter browser CLI flags.
 
 OURS. Applied AFTER Trivalent's patches.
-- Exits cleanly before touching user data if the browser process (`!HasSwitch("type")`)
+- Exits cleanly before touching user data if the browser process (`GetSwitchValueASCII("type").empty()`)
   is running elevated/Administrator/SYSTEM on Windows or as uid/euid 0 on POSIX.
 - Filters browser-process command-line switches to an explicit allowlist matching
   Chromium relaunch/session/logging/PWA flows unless an admin-writable override
@@ -129,7 +129,7 @@ diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_star
 new file mode 100644
 --- /dev/null
 +++ b/chrome/app/pearmium_startup_hardening.cc
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,311 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -256,20 +256,58 @@ new file mode 100644
 +  return false;
 +}
 +
-+bool IsAdminOwnedWinPath(const base::FilePath& path) {
++bool IsAdminSid(const base::win::Sid& sid) {
++  return sid == base::win::Sid(base::win::WellKnownSid::kLocalSystem) ||
++         sid == base::win::Sid(base::win::WellKnownSid::kBuiltinAdministrators);
++}
++
++bool IsAdminOwnedWinPath(const base::FilePath& path, bool expect_dir) {
 +  const DWORD attrs = ::GetFileAttributesW(path.value().c_str());
 +  if (attrs == INVALID_FILE_ATTRIBUTES ||
 +      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
 +    return false;
 +  }
-+  std::optional<base::win::SecurityDescriptor> sd =
-+      base::win::SecurityDescriptor::FromFile(path, OWNER_SECURITY_INFORMATION);
-+  if (!sd || !sd->owner()) {
++  const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
++  if (is_dir != expect_dir) {
 +    return false;
 +  }
-+  return *sd->owner() == base::win::Sid(base::win::WellKnownSid::kLocalSystem) ||
-+         *sd->owner() ==
-+             base::win::Sid(base::win::WellKnownSid::kBuiltinAdministrators);
++  std::optional<base::win::SecurityDescriptor> sd =
++      base::win::SecurityDescriptor::FromFile(
++          path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
++  if (!sd || !sd->owner() || !IsAdminSid(*sd->owner()) || !sd->dacl() ||
++      sd->dacl()->is_null()) {
++    return false;
++  }
++  PACL acl = sd->dacl()->get();
++  ACL_SIZE_INFORMATION acl_info = {};
++  if (!::GetAclInformation(acl, &acl_info, sizeof(acl_info),
++                           AclSizeInformation)) {
++    return false;
++  }
++  constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
++                               FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
++                               DELETE | WRITE_DAC | WRITE_OWNER |
++                               GENERIC_WRITE | GENERIC_ALL;
++  for (DWORD i = 0; i < acl_info.AceCount; ++i) {
++    LPVOID ace_ptr = nullptr;
++    if (!::GetAce(acl, i, &ace_ptr) || !ace_ptr) {
++      return false;
++    }
++    const auto* header = static_cast<const PACE_HEADER>(ace_ptr);
++    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
++      continue;
++    }
++    const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace_ptr);
++    if ((allowed->Mask & kWriteMask) == 0) {
++      continue;
++    }
++    std::optional<base::win::Sid> ace_sid =
++        base::win::Sid::FromPSID(const_cast<DWORD*>(&allowed->SidStart));
++    if (!ace_sid || !IsAdminSid(*ace_sid)) {
++      return false;
++    }
++  }
++  return true;
 +}
 +
 +bool ReadHklmDwordFlag(const wchar_t* subkey, const wchar_t* value_name) {
@@ -296,7 +334,8 @@ new file mode 100644
 +    }
 +    base::FilePath pear_dir = base_dir.Append(L"Pearmium");
 +    base::FilePath flag_file = pear_dir.Append(L"allow-unsafe-flags");
-+    if (IsAdminOwnedWinPath(pear_dir) && IsAdminOwnedWinPath(flag_file)) {
++    if (IsAdminOwnedWinPath(pear_dir, /*expect_dir=*/true) &&
++        IsAdminOwnedWinPath(flag_file, /*expect_dir=*/false)) {
 +      return true;
 +    }
 +  }
@@ -332,7 +371,7 @@ new file mode 100644
 +}  // namespace
 +
 +bool ShouldRefuseElevatedBrowserLaunch(const base::CommandLine& command_line) {
-+  if (command_line.HasSwitch(switches::kProcessType)) {
++  if (!command_line.GetSwitchValueASCII(switches::kProcessType).empty()) {
 +    return false;
 +  }
 +#if BUILDFLAG(IS_WIN)
@@ -357,7 +396,8 @@ new file mode 100644
 +}
 +
 +void SanitizeBrowserCommandLine(base::CommandLine* command_line) {
-+  if (!command_line || command_line->HasSwitch(switches::kProcessType)) {
++  if (!command_line ||
++      !command_line->GetSwitchValueASCII(switches::kProcessType).empty()) {
 +    return;
 +  }
 +  if (IsUnsafeFlagsOverrideEnabled()) {
