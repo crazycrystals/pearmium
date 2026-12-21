@@ -1,0 +1,889 @@
+Pearmium: Encrypt LevelDB data files (Local Storage, Session Storage, IndexedDB)
+at rest with AES-256-GCM keyed via v20 App-Bound os_crypt_async.
+
+OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
+- Block format ("PEARBLK1") for random-access .ldb/.sst files (4 KiB blocks,
+  per-block random 12-byte nonce, block-index AAD, logical GetFileSize).
+- Framed sequential format ("PEARSEQ1") for append-only .log / MANIFEST-* files.
+- Legacy plaintext files remain readable for zero-crash upgrades.
+- Random 32-byte key stored in Local State ("pearmium.leveldb_key") encrypted
+  with os_crypt_async (v20 App-Bound only on Windows when kSupported), and
+  pushed to the out-of-process Storage Service via Mojo.
+--- a/third_party/leveldatabase/BUILD.gn
++++ b/third_party/leveldatabase/BUILD.gn
+@@ -129,6 +129,7 @@
+   deps = [
+     "//build:chromeos_buildflags",
+     "//components/services/storage/public/cpp/filesystem",
++    "//crypto",
+     "//third_party/crc32c",
+     "//third_party/re2",
+     "//third_party/snappy",
+@@ -166,6 +167,7 @@
+   deps = [
+     "//build:chromeos_buildflags",
+     "//components/services/storage/public/cpp/filesystem",
++    "//crypto",
+     "//third_party/crc32c",
+     "//third_party/re2",
+     "//third_party/snappy",
+--- a/third_party/leveldatabase/env_chromium.h
++++ b/third_party/leveldatabase/env_chromium.h
+@@ -111,6 +111,12 @@
+ LEVELDB_EXPORT std::string GetCorruptionMessage(const leveldb::Status& status);
+ LEVELDB_EXPORT bool IndicatesDiskFull(const leveldb::Status& status);
+ 
++// Pearmium: Configures a process-wide 32-byte AES-256-GCM key used by
++// ChromiumEnv to transparently encrypt/decrypt LevelDB data files
++// (.ldb, .sst, .log, MANIFEST-*). Safe to call from any thread.
++LEVELDB_EXPORT void SetEncryptionKey(base::span<const uint8_t> key);
++LEVELDB_EXPORT bool IsEncryptionEnabled();
++
+ // Returns the name for a temporary database copy during RewriteDB().
+ LEVELDB_EXPORT std::string DatabaseNameForRewriteDB(
+     const std::string& original_name);
+--- a/third_party/leveldatabase/env_chromium.cc
++++ b/third_party/leveldatabase/env_chromium.cc
+@@ -15,6 +15,7 @@
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/feature_list.h"
+ #include "base/files/file_error_or.h"
+ #include "base/files/file_util.h"
+ #include "base/format_macros.h"
+@@ -24,6 +25,8 @@
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
+ #include "base/process/process_metrics.h"
++#include "base/rand_util.h"
++#include "crypto/aead.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -59,6 +62,9 @@
+ namespace leveldb_env {
+ namespace {
+ 
++// `reuse_logs` leads to higher corruption rates. See crbug.com/1456246
++BASE_FEATURE(kLevelDbDisableReuseLogs, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ template <typename ValueType>
+ using FileErrorOr = base::FileErrorOr<ValueType>;
+ 
+@@ -128,6 +134,522 @@
+   base::TimeDelta time_to_sleep_;
+ };
+ 
++// Pearmium: Transparent AES-256-GCM file encryption for LevelDB data files.
++constexpr size_t kPearKeySize = 32;
++constexpr size_t kPearNonceSize = 12;
++constexpr size_t kPearTagSize = 16;
++
++constexpr char kPearBlkMagic[8] = {'P', 'E', 'A', 'R', 'B', 'L', 'K', '1'};
++constexpr size_t kPearBlkHeaderSize = 24;  // magic[8] + reserved[16]
++constexpr size_t kPearPlainBlockSize = 4096;
++constexpr size_t kPearBlkStride =
++    kPearNonceSize + kPearPlainBlockSize + kPearTagSize;
++
++constexpr char kPearSeqMagic[8] = {'P', 'E', 'A', 'R', 'S', 'E', 'Q', '1'};
++constexpr size_t kPearSeqHeaderSize = 8;
++constexpr uint32_t kPearSeqMaxFrameLen = 16 * 1024 * 1024;
++
++base::Lock& GetPearKeyLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++
++std::atomic<bool>& GetPearHasKeyFlag() {
++  static std::atomic<bool> has_key{false};
++  return has_key;
++}
++
++uint8_t* GetPearKeyStorage() {
++  static uint8_t key[kPearKeySize] = {};
++  return key;
++}
++
++bool GetPearEncryptionKey(uint8_t out_key[kPearKeySize]) {
++  if (!GetPearHasKeyFlag().load(std::memory_order_acquire)) {
++    return false;
++  }
++  base::AutoLock lock(GetPearKeyLock());
++  memcpy(out_key, GetPearKeyStorage(), kPearKeySize);
++  return true;
++}
++
++bool ShouldEncryptLevelDBPath(const std::string& fname) {
++  FilePath path = FilePath::FromUTF8Unsafe(fname);
++  std::string base = path.BaseName().AsUTF8Unsafe();
++  if (base.rfind("MANIFEST", 0) == 0) {
++    return true;
++  }
++  std::string ext = FilePath(path.Extension()).AsUTF8Unsafe();
++  return base::EqualsCaseInsensitiveASCII(ext, ".ldb") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".sst") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".log");
++}
++
++bool UsePearBlockFormat(const std::string& fname) {
++  std::string ext = FilePath(FilePath::FromUTF8Unsafe(fname).Extension()).AsUTF8Unsafe();
++  return base::EqualsCaseInsensitiveASCII(ext, ".ldb") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".sst");
++}
++
++void WriteLe32(uint8_t out[4], uint32_t v) {
++  out[0] = static_cast<uint8_t>(v & 0xff);
++  out[1] = static_cast<uint8_t>((v >> 8) & 0xff);
++  out[2] = static_cast<uint8_t>((v >> 16) & 0xff);
++  out[3] = static_cast<uint8_t>((v >> 24) & 0xff);
++}
++
++uint32_t ReadLe32(const uint8_t in[4]) {
++  return static_cast<uint32_t>(in[0]) | (static_cast<uint32_t>(in[1]) << 8) |
++         (static_cast<uint32_t>(in[2]) << 16) |
++         (static_cast<uint32_t>(in[3]) << 24);
++}
++
++void WriteLe64(uint8_t out[8], uint64_t v) {
++  for (int i = 0; i < 8; ++i) {
++    out[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xff);
++  }
++}
++
++bool PearFileHasMagic(base::File* file, const char magic[8]) {
++  if (!file || !file->IsValid()) {
++    return false;
++  }
++  uint8_t buf[8] = {};
++  std::optional<size_t> n = file->Read(0, base::span(buf));
++  if (!n || *n != 8) {
++    return false;
++  }
++  return memcmp(buf, magic, 8) == 0;
++}
++
++bool ComputePearBlockLogicalSize(uint64_t phys_size, uint64_t* logical_size) {
++  if (phys_size < kPearBlkHeaderSize) {
++    return false;
++  }
++  uint64_t body = phys_size - kPearBlkHeaderSize;
++  uint64_t full = body / kPearBlkStride;
++  uint64_t rem = body % kPearBlkStride;
++  if (rem == 0) {
++    *logical_size = full * kPearPlainBlockSize;
++    return true;
++  }
++  if (rem <= kPearNonceSize + kPearTagSize) {
++    return false;
++  }
++  *logical_size = full * kPearPlainBlockSize + (rem - kPearNonceSize - kPearTagSize);
++  return true;
++}
++
++bool PearSealBlock(const uint8_t key[kPearKeySize],
++                   uint64_t block_idx,
++                   base::span<const uint8_t> plaintext,
++                   std::vector<uint8_t>* out) {
++  uint8_t nonce[kPearNonceSize] = {};
++  base::RandBytes(base::span(nonce));
++  uint8_t aad[16] = {};
++  memcpy(aad, kPearBlkMagic, 8);
++  WriteLe64(aad + 8, block_idx);
++
++  crypto::Aead aead(crypto::Aead::AES_256_GCM,
++                    base::span<const uint8_t>(key, kPearKeySize));
++  std::vector<uint8_t> ct =
++      aead.Seal(plaintext, base::span(nonce), base::span(aad));
++  if (ct.size() != plaintext.size() + kPearTagSize) {
++    return false;
++  }
++  out->resize(kPearNonceSize + ct.size());
++  memcpy(out->data(), nonce, kPearNonceSize);
++  memcpy(out->data() + kPearNonceSize, ct.data(), ct.size());
++  return true;
++}
++
++bool PearOpenBlock(const uint8_t key[kPearKeySize],
++                   uint64_t block_idx,
++                   base::span<const uint8_t> enc,
++                   std::vector<uint8_t>* out) {
++  if (enc.size() <= kPearNonceSize + kPearTagSize) {
++    return false;
++  }
++  uint8_t aad[16] = {};
++  memcpy(aad, kPearBlkMagic, 8);
++  WriteLe64(aad + 8, block_idx);
++
++  crypto::Aead aead(crypto::Aead::AES_256_GCM,
++                    base::span<const uint8_t>(key, kPearKeySize));
++  std::optional<std::vector<uint8_t>> plain =
++      aead.Open(enc.subspan(kPearNonceSize), enc.first(kPearNonceSize),
++                base::span(aad));
++  if (!plain) {
++    return false;
++  }
++  *out = std::move(*plain);
++  return true;
++}
++
++class EncryptedBlockRandomAccessFile : public leveldb::RandomAccessFile {
++ public:
++  EncryptedBlockRandomAccessFile(base::FilePath file_path,
++                                 base::File file,
++                                 const uint8_t key[kPearKeySize])
++      : filepath_(std::move(file_path)), file_(std::move(file)) {
++    memcpy(key_, key, kPearKeySize);
++  }
++
++  ~EncryptedBlockRandomAccessFile() override = default;
++
++  Status Read(uint64_t offset,
++              size_t n,
++              Slice* result,
++              char* scratch) const override {
++    if (n == 0) {
++      *result = Slice(scratch, 0);
++      return Status::OK();
++    }
++    base::AutoLock lock(mu_);
++    int64_t phys_len_signed = file_.GetLength();
++    if (phys_len_signed < static_cast<int64_t>(kPearBlkHeaderSize)) {
++      return MakeIOError(filepath_.AsUTF8Unsafe(), "Invalid encrypted file",
++                         kRandomAccessFileRead);
++    }
++    uint64_t logical_len = 0;
++    if (!ComputePearBlockLogicalSize(static_cast<uint64_t>(phys_len_signed),
++                                     &logical_len)) {
++      return MakeIOError(filepath_.AsUTF8Unsafe(), "Corrupt encrypted size",
++                         kRandomAccessFileRead);
++    }
++    if (offset >= logical_len) {
++      *result = Slice(scratch, 0);
++      return Status::OK();
++    }
++    size_t to_read =
++        static_cast<size_t>(std::min<uint64_t>(n, logical_len - offset));
++    size_t copied = 0;
++    uint64_t cur = offset;
++    std::vector<uint8_t> enc_buf(kPearBlkStride);
++    std::vector<uint8_t> plain_buf;
++    while (copied < to_read) {
++      uint64_t block_idx = cur / kPearPlainBlockSize;
++      size_t block_off = static_cast<size_t>(cur % kPearPlainBlockSize);
++      uint64_t phys_off = kPearBlkHeaderSize + block_idx * kPearBlkStride;
++      uint64_t avail_phys =
++          static_cast<uint64_t>(phys_len_signed) - phys_off;
++      size_t read_len =
++          static_cast<size_t>(std::min<uint64_t>(kPearBlkStride, avail_phys));
++      std::optional<size_t> got = file_.Read(
++          phys_off, base::span(enc_buf).first(read_len));
++      if (!got || *got != read_len) {
++        return MakeIOError(filepath_.AsUTF8Unsafe(), "Encrypted read failed",
++                           kRandomAccessFileRead);
++      }
++      if (!PearOpenBlock(key_, block_idx, base::span(enc_buf).first(read_len),
++                         &plain_buf)) {
++        return Status::Corruption(filepath_.AsUTF8Unsafe(),
++                                  "LevelDB block GCM auth failed");
++      }
++      if (block_off >= plain_buf.size()) {
++        break;
++      }
++      size_t chunk = std::min(plain_buf.size() - block_off, to_read - copied);
++      memcpy(scratch + copied, plain_buf.data() + block_off, chunk);
++      copied += chunk;
++      cur += chunk;
++    }
++    *result = Slice(scratch, copied);
++    return Status::OK();
++  }
++
++ private:
++  const base::FilePath filepath_;
++  mutable base::Lock mu_;
++  mutable base::File file_ GUARDED_BY(mu_);
++  uint8_t key_[kPearKeySize];
++};
++
++class EncryptedBlockWritableFile : public leveldb::WritableFile {
++ public:
++  EncryptedBlockWritableFile(const std::string& fname,
++                             base::File f,
++                             const uint8_t key[kPearKeySize])
++      : filename_(fname), file_(std::move(f)) {
++    memcpy(key_, key, kPearKeySize);
++    uint8_t header[kPearBlkHeaderSize] = {};
++    memcpy(header, kPearBlkMagic, 8);
++    header_ok_ = file_.Write(0, base::span(header)) ==
++                 static_cast<int>(kPearBlkHeaderSize);
++  }
++
++  ~EncryptedBlockWritableFile() override = default;
++
++  Status Append(const Slice& data) override {
++    if (!header_ok_ || !file_.IsValid()) {
++      return MakeIOError(filename_, "Encrypted file not ready",
++                         kWritableFileAppend);
++    }
++    base::span<const uint8_t> src = base::as_byte_span(data);
++    while (!src.empty()) {
++      size_t space = kPearPlainBlockSize - buf_.size();
++      size_t take = std::min(space, src.size());
++      buf_.insert(buf_.end(), src.data(), src.data() + take);
++      src = src.subspan(take);
++      if (buf_.size() == kPearPlainBlockSize) {
++        Status s = WriteCurrentBlock(/*advance=*/true);
++        if (!s.ok()) {
++          return s;
++        }
++      }
++    }
++    return Status::OK();
++  }
++
++  Status Flush() override {
++    if (!header_ok_ || !file_.IsValid()) {
++      return MakeIOError(filename_, "Encrypted file not ready",
++                         kWritableFileFlush);
++    }
++    if (!buf_.empty()) {
++      return WriteCurrentBlock(/*advance=*/false);
++    }
++    return Status::OK();
++  }
++
++  Status Sync() override {
++    Status s = Flush();
++    if (!s.ok()) {
++      return s;
++    }
++    if (!file_.Flush()) {
++      base::File::Error error = base::File::GetLastFileError();
++      return MakeIOError(filename_, base::File::ErrorToString(error),
++                         kWritableFileSync, error);
++    }
++    return Status::OK();
++  }
++
++  Status Close() override {
++    Status s = Flush();
++    file_.Close();
++    return s;
++  }
++
++ private:
++  Status WriteCurrentBlock(bool advance) {
++    std::vector<uint8_t> enc;
++    if (!PearSealBlock(key_, block_idx_, base::span(buf_), &enc)) {
++      return MakeIOError(filename_, "Block encryption failed",
++                         kWritableFileAppend);
++    }
++    uint64_t phys_off = kPearBlkHeaderSize + block_idx_ * kPearBlkStride;
++    if (file_.Write(phys_off, base::span(enc)) != static_cast<int>(enc.size())) {
++      base::File::Error error = base::File::GetLastFileError();
++      return MakeIOError(filename_, base::File::ErrorToString(error),
++                         kWritableFileAppend, error);
++    }
++    if (advance) {
++      block_idx_++;
++      buf_.clear();
++    }
++    return Status::OK();
++  }
++
++  std::string filename_;
++  base::File file_;
++  uint8_t key_[kPearKeySize];
++  bool header_ok_ = false;
++  uint64_t block_idx_ = 0;
++  std::vector<uint8_t> buf_;
++};
++
++class EncryptedSeqWritableFile : public leveldb::WritableFile {
++ public:
++  EncryptedSeqWritableFile(const std::string& fname,
++                           base::File f,
++                           const uint8_t key[kPearKeySize],
++                           bool write_header)
++      : filename_(fname), file_(std::move(f)) {
++    memcpy(key_, key, kPearKeySize);
++    if (write_header) {
++      header_ok_ = file_.WriteAtCurrentPosAndCheck(
++          base::as_byte_span(std::string_view(kPearSeqMagic, 8)));
++    } else {
++      header_ok_ = file_.Seek(base::File::FROM_END, 0) != -1;
++    }
++  }
++
++  ~EncryptedSeqWritableFile() override = default;
++
++  Status Append(const Slice& data) override {
++    if (!header_ok_ || !file_.IsValid()) {
++      return MakeIOError(filename_, "Encrypted seq file not ready",
++                         kWritableFileAppend);
++    }
++    if (data.empty()) {
++      return Status::OK();
++    }
++    base::span<const uint8_t> src = base::as_byte_span(data);
++    while (!src.empty()) {
++      size_t chunk_len = std::min<size_t>(src.size(), 64 * 1024);
++      auto chunk = src.first(chunk_len);
++      src = src.subspan(chunk_len);
++
++      uint8_t len_le[4] = {};
++      WriteLe32(len_le, static_cast<uint32_t>(chunk_len));
++      uint8_t aad[12] = {};
++      memcpy(aad, kPearSeqMagic, 8);
++      memcpy(aad + 8, len_le, 4);
++
++      uint8_t nonce[kPearNonceSize] = {};
++      base::RandBytes(base::span(nonce));
++
++      crypto::Aead aead(crypto::Aead::AES_256_GCM,
++                        base::span<const uint8_t>(key_, kPearKeySize));
++      std::vector<uint8_t> ct =
++          aead.Seal(chunk, base::span(nonce), base::span(aad));
++      if (ct.size() != chunk_len + kPearTagSize) {
++        return MakeIOError(filename_, "Seq encryption failed",
++                           kWritableFileAppend);
++      }
++      if (!file_.WriteAtCurrentPosAndCheck(base::span(len_le)) ||
++          !file_.WriteAtCurrentPosAndCheck(base::span(nonce)) ||
++          !file_.WriteAtCurrentPosAndCheck(base::span(ct))) {
++        base::File::Error error = base::File::GetLastFileError();
++        return MakeIOError(filename_, base::File::ErrorToString(error),
++                           kWritableFileAppend, error);
++      }
++    }
++    return Status::OK();
++  }
++
++  Status Flush() override { return Status::OK(); }
++
++  Status Sync() override {
++    if (!file_.Flush()) {
++      base::File::Error error = base::File::GetLastFileError();
++      return MakeIOError(filename_, base::File::ErrorToString(error),
++                         kWritableFileSync, error);
++    }
++    return Status::OK();
++  }
++
++  Status Close() override {
++    file_.Close();
++    return Status::OK();
++  }
++
++ private:
++  std::string filename_;
++  base::File file_;
++  uint8_t key_[kPearKeySize];
++  bool header_ok_ = false;
++};
++
++class EncryptedSeqSequentialFile : public leveldb::SequentialFile {
++ public:
++  EncryptedSeqSequentialFile(const std::string& fname,
++                             base::File f,
++                             const uint8_t key[kPearKeySize])
++      : filename_(fname), file_(std::move(f)) {
++    memcpy(key_, key, kPearKeySize);
++    file_.Seek(base::File::FROM_BEGIN, kPearSeqHeaderSize);
++  }
++
++  ~EncryptedSeqSequentialFile() override = default;
++
++  Status Read(size_t n, Slice* result, char* scratch) override {
++    size_t copied = 0;
++    while (copied < n) {
++      if (buf_pos_ >= buf_.size()) {
++        Status s = ReadNextFrame();
++        if (!s.ok()) {
++          return s;
++        }
++        if (buf_.empty()) {
++          break;
++        }
++      }
++      size_t take = std::min(n - copied, buf_.size() - buf_pos_);
++      memcpy(scratch + copied, buf_.data() + buf_pos_, take);
++      buf_pos_ += take;
++      copied += take;
++    }
++    *result = Slice(scratch, copied);
++    return Status::OK();
++  }
++
++  Status Skip(uint64_t n) override {
++    while (n > 0) {
++      if (buf_pos_ >= buf_.size()) {
++        Status s = ReadNextFrame();
++        if (!s.ok()) {
++          return s;
++        }
++        if (buf_.empty()) {
++          return Status::OK();
++        }
++      }
++      size_t take =
++          static_cast<size_t>(std::min<uint64_t>(n, buf_.size() - buf_pos_));
++      buf_pos_ += take;
++      n -= take;
++    }
++    return Status::OK();
++  }
++
++ private:
++  Status ReadNextFrame() {
++    buf_.clear();
++    buf_pos_ = 0;
++    uint8_t header[4 + kPearNonceSize] = {};
++    std::optional<size_t> got =
++        file_.ReadAtCurrentPosNoBestEffort(base::span(header));
++    if (!got.has_value()) {
++      base::File::Error error = base::File::GetLastFileError();
++      return MakeIOError(filename_, base::File::ErrorToString(error),
++                         kSequentialFileRead, error);
++    }
++    if (*got == 0) {
++      return Status::OK();
++    }
++    if (*got < sizeof(header)) {
++      return Status::Corruption(filename_, "Truncated encrypted seq header");
++    }
++    uint32_t plain_len = ReadLe32(header);
++    if (plain_len == 0 || plain_len > kPearSeqMaxFrameLen) {
++      return Status::Corruption(filename_, "Invalid encrypted seq frame size");
++    }
++    size_t ct_len = static_cast<size_t>(plain_len) + kPearTagSize;
++    std::vector<uint8_t> ct(ct_len);
++    size_t total_ct = 0;
++    while (total_ct < ct_len) {
++      std::optional<size_t> r = file_.ReadAtCurrentPosNoBestEffort(
++          base::span(ct).subspan(total_ct));
++      if (!r.has_value() || *r == 0) {
++        return Status::Corruption(filename_, "Truncated encrypted seq frame");
++      }
++      total_ct += *r;
++    }
++    uint8_t aad[12] = {};
++    memcpy(aad, kPearSeqMagic, 8);
++    memcpy(aad + 8, header, 4);
++
++    crypto::Aead aead(crypto::Aead::AES_256_GCM,
++                      base::span<const uint8_t>(key_, kPearKeySize));
++    std::optional<std::vector<uint8_t>> plain =
++        aead.Open(base::span(ct), base::span(header).subspan(size_t{4}, kPearNonceSize),
++                  base::span(aad));
++    if (!plain) {
++      return Status::Corruption(filename_, "LevelDB seq GCM auth failed");
++    }
++    buf_ = std::move(*plain);
++    return Status::OK();
++  }
++
++  std::string filename_;
++  base::File file_;
++  uint8_t key_[kPearKeySize];
++  std::vector<uint8_t> buf_;
++  size_t buf_pos_ = 0;
++};
++
+ class ChromiumSequentialFile : public leveldb::SequentialFile {
+  public:
+   ChromiumSequentialFile(const std::string& fname, base::File f)
+@@ -494,6 +1016,9 @@
+   // is that databases opens take longer as the open is blocked on compaction.
+   reuse_logs = !base::SysInfo::IsLowEndDeviceOrPartialLowEndModeEnabled();
+ #endif
++  if (base::FeatureList::IsEnabled(kLevelDbDisableReuseLogs)) {
++    reuse_logs = false;
++  }
+   // By default use a single shared block cache to conserve memory. The owner of
+   // this object can create their own, or set to NULL to have leveldb create a
+   // new db-specific block cache.
+@@ -662,6 +1187,19 @@
+   return patterns[code - 1];
+ }
+ 
++void SetEncryptionKey(base::span<const uint8_t> key) {
++  if (key.size() != kPearKeySize) {
++    return;
++  }
++  base::AutoLock lock(GetPearKeyLock());
++  memcpy(GetPearKeyStorage(), key.data(), kPearKeySize);
++  GetPearHasKeyFlag().store(true, std::memory_order_release);
++}
++
++bool IsEncryptionEnabled() {
++  return GetPearHasKeyFlag().load(std::memory_order_acquire);
++}
++
+ bool IndicatesDiskFull(const leveldb::Status& status) {
+   if (status.ok())
+     return false;
+@@ -861,7 +1399,19 @@
+     *size = 0;
+     s = MakeIOError(fname, "Could not determine file size.", kGetFileSize);
+   } else {
+-    *size = static_cast<uint64_t>(info->size);
++    uint64_t raw_size = static_cast<uint64_t>(info->size);
++    *size = raw_size;
++    if (raw_size >= kPearBlkHeaderSize && UsePearBlockFormat(fname)) {
++      FileErrorOr<base::File> f = filesystem_->OpenFile(
++          base::FilePath::FromUTF8Unsafe(fname),
++          base::File::FLAG_OPEN | base::File::FLAG_READ);
++      if (f.has_value() && PearFileHasMagic(&f.value(), kPearBlkMagic)) {
++        uint64_t logical = 0;
++        if (ComputePearBlockLogicalSize(raw_size, &logical)) {
++          *size = logical;
++        }
++      }
++    }
+   }
+   return s;
+ }
+@@ -960,6 +1510,20 @@
+                        path, base::File::FLAG_OPEN | base::File::FLAG_READ),
+                    MakeIOError, fname, "Unable to create sequential file",
+                    kNewSequentialFile);
++  if (PearFileHasMagic(&open_result, kPearSeqMagic)) {
++    uint8_t key[kPearKeySize] = {};
++    if (!GetPearEncryptionKey(key)) {
++      return MakeIOError(fname, "Missing encryption key for LevelDB seq file",
++                         kNewSequentialFile);
++    }
++    *result = new EncryptedSeqSequentialFile(fname, std::move(open_result), key);
++    return Status::OK();
++  }
++  if (PearFileHasMagic(&open_result, kPearBlkMagic)) {
++    return MakeIOError(fname, "Block-encrypted file requires random access",
++                       kNewSequentialFile);
++  }
++  open_result.Seek(base::File::FROM_BEGIN, 0);
+   *result = new ChromiumSequentialFile(fname, std::move(open_result));
+   return Status::OK();
+ }
+@@ -975,6 +1539,16 @@
+                      return MakeIOError(fname, FileErrorString(error),
+                                         kNewRandomAccessFile, error);
+                    });
++  if (PearFileHasMagic(&file, kPearBlkMagic)) {
++    uint8_t key[kPearKeySize] = {};
++    if (!GetPearEncryptionKey(key)) {
++      return MakeIOError(fname, "Missing encryption key for LevelDB block file",
++                         kNewRandomAccessFile);
++    }
++    *result = new EncryptedBlockRandomAccessFile(std::move(file_path),
++                                                 std::move(file), key);
++    return Status::OK();
++  }
+   if (file_cache_) {
+     *result = new ChromiumEvictableRandomAccessFile(
+         std::move(file_path), std::move(file), filesystem_.get(),
+@@ -996,6 +1570,17 @@
+     return MakeIOError(fname, "Unable to create writable file",
+                        kNewWritableFile, open_result.error());
+   }
++  uint8_t key[kPearKeySize] = {};
++  if (GetPearEncryptionKey(key) && ShouldEncryptLevelDBPath(fname)) {
++    if (UsePearBlockFormat(fname)) {
++      *result = new EncryptedBlockWritableFile(
++          fname, std::move(open_result.value()), key);
++    } else {
++      *result = new EncryptedSeqWritableFile(
++          fname, std::move(open_result.value()), key, /*write_header=*/true);
++    }
++    return Status::OK();
++  }
+   *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
+                                      filesystem_.get());
+   return Status::OK();
+@@ -1005,6 +1590,28 @@
+                                       leveldb::WritableFile** result) {
+   *result = nullptr;
+   FilePath path = FilePath::FromUTF8Unsafe(fname);
++  uint8_t key[kPearKeySize] = {};
++  if (GetPearEncryptionKey(key) && ShouldEncryptLevelDBPath(fname) &&
++      !UsePearBlockFormat(fname)) {
++    ASSIGN_OR_RETURN(base::File rw_file,
++                     filesystem_->OpenFile(path, base::File::FLAG_OPEN_ALWAYS |
++                                                     base::File::FLAG_READ |
++                                                     base::File::FLAG_WRITE),
++                     MakeIOError, fname, "Unable to create appendable file",
++                     kNewAppendableFile);
++    int64_t len = rw_file.GetLength();
++    if (len == 0) {
++      *result = new EncryptedSeqWritableFile(fname, std::move(rw_file), key,
++                                             /*write_header=*/true);
++      return Status::OK();
++    }
++    if (PearFileHasMagic(&rw_file, kPearSeqMagic)) {
++      *result = new EncryptedSeqWritableFile(fname, std::move(rw_file), key,
++                                             /*write_header=*/false);
++      return Status::OK();
++    }
++    rw_file.Close();
++  }
+   ASSIGN_OR_RETURN(base::File open_result,
+                    filesystem_->OpenFile(path, base::File::FLAG_OPEN_ALWAYS |
+                                                    base::File::FLAG_APPEND),
+--- a/components/services/storage/public/mojom/storage_service.mojom
++++ b/components/services/storage/public/mojom/storage_service.mojom
+@@ -26,6 +26,9 @@
+   // minimize chance of data loss.
+   EnableAggressiveDomStorageFlushing();
+ 
++  // Pearmium: Configures the 32-byte AES-256-GCM key for LevelDB files.
++  SetEncryptionKey(array<uint8, 32> key);
++
+   // Must be called early after launching the service (before binding any
+   // Storages) if the service has been launched in a sandboxed environment.
+   // Failing to call this will result in the service attempting to perform
+--- a/components/services/storage/storage_service_impl.h
++++ b/components/services/storage/storage_service_impl.h
+@@ -43,6 +43,7 @@
+ 
+   // mojom::StorageService implementation:
+   void EnableAggressiveDomStorageFlushing() override;
++  void SetEncryptionKey(const std::vector<uint8_t>& key) override;
+ #if !BUILDFLAG(IS_ANDROID)
+   void SetDataDirectory(
+       const base::FilePath& path,
+--- a/components/services/storage/storage_service_impl.cc
++++ b/components/services/storage/storage_service_impl.cc
+@@ -82,6 +82,10 @@
+   StorageAreaImpl::EnableAggressiveCommitDelay();
+ }
+ 
++void StorageServiceImpl::SetEncryptionKey(const std::vector<uint8_t>& key) {
++  leveldb_env::SetEncryptionKey(base::span(key));
++}
++
+ #if !BUILDFLAG(IS_ANDROID)
+ void StorageServiceImpl::SetDataDirectory(
+     const base::FilePath& path,
+--- a/content/public/browser/storage_partition.h
++++ b/content/public/browser/storage_partition.h
+@@ -367,6 +367,9 @@
+ 
+   // The value pointed to by |settings| should remain valid until the
+   // the function is called again with a new value or a nullptr.
++  // Pearmium: Passes the 32-byte AES-256-GCM key to the Storage Service.
++  static void SetStorageServiceEncryptionKey(const std::vector<uint8_t>& key);
++
+   static void SetDefaultQuotaSettingsForTesting(
+       const storage::QuotaSettings* settings);
+ 
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -201,6 +201,11 @@
+ // If true, Storage Service instances will always be started in-process.
+ bool g_force_in_process_storage_service = false;
+ 
++std::vector<uint8_t>& GetPendingStorageServiceEncryptionKey() {
++  static base::NoDestructor<std::vector<uint8_t>> key;
++  return *key;
++}
++
+ mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemoteStorage() {
+   // NOTE: This use of sequence-local storage is only to ensure that the Remote
+   // only lives as long as the UI-thread sequence, since the UI-thread sequence
+@@ -280,6 +285,9 @@
+             switches::kEnableAggressiveDOMStorageFlushing)) {
+       remote->EnableAggressiveDomStorageFlushing();
+     }
++    if (auto& k = GetPendingStorageServiceEncryptionKey(); k.size() == 32) {
++      remote->SetEncryptionKey(k);
++    }
+   }
+   return remote;
+ }
+@@ -3692,6 +3700,20 @@
+               GetNetworkContext(), CreateURLLoaderFactoryParams());
+ }
+ 
++// static
++void StoragePartition::SetStorageServiceEncryptionKey(
++    const std::vector<uint8_t>& key) {
++  if (key.size() != 32) {
++    return;
++  }
++  GetPendingStorageServiceEncryptionKey() = key;
++  mojo::Remote<storage::mojom::StorageService>& remote =
++      GetStorageServiceRemoteStorage();
++  if (remote) {
++    remote->SetEncryptionKey(key);
++  }
++}
++
+ void StoragePartition::SetDefaultQuotaSettingsForTesting(
+     const storage::QuotaSettings* settings) {
+   g_test_quota_settings = settings;
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -124,7 +124,11 @@
+ #include "components/metrics_services_manager/metrics_services_manager.h"
+ #include "components/metrics_services_manager/metrics_services_manager_client.h"
+ #include "components/network_time/network_time_tracker.h"
++#include "base/base64.h"
++#include "base/rand_util.h"
+ #include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "content/public/browser/storage_partition.h"
++#include "third_party/leveldatabase/env_chromium.h"
+ #include "components/permissions/permissions_client.h"
+ #include "components/policy/core/common/policy_service.h"
+ #include "components/prefs/json_pref_store.h"
+@@ -1392,6 +1396,9 @@
+                                 false);
+   registry->RegisterBooleanPref(prefs::kDevToolsRemoteDebuggingAllowed, true);
+   registry->RegisterBooleanPref(prefs::kDevToolsRemoteDebuggingEnabled, false);
++#if BUILDFLAG(IS_WIN)
++  registry->RegisterStringPref("pearmium.leveldb_key", std::string());
++#endif
+ 
+ #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+   os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
+@@ -1727,6 +1734,40 @@
+          scoped_refptr<os_crypt_async::Encryptor> encryptor) {
+         base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
+                                 base::TimeTicks::Now() - start_time);
++#if BUILDFLAG(IS_WIN)
++        if (g_browser_process && g_browser_process->local_state() &&
++            encryptor && encryptor->IsEncryptionAvailable() &&
++            os_crypt::GetAppBoundEncryptionSupportLevel(
++                g_browser_process->local_state()) ==
++                os_crypt::SupportLevel::kSupported) {
++          PrefService* ls = g_browser_process->local_state();
++          std::vector<uint8_t> key;
++          const std::string b64 = ls->GetString("pearmium.leveldb_key");
++          if (!b64.empty()) {
++            if (auto enc_bytes = base::Base64Decode(b64)) {
++              if (auto plain = encryptor->DecryptData(*enc_bytes);
++                  plain && plain->size() == 32) {
++                key.assign(plain->begin(), plain->end());
++              }
++            }
++          }
++          if (key.size() != 32) {
++            key.resize(32);
++            base::RandBytes(base::span(key));
++            if (auto enc = encryptor->EncryptString(
++                    std::string(reinterpret_cast<const char*>(key.data()),
++                                key.size()))) {
++              ls->SetString("pearmium.leveldb_key", base::Base64Encode(*enc));
++            } else {
++              key.clear();
++            }
++          }
++          if (key.size() == 32) {
++            leveldb_env::SetEncryptionKey(base::span(key));
++            content::StoragePartition::SetStorageServiceEncryptionKey(key);
++          }
++        }
++#endif  // BUILDFLAG(IS_WIN)
+       },
+       base::TimeTicks::Now()));
+ 

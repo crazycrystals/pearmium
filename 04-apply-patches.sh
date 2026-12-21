@@ -214,12 +214,13 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-win-isolated-browser.patch"
 
 # Tier 1 Windows session-exfil hardening (encrypted-only sessions, no user roots, disable recovery CRX,
 # unisolated external shell/child launches, disable legacy v10 DPAPI key when App-Bound is supported,
-# stub/browser mitigation hardening).
+# encrypted LevelDB Local Storage/Session Storage/IndexedDB, stub/browser mitigation hardening).
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-encrypt-session-storage.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-no-user-roots.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-disable-recovery-crx.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-unisolated-shell-launch.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-disable-v10-dpapi.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-encrypt-leveldb.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-stub-hardening.patch"
 
 # chrome://pearmium-faq page.
