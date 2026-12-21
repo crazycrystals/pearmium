@@ -9,6 +9,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 - Random 32-byte key stored in Local State ("pearmium.leveldb_key") encrypted
   with os_crypt_async (v20 App-Bound only on Windows when kSupported), and
   pushed to the out-of-process Storage Service via Mojo.
+- StorageServiceImpl defers BindLocalStorageControl/BindSessionStorageControl
+  until SetEncryptionKey arrives (all-zero 32-byte key = encryption disabled),
+  preventing any startup race where Local Storage opens before OSCryptAsync.
 --- a/third_party/leveldatabase/BUILD.gn
 +++ b/third_party/leveldatabase/BUILD.gn
 @@ -129,6 +129,7 @@
@@ -752,19 +755,84 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #if !BUILDFLAG(IS_ANDROID)
    void SetDataDirectory(
        const base::FilePath& path,
+@@ -74,6 +75,13 @@
+       mojo::PendingReceiver<mojom::Directory> receiver);
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++  // Pearmium: Defer Local/Session Storage open until SetEncryptionKey arrives
++  // (all-zero 32-byte key signals encryption unavailable/disabled).
++  bool encryption_key_ready_ = false;
++  std::vector<base::OnceClosure> pending_storage_opens_;
++#endif
++
+   const mojo::Receiver<mojom::StorageService> receiver_;
+   const scoped_refptr<base::SequencedTaskRunner> io_task_runner_;
+ 
 --- a/components/services/storage/storage_service_impl.cc
 +++ b/components/services/storage/storage_service_impl.cc
-@@ -82,6 +82,10 @@
+@@ -82,6 +82,29 @@
    StorageAreaImpl::EnableAggressiveCommitDelay();
  }
  
 +void StorageServiceImpl::SetEncryptionKey(const std::vector<uint8_t>& key) {
-+  leveldb_env::SetEncryptionKey(base::span(key));
++  bool all_zero = true;
++  for (uint8_t b : key) {
++    if (b != 0) {
++      all_zero = false;
++      break;
++    }
++  }
++  if (!all_zero) {
++    leveldb_env::SetEncryptionKey(base::span(key));
++  }
++#if BUILDFLAG(IS_WIN)
++  if (!encryption_key_ready_) {
++    encryption_key_ready_ = true;
++    std::vector<base::OnceClosure> pending = std::move(pending_storage_opens_);
++    pending_storage_opens_.clear();
++    for (auto& cb : pending) {
++      std::move(cb).Run();
++    }
++  }
++#endif  // BUILDFLAG(IS_WIN)
 +}
 +
  #if !BUILDFLAG(IS_ANDROID)
  void StorageServiceImpl::SetDataDirectory(
      const base::FilePath& path,
+@@ -111,6 +134,15 @@
+ void StorageServiceImpl::BindLocalStorageControl(
+     const std::optional<base::FilePath>& path,
+     mojo::PendingReceiver<mojom::LocalStorageControl> receiver) {
++#if BUILDFLAG(IS_WIN)
++  if (!encryption_key_ready_) {
++    pending_storage_opens_.push_back(
++        base::BindOnce(&StorageServiceImpl::BindLocalStorageControl,
++                       weak_ptr_factory_.GetWeakPtr(), path,
++                       std::move(receiver)));
++    return;
++  }
++#endif  // BUILDFLAG(IS_WIN)
+   if (path.has_value()) {
+     if (!path->IsAbsolute()) {
+       // Refuse to bind LocalStorage for relative paths.
+@@ -140,6 +172,15 @@
+     const std::optional<base::FilePath>& path,
+     bool clear_on_open,
+     mojo::PendingReceiver<mojom::SessionStorageControl> receiver) {
++#if BUILDFLAG(IS_WIN)
++  if (!encryption_key_ready_) {
++    pending_storage_opens_.push_back(
++        base::BindOnce(&StorageServiceImpl::BindSessionStorageControl,
++                       weak_ptr_factory_.GetWeakPtr(), path, clear_on_open,
++                       std::move(receiver)));
++    return;
++  }
++#endif  // BUILDFLAG(IS_WIN)
+   if (path.has_value()) {
+     if (!path->IsAbsolute()) {
+       // Refuse to bind SessionStorage for relative paths.
 --- a/content/public/browser/storage_partition.h
 +++ b/content/public/browser/storage_partition.h
 @@ -367,6 +367,9 @@
@@ -846,7 +914,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
  #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
    os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
-@@ -1727,6 +1734,40 @@
+@@ -1727,6 +1734,46 @@
           scoped_refptr<os_crypt_async::Encryptor> encryptor) {
          base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
                                  base::TimeTicks::Now() - start_time);
@@ -881,7 +949,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +          if (key.size() == 32) {
 +            leveldb_env::SetEncryptionKey(base::span(key));
 +            content::StoragePartition::SetStorageServiceEncryptionKey(key);
++          } else {
++            content::StoragePartition::SetStorageServiceEncryptionKey(
++                std::vector<uint8_t>(32, 0));
 +          }
++        } else {
++          content::StoragePartition::SetStorageServiceEncryptionKey(
++              std::vector<uint8_t>(32, 0));
 +        }
 +#endif  // BUILDFLAG(IS_WIN)
        },
