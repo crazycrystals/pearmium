@@ -2,7 +2,8 @@
 # Installs updater + scheduled tasks (\Pearmium\Pearmium Updater & Notifier), registers Windows Default Apps
 # shell integration, enforces HKLM policy locks by default, and supports admin helpers (-AllowExtensions,
 # -RemoveAllowedExtensions, -LockExtensions, -UnlockExtensions, -AllowUnsafeFlags, -DenyUnsafeFlags,
-# -EnableProcessIsolation, -DisableProcessIsolation, -ShowPolicy). Profiles stay untouched on -Uninstall.
+# -EnableProcessIsolation, -DisableProcessIsolation, -LockProxy, -AllowSystemProxy, -ShowPolicy).
+# Profiles stay untouched on -Uninstall.
 param(
   [switch]$Uninstall,
   [switch]$RegisterBrowser,
@@ -18,6 +19,8 @@ param(
   [switch]$DenyUnsafeFlags,
   [switch]$EnableProcessIsolation,
   [switch]$DisableProcessIsolation,
+  [switch]$LockProxy,
+  [switch]$AllowSystemProxy,
   [switch]$ShowPolicy,
   [switch]$NoPause
 )
@@ -56,7 +59,7 @@ $PEAR_POLICY_SUBKEYS = @(
 $PEAR_POLICY_VALUES = @(
   'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',
   'BrowserLegacyExtensionPointsBlocked', 'DynamicCodeSettings',
-  'ExtensionSettings', 'ProcessIsolationEnabled'
+  'ExtensionSettings', 'ProcessIsolationEnabled', 'ProxyMode'
 )
 
 function Pear-Done([int]$rc) {
@@ -124,7 +127,7 @@ function Pear-BuildExtensionSettingsJson([string]$mode, [string[]]$allowedIds) {
   return '{' + ($parts -join ',') + '}'
 }
 
-function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsafeFlags = $null, [object]$isoEnabled = $null) {
+function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsafeFlags = $null, [object]$isoEnabled = $null, [string]$proxyMode = '') {
   if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
   if (-not (Test-Path -LiteralPath $PEAR_POLICY)) { New-Item -Path $PEAR_POLICY -Force | Out-Null }
 
@@ -136,9 +139,14 @@ function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsaf
   if ($null -ne $isoEnabled) {
     Set-ItemProperty -LiteralPath $PEAR_REG -Name 'ProcessIsolationEnabled' -Value ([int]$isoEnabled) -Type DWord
   }
+  if ($proxyMode) {
+    Set-ItemProperty -LiteralPath $PEAR_REG -Name 'ProxyMode' -Value $proxyMode
+  }
   $isoVal = Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '1'
+  $proxyVal = Pear-GetRegStr $PEAR_REG 'ProxyMode' 'direct'
 
-  # Block HKCU list/dict/policy overrides, sideloaded extensions, legacy hooks, ABE downgrade, browser dynamic code, and unisolated fallback.
+  # Block HKCU list/dict/policy overrides, sideloaded extensions, legacy hooks, ABE downgrade,
+  # browser dynamic code, unisolated fallback, and HKCU proxy hijacking (system reads HKCU).
   foreach ($emptyList in 'ExtensionInstallForcelist', 'ExtensionInstallSources',
                          'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList') {
     Pear-WriteStringListKey $PEAR_POLICY $emptyList @()
@@ -148,6 +156,7 @@ function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsaf
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'BrowserLegacyExtensionPointsBlocked' -Value 1 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'DynamicCodeSettings' -Value 1 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProcessIsolationEnabled' -Value ([int]$isoVal) -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ProxyMode' -Value ([string]$proxyVal)
 
   if ($mode -eq 'unlocked') {
     Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @()
@@ -171,11 +180,13 @@ function Pear-ShowPolicy {
   $abe = Pear-GetRegStr $PEAR_POLICY 'ApplicationBoundEncryptionEnabled' '(unset)'
   $dyn = Pear-GetRegStr $PEAR_POLICY 'DynamicCodeSettings' '(unset)'
   $iso = Pear-GetRegStr $PEAR_POLICY 'ProcessIsolationEnabled' '(unset)'
+  $pm = Pear-GetRegStr $PEAR_POLICY 'ProxyMode' '(unset)'
   Write-Host "Extension lock (HKLM) : $mode"
   Write-Host ("Allowed extension IDs : " + $(if (@($allowed).Count -gt 0) { $allowed -join ', ' } else { '(none)' }))
   Write-Host "AllowUnsafeFlags      : $unsafe"
   Write-Host "AppBound / DynCode    : $abe / $dyn (HKLM)"
   Write-Host "ProcessIsolation      : $iso (HKLM)"
+  Write-Host "ProxyMode             : $pm (HKLM)"
   Write-Host "Elevation service     : $svcState"
 }
 
@@ -433,6 +444,7 @@ function Pear-UnregisterBrowser {
 $hasPolicyMutation = $LockExtensions -or $UnlockExtensions -or $ResetExtensions -or
                      $AllowUnsafeFlags -or $DenyUnsafeFlags -or
                      $EnableProcessIsolation -or $DisableProcessIsolation -or
+                     $LockProxy -or $AllowSystemProxy -or
                      (@($AllowExtensions).Count -gt 0) -or (@($RemoveAllowedExtensions).Count -gt 0)
 
 # Read-only status works without elevation.
@@ -521,6 +533,7 @@ if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not
     if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
     if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
     if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+    if ($LockProxy -and $AllowSystemProxy) { throw 'cannot combine -LockProxy and -AllowSystemProxy' }
 
     $currentMode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' 'locked'
     if ($UnlockExtensions) { $currentMode = 'unlocked' }
@@ -545,7 +558,11 @@ if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not
     if ($EnableProcessIsolation) { $iso = 1 }
     elseif ($DisableProcessIsolation) { $iso = 0 }
 
-    Pear-ApplyPolicies $currentMode @($ids.ToArray()) $unsafe $iso
+    $pm = ''
+    if ($LockProxy) { $pm = 'direct' }
+    elseif ($AllowSystemProxy) { $pm = 'system' }
+
+    Pear-ApplyPolicies $currentMode @($ids.ToArray()) $unsafe $iso $pm
     Pear-ShowPolicy
     Write-Host 'Restart Pearmium (or open chrome://policy and click Reload policies) for changes to take effect.'
     Pear-Done 0
@@ -590,7 +607,8 @@ if ($EnsurePolicies) {
     $ids = @(Pear-ReadAllowedExtensions)
     $unsafe = if ((Pear-GetRegStr $PEAR_REG 'AllowUnsafeFlags' '') -eq '') { 0 } else { $null }
     $iso = if ((Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '') -eq '') { 1 } else { $null }
-    Pear-ApplyPolicies $mode $ids $unsafe $iso
+    $pm = if ((Pear-GetRegStr $PEAR_REG 'ProxyMode' '') -eq '') { 'direct' } else { '' }
+    Pear-ApplyPolicies $mode $ids $unsafe $iso $pm
     Pear-Done 0
   } catch {
     Write-Host "POLICY INIT FAILED: $($_.Exception.Message)"
@@ -603,6 +621,7 @@ try {
   if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
   if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
   if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+  if ($LockProxy -and $AllowSystemProxy) { throw 'cannot combine -LockProxy and -AllowSystemProxy' }
 
   if (-not $Cpu) {
     $top = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
@@ -651,7 +670,12 @@ try {
   elseif ($DisableProcessIsolation) { $iso = 0 }
   elseif ((Pear-GetRegStr $PEAR_REG 'ProcessIsolationEnabled' '') -eq '') { $iso = 1 }
 
-  Pear-ApplyPolicies $mode @($ids.ToArray()) $unsafe $iso
+  $pm = ''
+  if ($LockProxy) { $pm = 'direct' }
+  elseif ($AllowSystemProxy) { $pm = 'system' }
+  elseif ((Pear-GetRegStr $PEAR_REG 'ProxyMode' '') -eq '') { $pm = 'direct' }
+
+  Pear-ApplyPolicies $mode @($ids.ToArray()) $unsafe $iso $pm
 
   $upd = Join-Path $PEAR_UPD 'pear-updater.ps1'
   $ntf = Join-Path $PEAR_UPD 'pear-notify.ps1'

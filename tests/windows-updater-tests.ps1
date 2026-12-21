@@ -196,7 +196,7 @@ Ok 'builds unlocked ExtensionSettings JSON' {
 }
 Ok 'install.ps1 enforces HKLM AppBound, DynamicCode, ProcessIsolation, and extension policy keys' {
   $instRaw = Get-Content -LiteralPath (Join-Path $here '..\windows\install.ps1') -Raw
-  foreach ($tok in 'ApplicationBoundEncryptionEnabled', 'DynamicCodeSettings', 'ProcessIsolationEnabled', 'DisableProcessIsolation', 'EnableProcessIsolation', 'BrowserLegacyExtensionPointsBlocked', 'pear-launch.exe') {
+  foreach ($tok in 'ApplicationBoundEncryptionEnabled', 'DynamicCodeSettings', 'ProcessIsolationEnabled', 'DisableProcessIsolation', 'EnableProcessIsolation', 'BrowserLegacyExtensionPointsBlocked', 'ProxyMode', 'LockProxy', 'AllowSystemProxy', 'pear-launch.exe') {
     if ($instRaw -notlike "*$tok*") { throw "install.ps1 missing expected policy/launcher token: $tok" }
   }
 }

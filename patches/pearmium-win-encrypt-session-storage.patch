@@ -1,0 +1,23 @@
+Pearmium: Stop writing plaintext Sessions/ files on Windows.
+
+OURS. Applied AFTER Trivalent's patches.
+Switches kEncryptSessionStorageStageParam default on Windows from
+write_both_read_only_clear to write_encrypted_read_prefer_encrypted so
+session restore uses Sessions_Encrypted/ only and older cleartext files
+are removed automatically.
+
+diff --git a/components/sessions/core/command_storage_features.cc b/components/sessions/core/command_storage_features.cc
+--- a/components/sessions/core/command_storage_features.cc
++++ b/components/sessions/core/command_storage_features.cc
+@@ -16,7 +16,11 @@
+                    kEncryptSessionStorageStageParam,
+                    &kEncryptSessionStorage,
+                    "stage",
++#if BUILDFLAG(IS_WIN)
++                   "write_encrypted_read_prefer_encrypted");
++#else
+                    "write_both_read_only_clear");
++#endif  // BUILDFLAG(IS_WIN)
+ 
+ using ::sessions::internal::kEncryptSessionStorageStageWriteBothReadOnlyClear;
+ using ::sessions::internal::

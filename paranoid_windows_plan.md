@@ -1,0 +1,126 @@
+# Paranoid Windows Security Plan
+
+Goal: Prevent a **non-admin local process running as the same interactive user** from extracting Pearmium session data (cookies, tokens, passwords, session storage, TLS traffic, process memory, or elevated broker capabilities).
+
+## Threat Model Reality Check
+
+On Windows NT, **same user = same security principal**. Anything stored in `%LOCALAPPDATA%` or `HKCU` owned by the user is readable/writable by any process running as that user unless protected by:
+1. A privileged broker (`elevation_service.exe` running as `SYSTEM`) + kernel isolation (`CHROMIUM://ISOLATION`),
+2. Encryption bound to that isolated broker (`v20` App-Bound + `PROTECTION_PATH_VALIDATION_WITH_ISOLATION`), or
+3. A **different Windows security principal** (Tier 2) and/or **separate session / VM / WDAC** (Tier 3).
+
+---
+
+## Already Implemented & Verified Live (Windows 11 25H2 `x64`)
+
+- **Isolated Browser (`patches/pearmium-win-isolated-browser.patch`):**
+  - `ProcessIsolationEnabled = 1` enforced from `HKLM\SOFTWARE\Policies\Chromium` at stub startup.
+  - `elevation_service.exe` attaches inheritable `CHROMIUM://ISOLATION(0x20)` claim and locks `DefaultDacl`, process, initial thread, and token DACLs with conditional ACEs.
+  - Verified live: same-user medium-IL `OpenProcess(VM_READ|VM_WRITE|VM_OP|DUP_HANDLE|ALL_ACCESS)` and `OpenProcessToken(TOKEN_DUPLICATE)` are all `DENIED(err=5)` across `isolated-browser`, `crashpad`, `network`, and `--jitless,--wasm_jitless` renderers.
+- **Process mitigations:**
+  - `isolated-browser`: `DEP=ON ASLR_High=ON CFG=ON DynCode=ON DynOptOut=ON`.
+  - `--jitless,--wasm_jitless` renderers: `DEP=ON ASLR_High=ON CFG=ON StrictH=ON Win32k=ON CIG_MS=ON ExtPt=ON Child=ON`.
+- **Machine-locked policy & startup hardening:**
+  - `C:\Program Files\Pearmium\Application` and `C:\ProgramData\Pearmium` ACL'd to `Users:(RX)`, `Administrators:(F)`, `SYSTEM:(F)`.
+  - 12/12 `HKLM` policies `Status: OK` (`ApplicationBoundEncryptionEnabled=1`, `BlockExternalExtensions=1`, `BrowserLegacyExtensionPointsBlocked=1`, `DynamicCodeSettings=1`, `ProcessIsolationEnabled=1`, extension blocklist `["*"]`, anti-`HKCU`-merge empty lists).
+  - Elevated launch refused; browser CLI flags filtered to an explicit allowlist.
+
+---
+
+## Tier 1 — Close Software & Policy Gaps Inside Current Architecture
+
+### Tier 1 Quick Wins (this pass)
+
+- [x] **1.1 Stop plaintext `Sessions\` writes (`patches/pearmium-win-encrypt-session-storage.patch`)**
+  - Switch `kEncryptSessionStorageStageParam` default on Windows (`#if BUILDFLAG(IS_WIN)`) in `components/sessions/core/command_storage_features.cc` from `"write_both_read_only_clear"` to `"write_encrypted_read_prefer_encrypted"`.
+  - Stops writing plaintext `Sessions\` alongside `Sessions_Encrypted\`; older plaintext files are deleted automatically by Chromium (`DeleteLastSessionFiles`).
+- [x] **1.3a Block `CURRENT_USER` root & intermediate CAs (`patches/pearmium-win-no-user-roots.patch`)**
+  - Remove `CERT_SYSTEM_STORE_CURRENT_USER` and `CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY` for `ROOT` and `CA` in `net/cert/internal/trust_store_win.cc`.
+  - Keeps `LOCAL_MACHINE`, `LOCAL_MACHINE_GROUP_POLICY`, `LOCAL_MACHINE_ENTERPRISE` (and keeps `CURRENT_USER` `Disallowed` so users can still distrust certs without being able to trust a rogue MITM root).
+- [x] **1.3b Lock `ProxyMode` via `HKLM` (`windows/install.ps1`, `windows/pear-updater.ps1`)**
+  - Default `HKLM\SOFTWARE\Policies\Chromium\ProxyMode = "direct"` (since `"system"` reads `HKCU\...\Internet Settings`, allowing same-user proxy hijack).
+  - Admin override flags: `-AllowSystemProxy` / `-LockProxy` (recorded in `HKLM\SOFTWARE\Pearmium\ProxyMode` and preserved across upgrades).
+- [x] **1.4a Disable `RunRecoveryCRXElevated` (`patches/pearmium-win-disable-recovery-crx.patch`)**
+  - Stub `Elevator::RunRecoveryCRXElevated` in `chrome/elevation_service/elevator.cc` to set `*proc_handle = 0` and return `E_NOTIMPL` (Pearmium does not ship Google Recovery CRX, eliminating unused `SYSTEM` attack surface).
+- [x] **1.4b Audit `Cookies` `v10`/`v20` & Windows child-spawn `GetUnisolatedAccessToken()` callers** (see audit tables below).
+
+### Tier 1 Follow-Ups
+
+- [ ] **1.2 Encrypt `Local Storage` + `IndexedDB` at rest with `v20` App-Bound key**
+  - Wrap LevelDB `Env`/file layer (and IndexedDB backing store) with AES-256-GCM keyed via `os_crypt_async` (`PROTECTION_PATH_VALIDATION_WITH_ISOLATION`).
+  - Eliminates plaintext JWT/OAuth/SPA token scraping from `Local Storage\leveldb` and `IndexedDB`.
+- [ ] **1.4c Disable `v10` DPAPI fallback & purge `os_crypt.encrypted_key` from `Local State`**
+  - After confirming all profile rows are `v20`, refuse `v10` encryption/decryption fallback and stop persisting plain user-DPAPI `encrypted_key`.
+- [ ] **1.4d Drop `CHROMIUM://ISOLATION` on external child launches**
+  - Update the missing callers in the child-spawn audit table below (starting with `platform_util_win.cc` `OpenExternalOnWorkerThread`, `ui::win::OpenFileViaShell`, and `OpenFolderViaShell`) to use `chrome::GetUnisolatedAccessToken()` or Explorer COM delegation.
+- [ ] **1.4e Harden unisolated `stub` & test `CIG` / unsigned DLL injection**
+  - Investigate enabling `DynamicCode=ON` and `CIG` (paired with WDAC/AppLocker custom-signer rule for self-signed Pearmium DLLs) on `stub` (`chrome.exe` without `--isolated`) and verify unsigned DLL injection is blocked on live processes.
+- [ ] **1.5 Hardware-backed cookie binding (DBSC)**
+  - Already enabled by default in Chromium 159 (`kDeviceBoundSessions`, `kEnableBoundSessionCredentials`, `kUnexportableKeyProviderWinRequiresTpm`), but requires TPM 2.0 (`10.63.1.176` reports `TpmPresent=False`).
+
+---
+
+## Tier 2 — True Trivalent-on-NT Boundary (Dedicated Windows Identity)
+
+Run the isolated browser under a **separate non-admin local Windows account** (e.g., `PearmiumBrowser`) instead of the user's interactive account:
+- `elevation_service.exe` (`SYSTEM`) spawns `chrome.exe --isolated` with that account's token inside the user's interactive desktop session (explicit `WinSta0\Default` ACL grant).
+- Move `User Data\` to `C:\ProgramData\Pearmium\Profiles\<user-sid>\` with NTFS ACLs:
+  - `SYSTEM:(F)`, `Administrators:(F)`, `PearmiumBrowser:(F)`
+  - **Zero access** for the user's normal account.
+- **Eliminates in one shot:** `Local Storage`, `IndexedDB`, `Sessions`, `Cookies`, `Login Data`, `Web Data`, `History`, `Bookmarks`, `Local State`, `v10` keys, `HKCU` proxy/cert store/tampering.
+- **Engineering trade-offs to solve:**
+  - Brokered file upload/download or a controlled `Downloads\` dropbox folder.
+  - Windows Hello / passkey SID binding (brokered WebAuthn or per-identity enrollment).
+  - Audio, GPU, clipboard, and `WinSta0\Default` handle plumbing.
+
+---
+
+## Tier 3 — OS / Desktop Session Physics (Out of Reach for Any In-Session Browser)
+
+Even under Tier 2, any non-admin process sharing the interactive desktop (`WinSta0\Default`) can still:
+- Capture pixels (`BitBlt`, DXGI Desktop Duplication) — `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` blocks standard capture APIs, not UIA or input hooks.
+- Scrape UI text/controls via UI Automation / MSAA.
+- Log keystrokes (`SetWindowsHookEx`, `GetAsyncKeyState`, Raw Input).
+
+Only **WDAC/AppLocker allowlisting** (preventing untrusted user code from running) or a **separate session / VM** (Hyper-V, Windows Sandbox, remote browser) closes these.
+
+---
+
+## Audit Findings
+
+### 1. Cookie & Storage Encryption (`v10` vs `v20`)
+
+Source check (`chrome/browser/os_crypt/`, `components/os_crypt/async/browser/`):
+- `kEncryptWithIsolatedState` is `ENABLED_BY_DEFAULT` -> `PROTECTION_PATH_VALIDATION_WITH_ISOLATION`.
+- `caller_validation.cc:270-272` rejects unisolated callers (`kIsolationStateInvalid`) trying to decrypt `was_isolated=true` keys.
+- `components/os_crypt/async/browser/dpapi_key_provider.cc` & `os_crypt_win.cc` still maintain `os_crypt.encrypted_key` (`v10`, plain user DPAPI) for legacy compatibility (tracked in Tier 1.4c).
+
+Live profile check on `10.63.1.176`:
+- `Web Data`: `v10_hits=0`, `v20_hits=3` (`163,840` bytes).
+- `Login Data`: `v10_hits=0`, `v20_hits=0` (`40,960` bytes; empty).
+- `Local State`: contains `app_bound_encrypted_key` (`APPB`, `554` bytes) and legacy `encrypted_key` (`v10`).
+- `Network\Cookies`: locked exclusively while Pearmium was running; re-run offline scan when browser closes to confirm `v10_hits=0`.
+- `Local Storage\leveldb` (`9` files, `349,701` bytes) and `IndexedDB` (`57` files, `34,095,807` bytes): plaintext on disk (tracked in Tier 1.2 / Tier 2).
+- `Sessions\` (`6` files, `221 KB`+ plaintext) existed alongside `Sessions_Encrypted\` (`6` files) because default stage was `write_both_read_only_clear` (fixed by Tier 1.1).
+
+### 2. Windows Child-Spawn `GetUnisolatedAccessToken()` Audit
+
+Because `CHROMIUM://ISOLATION` is `/*inherit=*/true` (required so `crashpad-handler`'s `FallbackCrashHandlerLauncher::Initialize` self-`OpenProcess` and unsandboxed `NetworkService` work with locked `DefaultDacl`), every external helper launched directly from `isolated-browser` should drop the claim via `chrome::GetUnisolatedAccessToken()` or delegate to Explorer COM:
+
+| Location | Mechanism | Drops `CHROMIUM://ISOLATION`? | Risk / Action |
+|---|---|---|---|
+| `chrome/browser/browser_switcher/alternative_browser_driver_win.cc:283,291` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Safe. |
+| `chrome/browser/extensions/api/messaging/launch_context_win.cc:132,146,165,174` | `base::LaunchProcess` | **Yes** (`GetUnisolatedAccessToken()`) | Safe. |
+| `chrome/browser/platform_util_win.cc:75` | `SHOpenFolderAndSelectItems` | Delegates to Explorer (COM) | Safe on primary path. |
+| `chrome/browser/platform_util_win.cc:81` | `ShellExecute("open", dir)` | **No** (fallback if `ERROR_FILE_NOT_FOUND`) | Low (folder open); move to Tier 1.4d. |
+| `chrome/browser/platform_util_win.cc:114` | `ShellExecuteA("open", escaped_url)` | **No** (external protocol handlers) | **High** — arbitrary registered handler inherits claim; fix in Tier 1.4d. |
+| `chrome/browser/platform_util_win.cc:142` | `SHOpenWithDialog(OAIF_EXEC)` | **No** (executes chosen program) | **High** — user-selected executable inherits claim; fix in Tier 1.4d. |
+| `chrome/browser/platform_util_win.cc:176,180` | `ui::win::OpenFileViaShell` / `OpenFolderViaShell` | **No** (needs verification inside `ui/base/win/shell.cc`) | **High** — downloaded files opened directly; fix in Tier 1.4d. |
+| `chrome/browser/ui/webui/settings/settings_utils_win.cc:101` | `ShellExecute("open", rundll32)` | **No** | Medium (fixed system binary); fix in Tier 1.4d. |
+| `chrome/browser/printing/printer_manager_dialog_win.cc:31` | `ShellExecute("open", rundll32)` | **No** | Medium (fixed system binary); fix in Tier 1.4d. |
+| `chrome/browser/accessibility/caption_settings_dialog_win.cc:18` | `ShellExecute("open", ms-settings:...)` | **No** | Low (UWP protocol); verify in Tier 1.4d. |
+| `chrome/browser/chrome_browser_main_win.cc:930,978` | `ShellExecute(appwiz.cpl)` / `ShellExecuteEx(setup_exe)` | **No** | Low (admin/installer path); fix in Tier 1.4d. |
+| `chrome/browser/component_updater/install_product_component_win.cc:50` | `base::LaunchProcess` | **No** | Low (updater-only); verify in Tier 1.4d. |
+| `chrome/browser/platform_experience/installer/installer_win.cc:99` | `base::LaunchProcess` | **No** | Low (installer-only); verify in Tier 1.4d. |
+| `chrome/browser/first_run/first_run_internal_win.cc:62` | `base::LaunchProcess(setup_path)` | **No** | Low (first-run only); verify in Tier 1.4d. |
+| `chrome/browser/first_run/upgrade_util_win.cc:465,502` | `base::LaunchProcess(chrome.exe / rename)` | **No** | Safe if launching Pearmium itself; review `rename_cmd`. |

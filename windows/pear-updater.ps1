@@ -401,7 +401,8 @@ function Pear-EnsurePolicies {
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProcessIsolationEnabled')) -and
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BlockExternalExtensions')) -and
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'BrowserLegacyExtensionPointsBlocked')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings'))
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxyMode'))
     } finally {
       $hklm.Close()
     }

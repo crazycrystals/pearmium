@@ -1,0 +1,37 @@
+Pearmium: Disable unused RunRecoveryCRXElevated COM method.
+
+OURS. Applied AFTER Trivalent's patches (and pearmium-win-isolated-browser.patch).
+Pearmium does not use Google Recovery CRX, so stubbing this SYSTEM
+elevation_service entrypoint to E_NOTIMPL removes unnecessary attack surface.
+
+diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -378,18 +378,17 @@
+ 
+ }  // namespace
+ 
+-HRESULT Elevator::RunRecoveryCRXElevated(const wchar_t* crx_path,
++HRESULT Elevator::RunRecoveryCRXElevated(const wchar_t* /*crx_path*/,
+                                          const wchar_t* /*browser_appid*/,
+-                                         const wchar_t* browser_version,
+-                                         const wchar_t* session_id,
+-                                         DWORD caller_proc_id,
++                                         const wchar_t* /*browser_version*/,
++                                         const wchar_t* /*session_id*/,
++                                         DWORD /*caller_proc_id*/,
+                                          ULONG_PTR* proc_handle) {
+-  base::win::ScopedHandle scoped_proc_handle;
+-  HRESULT hr =
+-      RunChromeRecoveryCRX(base::FilePath(crx_path), browser_version,
+-                           session_id, caller_proc_id, &scoped_proc_handle);
+-  *proc_handle = base::win::HandleToUint32(scoped_proc_handle.Take());
+-  return hr;
++  // Pearmium does not ship Google Recovery CRX; disable unused SYSTEM surface.
++  if (proc_handle) {
++    *proc_handle = 0;
++  }
++  return E_NOTIMPL;
+ }
+ 
+ HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
