@@ -120,6 +120,23 @@ if [ "$PEAR_ENT_N" -ne 3 ]; then
   echo "  WARNING: upstream may have renamed or added one - check chrome/app/"
 fi
 
+echo "=== [4b/8] apply Pearmium app icon (override Assets.car / CFBundleIconName) ==="
+if [ -f "$PEAR_ROOT/assets/pearmium.icns" ]; then
+  cp -f "$PEAR_ROOT/assets/pearmium.icns" "$PEAR_APP/Contents/Resources/app.icns"
+  rm -f "$PEAR_APP/Contents/Resources/Assets.car"
+  python3 - "$PEAR_APP/Contents/Info.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    pl = plistlib.load(f)
+pl.pop("CFBundleIconName", None)
+pl["CFBundleIconFile"] = "app.icns"
+with open(p, "wb") as f:
+    plistlib.dump(pl, f, sort_keys=False)
+PY
+  echo "  replaced app.icns and cleared CFBundleIconName/Assets.car"
+fi
+
 echo "=== [5/8] sign the bundle (on Linux, with rcodesign) ==="
 PEAR_MAC_CPU="$PEAR_MAC_CPU" PEAR_OUT="$PEAR_OUT" PEAR_DIST="$PEAR_DIST" PEAR_ENT="$PEAR_DIST/entitlements" \
   bash "$PEAR_ROOT/15-sign-bundle.sh" || { echo "PACKAGING FAILED: signing failed"; exit 1; }

@@ -314,6 +314,41 @@ if [ -f "$_pear_urls" ]; then
   if [ "$_pear_left" != 0 ]; then pear_fail=$((pear_fail + 1)); pear_failed_list="$pear_failed_list help-urls"; fi
 fi
 
+# --- 6. Pearmium logo assets (Windows .ico/tiles, product_logo_*.png, macOS .icns/xcassets) ---
+_pear_assets="$PEAR_ROOT/assets"
+if [ -f "$_pear_assets/pearmium.ico" ] && [ -f "$_pear_assets/pearmium.icns" ]; then
+  for _ico in chromium.ico app_list.ico isolated.ico omnibox_everywhere.ico; do
+    [ -d chrome/app/theme/chromium/win ] && cp -f "$_pear_assets/pearmium.ico" "chrome/app/theme/chromium/win/$_ico"
+  done
+  [ -d chrome/app/theme/chromium/win/tiles ] && {
+    cp -f "$_pear_assets/pearmium-600.png" chrome/app/theme/chromium/win/tiles/Logo.png
+    cp -f "$_pear_assets/pearmium-176.png" chrome/app/theme/chromium/win/tiles/SmallLogo.png
+  }
+  for _sz in 16 24 48 64 128 256; do
+    [ -f "$_pear_assets/pearmium-${_sz}.png" ] && cp -f "$_pear_assets/pearmium-${_sz}.png" "chrome/app/theme/chromium/product_logo_${_sz}.png"
+  done
+  [ -d chrome/app/theme/default_100_percent/chromium ] && {
+    cp -f "$_pear_assets/pearmium-16.png" chrome/app/theme/default_100_percent/chromium/product_logo_16.png
+    cp -f "$_pear_assets/pearmium-32.png" chrome/app/theme/default_100_percent/chromium/product_logo_32.png
+  }
+  [ -d chrome/app/theme/default_200_percent/chromium ] && {
+    cp -f "$_pear_assets/pearmium-32.png" chrome/app/theme/default_200_percent/chromium/product_logo_16.png
+    cp -f "$_pear_assets/pearmium-64.png" chrome/app/theme/default_200_percent/chromium/product_logo_32.png
+  }
+  if [ -d chrome/app/theme/chromium/mac ]; then
+    cp -f "$_pear_assets/pearmium.icns" chrome/app/theme/chromium/mac/app.icns
+    for _sz in 16 32 64 128 256 512 1024; do
+      [ -d chrome/app/theme/chromium/mac/Assets.xcassets/AppIcon.appiconset ] && \
+        cp -f "$_pear_assets/pearmium-${_sz}.png" "chrome/app/theme/chromium/mac/Assets.xcassets/AppIcon.appiconset/appicon_${_sz}.png"
+    done
+    [ -d chrome/app/theme/chromium/mac/Assets.xcassets/Icon.iconset ] && {
+      cp -f "$_pear_assets/pearmium-256.png" chrome/app/theme/chromium/mac/Assets.xcassets/Icon.iconset/icon_256x256.png
+      cp -f "$_pear_assets/pearmium-512.png" chrome/app/theme/chromium/mac/Assets.xcassets/Icon.iconset/icon_256x256@2x.png
+    }
+  fi
+  echo "  logo assets applied from $_pear_assets"
+fi
+
 echo
 echo "############ SUMMARY ############"
 echo "clean: $pear_ok   already-applied: $pear_skip   excluded: $pear_excl   problematic: $pear_fail"

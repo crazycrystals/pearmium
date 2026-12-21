@@ -8,7 +8,11 @@ PEAR_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PEAR_OUT="${1:?usage: build.sh <output-dir> [identity]}"
 PEAR_ID="${2:-}"
 PEAR_APP="$PEAR_OUT/Pearmium Updater.app"
-PEAR_ICON="${PEAR_ICON:-/Applications/Pearmium.app/Contents/Resources/app.icns}"
+if [ -f "$PEAR_HERE/../assets/pearmium.icns" ]; then
+  PEAR_ICON="${PEAR_ICON:-$PEAR_HERE/../assets/pearmium.icns}"
+else
+  PEAR_ICON="${PEAR_ICON:-/Applications/Pearmium.app/Contents/Resources/app.icns}"
+fi
 
 command -v xcrun > /dev/null || { echo "build.sh: xcrun not found - install Xcode" >&2; exit 1; }
 

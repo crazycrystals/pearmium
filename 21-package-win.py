@@ -131,6 +131,11 @@ def build_setup(work, key_path, crt_path, der_b64, baseurl):
     sysroot = json.load(open(os.path.join(PEAR_SRC, "build", "win_toolchain.json")))["path"]
     shutil.rmtree(work, ignore_errors=True)
     shutil.copytree(os.path.join(PEAR_WINDOWS, "setup"), work)
+    pear_ico = os.path.join(PEAR_ROOT, "assets", "pearmium.ico")
+    if os.path.isfile(pear_ico):
+        shutil.copyfile(pear_ico, os.path.join(work, "pearmium.ico"))
+    else:
+        raise SystemExit("FATAL: missing %s" % pear_ico)
     script = render_ps1(os.path.join(PEAR_WINDOWS, "bootstrap.ps1"), der_b64, baseurl)
     enc = base64.b64encode(script.encode("utf-16-le")).decode()
     # CreateProcess caps the command line at 32767 characters.

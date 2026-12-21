@@ -51,7 +51,13 @@ function Pear-Register {
   if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force | Out-Null }
   Set-ItemProperty -LiteralPath $k -Name DisplayName -Value 'Pearmium Updater'
   $icon = Join-Path $env:LOCALAPPDATA 'Pearmium\updater-icon.png'
-  if (-not (Test-Path -LiteralPath $icon) -and (Test-Path -LiteralPath $PEAR_EXE)) {
+  $needIcon = -not (Test-Path -LiteralPath $icon)
+  if (-not $needIcon -and (Test-Path -LiteralPath $PEAR_EXE)) {
+    try {
+      $needIcon = (Get-Item -LiteralPath $PEAR_EXE).LastWriteTimeUtc -gt (Get-Item -LiteralPath $icon).LastWriteTimeUtc
+    } catch { }
+  }
+  if ($needIcon -and (Test-Path -LiteralPath $PEAR_EXE)) {
     try {
       Add-Type -AssemblyName System.Drawing
       New-Item -ItemType Directory -Path (Split-Path $icon) -Force | Out-Null
