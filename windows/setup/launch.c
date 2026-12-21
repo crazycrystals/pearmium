@@ -37,7 +37,7 @@ static int is_trusted_updater_dir(const wchar_t* dir) {
     return 0;
   }
   wchar_t expected[MAX_PATH];
-  int n = swprintf_s(expected, MAX_PATH, L"%ls\Pearmium\Updater", pf);
+  int n = swprintf_s(expected, MAX_PATH, L"%ls\\Pearmium\\Updater", pf);
   if (n <= 0 || _wcsicmp(dir, expected) != 0)
     return 0;
   DWORD attrs = GetFileAttributesW(dir);
