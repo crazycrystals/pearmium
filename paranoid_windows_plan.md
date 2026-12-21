@@ -49,10 +49,10 @@ On Windows NT, **same user = same security principal**. Anything stored in `%LOC
 - [ ] **1.2 Encrypt `Local Storage` + `IndexedDB` at rest with `v20` App-Bound key**
   - Wrap LevelDB `Env`/file layer (and IndexedDB backing store) with AES-256-GCM keyed via `os_crypt_async` (`PROTECTION_PATH_VALIDATION_WITH_ISOLATION`).
   - Eliminates plaintext JWT/OAuth/SPA token scraping from `Local Storage\leveldb` and `IndexedDB`.
-- [ ] **1.4c Disable `v10` DPAPI fallback & purge `os_crypt.encrypted_key` from `Local State`**
-  - After confirming all profile rows are `v20`, refuse `v10` encryption/decryption fallback and stop persisting plain user-DPAPI `encrypted_key`.
-- [ ] **1.4d Drop `CHROMIUM://ISOLATION` on external child launches**
-  - Update the missing callers in the child-spawn audit table below (starting with `platform_util_win.cc` `OpenExternalOnWorkerThread`, `ui::win::OpenFileViaShell`, and `OpenFolderViaShell`) to use `chrome::GetUnisolatedAccessToken()` or Explorer COM delegation.
+- [ ] **1.4c Disable `v10` DPAPI fallback & purge `os_crypt.encrypted_key` from `Local State`** *(implemented & built/published `3f3b93e`; pending live cutover verification on `<windows-test-host>`)*
+  - `patches/pearmium-win-disable-v10-dpapi.patch`: when `os_crypt::GetAppBoundEncryptionSupportLevel(local_state) == kSupported`, skips `os_crypt_async::Init()` and `DPAPIKeyProvider` registration and clears `os_crypt.encrypted_key` and `os_crypt.audit_enabled` (keeps DPAPI only when App-Bound is unavailable, e.g., non-default `--user-data-dir`).
+- [ ] **1.4d Drop `CHROMIUM://ISOLATION` on external child launches** *(implemented & built/published `3f3b93e`; pending live cutover verification on `<windows-test-host>`)*
+  - `patches/pearmium-win-unisolated-shell-launch.patch`: adds `ui::win::ShellExecuteViaExplorer()` (`IShellWindows` -> `IShellDispatch2::ShellExecute` via desktop `explorer.exe`), fails closed when `CHROMIUM://ISOLATION` is present, and updates `ui/base/win/shell.cc`, `chrome/browser/platform_util_win.cc`, `settings_utils_win.cc`, `printer_manager_dialog_win.cc`, `caption_settings_dialog_win.cc`, `chrome_browser_main_win.cc`, and the 4 `base::LaunchProcess` sites (`install_product_component_win.cc`, `installer_win.cc`, `first_run_internal_win.cc`, `upgrade_util_win.cc`) to use Explorer COM or `chrome::GetUnisolatedAccessToken()`.
 - [ ] **1.4e Harden unisolated `stub` & test `CIG` / unsigned DLL injection**
   - Investigate enabling `DynamicCode=ON` and `CIG` (paired with WDAC/AppLocker custom-signer rule for self-signed Pearmium DLLs) on `stub` (`chrome.exe` without `--isolated`) and verify unsigned DLL injection is blocked on live processes.
 - [ ] **1.5 Hardware-backed cookie binding (DBSC)**
