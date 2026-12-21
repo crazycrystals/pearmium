@@ -21,15 +21,24 @@ int wmain(void) {
   wchar_t* cmd = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, len * sizeof(wchar_t));
   if (!cmd)
     return 1;
-  swprintf_s(cmd, len, L"\"%ls\" -NoProfile -ExecutionPolicy Bypass -EncodedCommand %ls",
-             ps, kPearScript);
-
-  STARTUPINFOW si = {sizeof(si)};
-  PROCESS_INFORMATION pi;
-  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-    fwprintf(stderr, L"PearmiumSetup: cannot start PowerShell (error %lu)\n", GetLastError());
+  int written = swprintf_s(
+      cmd, len,
+      L"\"%ls\" -NoProfile -ExecutionPolicy Bypass -EncodedCommand %ls",
+      ps, kPearScript);
+  if (written <= 0) {
+    HeapFree(GetProcessHeap(), 0, cmd);
     return 1;
   }
+
+  STARTUPINFOW si = {sizeof(si)};
+  PROCESS_INFORMATION pi = {0};
+  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+    DWORD err = GetLastError();
+    HeapFree(GetProcessHeap(), 0, cmd);
+    fwprintf(stderr, L"PearmiumSetup: cannot start PowerShell (error %lu)\n", err);
+    return 1;
+  }
+  HeapFree(GetProcessHeap(), 0, cmd);
   WaitForSingleObject(pi.hProcess, INFINITE);
   DWORD rc = 1;
   GetExitCodeProcess(pi.hProcess, &rc);
