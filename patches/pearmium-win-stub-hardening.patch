@@ -1,0 +1,33 @@
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -292,6 +292,29 @@
+   }
+   pearmium::SanitizeBrowserCommandLine(command_line);
+ 
++  // Pearmium Tier 1.4e: harden the browser/stub executable before loading
++  // chrome.dll or initializing COM. Keep AllowThreadOptOut=0 strictly on the
++  // unisolated stub so isolated-browser stays compatible with its own policy.
++  if (process_type.empty()) {
++    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY epd = {};
++    epd.DisableExtensionPoints = 1;
++    ::SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &epd,
++                                 sizeof(epd));
++
++    PROCESS_MITIGATION_IMAGE_LOAD_POLICY ilp = {};
++    ilp.NoRemoteImages = 1;
++    ilp.NoLowMandatoryLabelImages = 1;
++    ilp.PreferSystem32Images = 1;
++    ::SetProcessMitigationPolicy(ProcessImageLoadPolicy, &ilp, sizeof(ilp));
++
++    if (!command_line->HasSwitch("isolated")) {
++      PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dcp = {};
++      dcp.ProhibitDynamicCode = 1;
++      dcp.AllowThreadOptOut = 0;
++      ::SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &dcp, sizeof(dcp));
++    }
++  }
++
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+   // In non-component mode, chrome.exe contains its own base::FeatureList
+   // instance pointer, which remains nullptr. Attempts to access feature state
