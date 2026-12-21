@@ -66,7 +66,7 @@ diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
    // Mitigate the issues caused by loading DLLs on a background thread
    // (http://crbug/973868).
    SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();
-@@ -92,6 +108,90 @@
+@@ -92,6 +108,93 @@
  
  }  // namespace
  
@@ -149,8 +149,11 @@ diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
 +  base::win::ScopedVariant verb_var(verb.c_str());
 +  base::win::ScopedVariant show_var(show_cmd);
 +
++#pragma push_macro("ShellExecute")
++#undef ShellExecute
 +  hr = shell_dispatch->ShellExecute(file_bstr.Get(), args_var, dir_var,
 +                                    verb_var, show_var);
++#pragma pop_macro("ShellExecute")
 +  return SUCCEEDED(hr);
 +}
 +
