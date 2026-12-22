@@ -1,0 +1,603 @@
+Pearmium Tier 2: UX parity and Tier 1 -> Tier 2 profile migration.
+
+OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
+- Grant local COM execute permission to HKLM\SOFTWARE\Pearmium\DedicatedIdentitySid
+  in Service::InitializeComSecurity() (LOGON32_LOGON_BATCH lacks S-1-5-4),
+  restoring v20 App-Bound Encryption and Tier 1.2 LevelDB encryption under Tier 2.
+- Sync caller HKCU Themes\Personalize values to PearmiumBrowser's hive on launch.
+- Detect caller default browser (UserChoiceLatest\ProgId / UserChoice\ProgId)
+  in elevation_service and honor PEARMIUM_TIER2_CALLER_DEFAULT_BROWSER in
+  ShellUtil::GetChromeDefaultStateFromPath() when CHROMIUM://ISOLATION is set.
+- One-time Tier 1 -> Tier 2 User Data migration inside LocalSystem elevation_service
+  with DPAPI re-wrap of os_crypt.app_bound_encrypted_key.
+- Align Tier 2 window AppUserModelId ("Chromium") and RelaunchIconResource
+  (chrome.exe,0) so taskbar icon is visible and pinned shortcuts group cleanly.
+
+--- a/chrome/windows_services/service_program/service.cc
++++ b/chrome/windows_services/service_program/service.cc
+@@ -25,6 +25,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/win/atl.h"
++#include "base/win/registry.h"
+ #include "base/win/scoped_com_initializer.h"
+ #include "chrome/windows_services/service_program/process_wrl_module.h"
+ #include "chrome/windows_services/service_program/service_delegate.h"
+@@ -389,6 +390,28 @@
+       !dacl.AddAllowedAce(Sids::Admins(), com_rights_execute_local) ||
+       !dacl.AddAllowedAce(Sids::Interactive(), com_rights_execute_local)) {
+     return E_ACCESSDENIED;
++  }
++
++  // Pearmium Tier 2: PearmiumBrowser logs on with LOGON32_LOGON_BATCH, which
++  // lacks S-1-5-4 (INTERACTIVE). Grant COM access to the configured Tier 2 SID
++  // so v20 App-Bound Encryption works without opening COM to other batch users.
++  base::win::RegKey pear_key;
++  DWORD t2_enabled = 0;
++  std::wstring t2_sid_str;
++  if (pear_key.Open(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium",
++                    KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      pear_key.ReadValueDW(L"DedicatedIdentityEnabled", &t2_enabled) ==
++          ERROR_SUCCESS &&
++      t2_enabled == 1 &&
++      pear_key.ReadValue(L"DedicatedIdentitySid", &t2_sid_str) ==
++          ERROR_SUCCESS &&
++      !t2_sid_str.empty()) {
++    PSID raw_sid = nullptr;
++    if (::ConvertStringSidToSidW(t2_sid_str.c_str(), &raw_sid)) {
++      CSid t2_sid(static_cast<SID*>(raw_sid));
++      ::LocalFree(raw_sid);
++      dacl.AddAllowedAce(t2_sid, com_rights_execute_local);
++    }
+   }
+ 
+   CSecurityDesc sd;
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -24,9 +24,13 @@
+ #include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/base64.h"
+ #include "base/base_paths_win.h"
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
+ #include "base/numerics/byte_conversions.h"
+@@ -36,6 +40,7 @@
+ #include "base/rand_util.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/synchronization/lock.h"
+@@ -316,6 +321,7 @@
+   base::win::SecurityDescriptor::SelfRelative process_sd;
+   base::win::SecurityDescriptor::SelfRelative thread_sd;
+   bool is_tier2 = false;
++  bool tier2_caller_is_default_browser = false;
+   std::wstring tier2_user_data_dir;
+   std::wstring tier2_downloads_dir;
+   std::wstring tier2_uploads_dir;
+@@ -588,6 +594,402 @@
+   return true;
+ }
+ 
++void SyncCallerThemeToDedicatedAccount(const std::wstring& caller_sid_str,
++                                       const std::wstring& browser_sid_str) {
++  const std::wstring src_path = base::StrCat(
++      {caller_sid_str,
++       L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"});
++  const std::wstring dst_path = base::StrCat(
++      {browser_sid_str,
++       L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"});
++  base::win::RegKey src_key;
++  if (src_key.Open(HKEY_USERS, src_path.c_str(), KEY_READ) != ERROR_SUCCESS) {
++    return;
++  }
++  base::win::RegKey dst_key;
++  if (dst_key.Create(HKEY_USERS, dst_path.c_str(), KEY_WRITE) !=
++      ERROR_SUCCESS) {
++    return;
++  }
++  for (const wchar_t* name : {L"AppsUseLightTheme", L"SystemUsesLightTheme",
++                              L"ColorPrevalence", L"EnableTransparency"}) {
++    DWORD val = 0;
++    if (src_key.ReadValueDW(name, &val) == ERROR_SUCCESS) {
++      dst_key.WriteValue(name, val);
++    }
++  }
++}
++
++std::wstring ReadCallerUrlAssociationProgId(const std::wstring& caller_sid_str,
++                                             const wchar_t* scheme) {
++  // Windows 11 24H2/25H2 stores the active choice in UserChoiceLatest\ProgId;
++  // fall back to legacy UserChoice.
++  for (const wchar_t* suffix :
++       {L"\\UserChoiceLatest\\ProgId", L"\\UserChoice"}) {
++    const std::wstring subkey = base::StrCat(
++        {caller_sid_str,
++         L"\\Software\\Microsoft\\Windows\\Shell\\Associations\\"
++         L"UrlAssociations\\",
++         scheme, suffix});
++    base::win::RegKey key;
++    std::wstring prog_id;
++    if (key.Open(HKEY_USERS, subkey.c_str(), KEY_READ) == ERROR_SUCCESS &&
++        key.ReadValue(L"ProgId", &prog_id) == ERROR_SUCCESS &&
++        !prog_id.empty()) {
++      return prog_id;
++    }
++  }
++  return std::wstring();
++}
++
++bool IsCallerDefaultBrowser(const std::wstring& caller_sid_str) {
++  for (const wchar_t* scheme : {L"http", L"https"}) {
++    const std::wstring prog_id =
++        ReadCallerUrlAssociationProgId(caller_sid_str, scheme);
++    if (!base::StartsWith(prog_id, L"ChromiumHTM",
++                          base::CompareCase::INSENSITIVE_ASCII)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool ShouldSkipTier1MigrationEntry(const base::FilePath& rel_path) {
++  const std::vector<std::wstring> comps = rel_path.GetComponents();
++  if (comps.empty()) {
++    return true;
++  }
++  const std::wstring& top = comps.front();
++  if (base::EqualsCaseInsensitiveASCII(top, "lockfile") ||
++      base::StartsWith(top, L"Singleton",
++                       base::CompareCase::INSENSITIVE_ASCII) ||
++      base::EqualsCaseInsensitiveASCII(top, "Crashpad") ||
++      base::EqualsCaseInsensitiveASCII(top, "ShaderCache") ||
++      base::EqualsCaseInsensitiveASCII(top, "GPUPersistentCache") ||
++      base::EqualsCaseInsensitiveASCII(top, "component_crx_cache") ||
++      base::EqualsCaseInsensitiveASCII(top, "extensions_crx_cache") ||
++      base::StartsWith(top, L"BrowserMetrics",
++                       base::CompareCase::INSENSITIVE_ASCII)) {
++    return true;
++  }
++  return false;
++}
++
++bool CopyFileImpersonated(HANDLE imp_caller_token,
++                          const base::FilePath& src,
++                          const base::FilePath& dst,
++                          bool* out_sharing_violation) {
++  *out_sharing_violation = false;
++  if (!::ImpersonateLoggedOnUser(imp_caller_token)) {
++    return false;
++  }
++  HANDLE raw_src = ::CreateFileW(
++      src.value().c_str(), GENERIC_READ,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
++      nullptr);
++  const DWORD open_err = ::GetLastError();
++  ::RevertToSelf();
++  if (raw_src == INVALID_HANDLE_VALUE) {
++    if (open_err == ERROR_SHARING_VIOLATION ||
++        open_err == ERROR_LOCK_VIOLATION) {
++      *out_sharing_violation = true;
++    }
++    return false;
++  }
++  base::win::ScopedHandle src_handle(raw_src);
++
++  FILE_ATTRIBUTE_TAG_INFO tag_info = {};
++  if (!::GetFileInformationByHandleEx(src_handle.get(), FileAttributeTagInfo,
++                                      &tag_info, sizeof(tag_info)) ||
++      (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++      (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++    return false;
++  }
++
++  HANDLE raw_dst = ::CreateFileW(
++      dst.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw_dst == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle dst_handle(raw_dst);
++
++  std::vector<uint8_t> buf(64 * 1024);
++  DWORD bytes_read = 0;
++  while (::ReadFile(src_handle.get(), buf.data(),
++                    static_cast<DWORD>(buf.size()), &bytes_read, nullptr)) {
++    if (bytes_read == 0) {
++      return true;
++    }
++    DWORD written = 0;
++    if (!::WriteFile(dst_handle.get(), buf.data(), bytes_read, &written,
++                     nullptr) ||
++        written != bytes_read) {
++      return false;
++    }
++  }
++  return false;
++}
++
++bool CopyTreeWithoutReparsePoints(HANDLE caller_token,
++                                  const base::FilePath& src_root,
++                                  const base::FilePath& dst_root) {
++  HANDLE raw_imp_caller = nullptr;
++  if (!::DuplicateTokenEx(caller_token, TOKEN_IMPERSONATE | TOKEN_QUERY,
++                          nullptr, SecurityImpersonation, TokenImpersonation,
++                          &raw_imp_caller)) {
++    return false;
++  }
++  base::win::ScopedHandle imp_caller(raw_imp_caller);
++
++  // Manual non-recursive walk under caller impersonation so junctions/symlinks
++  // are never traversed and NTFS hardlinks to SYSTEM-only files cannot be read.
++  std::vector<base::FilePath> dir_stack;
++  dir_stack.push_back(src_root);
++  bool had_non_trivial_error = false;
++  while (!dir_stack.empty()) {
++    base::FilePath cur_dir = std::move(dir_stack.back());
++    dir_stack.pop_back();
++
++    std::vector<std::pair<base::FilePath, bool>> entries;
++    if (!::ImpersonateLoggedOnUser(imp_caller.get())) {
++      had_non_trivial_error = true;
++      continue;
++    }
++    const DWORD dir_attrs = ::GetFileAttributesW(cur_dir.value().c_str());
++    if (dir_attrs != INVALID_FILE_ATTRIBUTES &&
++        (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
++        (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
++      base::FileEnumerator dir_enum(cur_dir, /*recursive=*/false,
++                                    base::FileEnumerator::DIRECTORIES |
++                                        base::FileEnumerator::FILES);
++      for (base::FilePath entry = dir_enum.Next(); !entry.empty();
++           entry = dir_enum.Next()) {
++        const DWORD attrs = ::GetFileAttributesW(entry.value().c_str());
++        if (attrs == INVALID_FILE_ATTRIBUTES ||
++            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++          continue;
++        }
++        entries.emplace_back(std::move(entry),
++                             (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
++      }
++    }
++    ::RevertToSelf();
++
++    for (const auto& [src, is_dir] : entries) {
++      base::FilePath rel;
++      if (!src_root.AppendRelativePath(src, &rel) ||
++          ShouldSkipTier1MigrationEntry(rel)) {
++        continue;
++      }
++      const base::FilePath dst = dst_root.Append(rel);
++      if (is_dir) {
++        if (!base::CreateDirectory(dst)) {
++          had_non_trivial_error = true;
++        } else {
++          dir_stack.push_back(src);
++        }
++        continue;
++      }
++      if (!base::CreateDirectory(dst.DirName())) {
++        had_non_trivial_error = true;
++        continue;
++      }
++      bool sharing_violation = false;
++      if (!CopyFileImpersonated(imp_caller.get(), src, dst,
++                                &sharing_violation)) {
++        if (!sharing_violation) {
++          PLOG(WARNING) << "Tier 2 migration: copy failed for " << rel;
++          had_non_trivial_error = true;
++        }
++      }
++    }
++  }
++  return !had_non_trivial_error;
++}
++
++bool RewrapAppBoundKeyForTier2(const base::FilePath& local_state_path,
++                               HANDLE caller_token,
++                               HANDLE browser_token) {
++  std::string json_text;
++  if (!base::ReadFileToString(local_state_path, &json_text)) {
++    return false;
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(json_text, base::JSON_ALLOW_TRAILING_COMMAS);
++  if (!dict) {
++    return false;
++  }
++  const std::string* b64_key =
++      dict->FindStringByDottedPath("os_crypt.app_bound_encrypted_key");
++  if (!b64_key || b64_key->empty()) {
++    return true;  // Nothing to re-wrap.
++  }
++  std::optional<std::vector<uint8_t>> raw_key = base::Base64Decode(*b64_key);
++  static constexpr uint8_t kAppBoundPrefix[] = {'A', 'P', 'P', 'B'};
++  if (!raw_key || raw_key->size() <= sizeof(kAppBoundPrefix) ||
++      !std::equal(std::begin(kAppBoundPrefix), std::end(kAppBoundPrefix),
++                  raw_key->begin())) {
++    return false;
++  }
++
++  // 1. Unprotect outer SYSTEM layer.
++  DATA_BLOB sys_in = {};
++  sys_in.cbData =
++      base::checked_cast<DWORD>(raw_key->size() - sizeof(kAppBoundPrefix));
++  sys_in.pbData = raw_key->data() + sizeof(kAppBoundPrefix);
++  DATA_BLOB user_blob = {};
++  if (!::CryptUnprotectData(&sys_in, nullptr, nullptr, nullptr, nullptr, 0,
++                            &user_blob)) {
++    PLOG(ERROR) << "Tier 2 migration: SYSTEM CryptUnprotectData failed.";
++    return false;
++  }
++  base::win::ScopedLocalAlloc user_blob_freer(user_blob.pbData);
++  absl::Cleanup zero_user_blob = [&user_blob] {
++    if (user_blob.pbData && user_blob.cbData > 0) {
++      ::SecureZeroMemory(user_blob.pbData, user_blob.cbData);
++    }
++  };
++
++  // 2. Unprotect inner caller-user layer.
++  // caller_token only has TOKEN_DUPLICATE | TOKEN_QUERY, so duplicate it with
++  // TOKEN_IMPERSONATE before calling ImpersonateLoggedOnUser.
++  HANDLE raw_imp_caller = nullptr;
++  if (!::DuplicateTokenEx(caller_token, TOKEN_IMPERSONATE | TOKEN_QUERY,
++                         nullptr, SecurityImpersonation, TokenImpersonation,
++                         &raw_imp_caller)) {
++    PLOG(ERROR) << "Tier 2 migration: DuplicateTokenEx(caller) failed.";
++    return false;
++  }
++  base::win::ScopedHandle imp_caller(raw_imp_caller);
++  DATA_BLOB plain_blob = {};
++  if (!::ImpersonateLoggedOnUser(imp_caller.get())) {
++    PLOG(ERROR) << "Tier 2 migration: ImpersonateLoggedOnUser(caller) failed.";
++    return false;
++  }
++  const BOOL dec_ok = ::CryptUnprotectData(&user_blob, nullptr, nullptr,
++                                           nullptr, nullptr, 0, &plain_blob);
++  ::RevertToSelf();
++  if (!dec_ok) {
++    PLOG(ERROR) << "Tier 2 migration: caller CryptUnprotectData failed.";
++    return false;
++  }
++  base::win::ScopedLocalAlloc plain_blob_freer(plain_blob.pbData);
++  absl::Cleanup zero_plain_blob = [&plain_blob] {
++    if (plain_blob.pbData && plain_blob.cbData > 0) {
++      ::SecureZeroMemory(plain_blob.pbData, plain_blob.cbData);
++    }
++  };
++
++  // 3. Re-protect inner layer under PearmiumBrowser.
++  DATA_BLOB browser_blob = {};
++  if (!::ImpersonateLoggedOnUser(browser_token)) {
++    PLOG(ERROR) << "Tier 2 migration: ImpersonateLoggedOnUser(browser) failed.";
++    return false;
++  }
++  const BOOL enc_user_ok = ::CryptProtectData(
++      &plain_blob, L"Pearmium", nullptr, nullptr, nullptr,
++      CRYPTPROTECT_AUDIT, &browser_blob);
++  ::RevertToSelf();
++  if (!enc_user_ok) {
++    PLOG(ERROR) << "Tier 2 migration: browser CryptProtectData failed.";
++    return false;
++  }
++  base::win::ScopedLocalAlloc browser_blob_freer(browser_blob.pbData);
++
++  // 4. Re-protect outer layer under SYSTEM.
++  DATA_BLOB sys_out = {};
++  if (!::CryptProtectData(&browser_blob, L"Pearmium", nullptr, nullptr, nullptr,
++                          CRYPTPROTECT_AUDIT, &sys_out)) {
++    PLOG(ERROR) << "Tier 2 migration: SYSTEM CryptProtectData failed.";
++    return false;
++  }
++  base::win::ScopedLocalAlloc sys_out_freer(sys_out.pbData);
++
++  std::vector<uint8_t> wrapped(sizeof(kAppBoundPrefix) + sys_out.cbData);
++  std::copy(std::begin(kAppBoundPrefix), std::end(kAppBoundPrefix),
++            wrapped.begin());
++  UNSAFE_TODO(::memcpy(wrapped.data() + sizeof(kAppBoundPrefix),
++                       sys_out.pbData, sys_out.cbData));
++  dict->SetByDottedPath("os_crypt.app_bound_encrypted_key",
++                        base::Base64Encode(wrapped));
++  // Clear legacy v10 DPAPI key if any existed.
++  dict->RemoveByDottedPath("os_crypt.encrypted_key");
++  dict->RemoveByDottedPath("os_crypt.audit_enabled");
++
++  std::string out_json;
++  if (!base::JSONWriter::Write(*dict, &out_json)) {
++    return false;
++  }
++  return base::WriteFile(local_state_path, out_json);
++}
++
++bool LocalStateHasAppBoundKey(const base::FilePath& local_state_path) {
++  std::string json_text;
++  if (!base::ReadFileToString(local_state_path, &json_text)) {
++    return false;
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(json_text, base::JSON_ALLOW_TRAILING_COMMAS);
++  if (!dict) {
++    return false;
++  }
++  const std::string* key =
++      dict->FindStringByDottedPath("os_crypt.app_bound_encrypted_key");
++  return key && !key->empty();
++}
++
++void MaybeMigrateTier1Profile(HANDLE caller_token,
++                              HANDLE browser_token,
++                              const base::FilePath& dst_user_data_dir) {
++  const base::FilePath marker =
++      dst_user_data_dir.DirName().Append(L".migrated-from-tier1");
++  if (base::PathExists(marker)) {
++    return;
++  }
++
++  wchar_t profile_buf[MAX_PATH] = {};
++  DWORD profile_len = static_cast<DWORD>(std::size(profile_buf));
++  if (!::GetUserProfileDirectoryW(caller_token, profile_buf, &profile_len)) {
++    return;
++  }
++  const base::FilePath src_user_data_dir =
++      base::FilePath(profile_buf)
++          .Append(L"AppData")
++          .Append(L"Local")
++          .Append(L"Chromium")
++          .Append(L"User Data");
++  const base::FilePath src_local_state =
++      src_user_data_dir.Append(L"Local State");
++  if (!RejectReparsePoint(src_user_data_dir) ||
++      !base::PathExists(src_local_state)) {
++    // Nothing to migrate from Tier 1.
++    base::WriteFile(marker, "none\n");
++    return;
++  }
++
++  const base::FilePath dst_local_state =
++      dst_user_data_dir.Append(L"Local State");
++  if (LocalStateHasAppBoundKey(dst_local_state)) {
++    base::WriteFile(marker, "already-initialized\n");
++    return;
++  }
++
++  if (!CopyTreeWithoutReparsePoints(caller_token, src_user_data_dir,
++                                    dst_user_data_dir)) {
++    LOG(WARNING) << "Tier 2 migration: partial copy from " << src_user_data_dir;
++  }
++  if (!RewrapAppBoundKeyForTier2(dst_local_state, caller_token,
++                                 browser_token)) {
++    LOG(ERROR) << "Tier 2 migration: failed to re-wrap APPB key; will retry.";
++    return;
++  }
++  base::WriteFile(marker, "migrated\n");
++  LOG(INFO) << "Tier 2 migration: migrated profile from " << src_user_data_dir
++            << " to " << dst_user_data_dir;
++}
++
+ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
+     const base::win::AccessToken& impersonation_token) {
+   if (!EnsureTcbPrivilegeEnabled()) {
+@@ -596,6 +998,7 @@
+   }
+ 
+   const bool tier2_enabled = IsDedicatedIdentityEnabled();
++  bool tier2_caller_is_default_browser = false;
+   std::optional<base::win::AccessToken> primary;
+   std::wstring tier2_user_data_dir;
+   std::wstring tier2_downloads_dir;
+@@ -666,6 +1069,10 @@
+                                 &tier2_uploads_dir)) {
+       return base::unexpected(Elevator::kErrorTier2DirectorySetupFailed);
+     }
++    SyncCallerThemeToDedicatedAccount(*caller_sid_str, *browser_sid_str);
++    tier2_caller_is_default_browser = IsCallerDefaultBrowser(*caller_sid_str);
++    MaybeMigrateTier1Profile(impersonation_token.get(), primary->get(),
++                             base::FilePath(tier2_user_data_dir));
+   } else {
+     primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
+     if (!primary) {
+@@ -743,6 +1150,7 @@
+       .process_sd = std::move(*process_sd),
+       .thread_sd = std::move(*thread_sd),
+       .is_tier2 = tier2_enabled,
++      .tier2_caller_is_default_browser = tier2_caller_is_default_browser,
+       .tier2_user_data_dir = std::move(tier2_user_data_dir),
+       .tier2_downloads_dir = std::move(tier2_downloads_dir),
+       .tier2_uploads_dir = std::move(tier2_uploads_dir),
+@@ -1099,6 +1507,9 @@
+                            iso_ctx->tier2_downloads_dir);
+     extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
+                            iso_ctx->tier2_uploads_dir);
++    extra_env.emplace_back(
++        L"PEARMIUM_TIER2_CALLER_DEFAULT_BROWSER",
++        iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
+     startup_information.startup_info()->lpDesktop = tier2_desktop_name;
+   }
+ #endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
+--- a/chrome/installer/util/shell_util.cc
++++ b/chrome/installer/util/shell_util.cc
+@@ -42,6 +42,7 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/synchronization/atomic_flag.h"
+ #include "base/values.h"
++#include "base/win/access_token.h"
+ #include "base/win/default_apps_util.h"
+ #include "base/win/registry.h"
+ #include "base/win/scoped_co_mem.h"
+@@ -1848,6 +1849,22 @@
+ 
+ ShellUtil::DefaultState ShellUtil::GetChromeDefaultStateFromPath(
+     const base::FilePath& chrome_exe) {
++  // Pearmium Tier 2: under dedicated identity, the browser process cannot read
++  // the interactive user's HKCU UserChoice/UserChoiceLatest keys. Trust the
++  // value stamped by LocalSystem elevation_service when isolated.
++  wchar_t caller_default[8] = {};
++  if (::GetEnvironmentVariableW(L"PEARMIUM_TIER2_CALLER_DEFAULT_BROWSER",
++                                caller_default,
++                                static_cast<DWORD>(std::size(caller_default))) ==
++          1 &&
++      caller_default[0] == L'1') {
++    std::optional<base::win::AccessToken> token =
++        base::win::AccessToken::FromCurrentProcess();
++    if (token &&
++        token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++      return IS_DEFAULT;
++    }
++  }
+   // When we check for default browser we don't necessarily want to count file
+   // type handlers and icons as having changed the default browser status,
+   // since the user may have changed their shell settings to cause HTML files
+--- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
++++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+@@ -6,8 +6,11 @@
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/path_service.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/win/access_token.h"
+ #include "base/win/windows_version.h"
++#include "chrome/install_static/install_util.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -86,6 +89,29 @@
+     }
+   }
+ 
++  // Pearmium Tier 2: Explorer runs as the interactive user and cannot read
++  // profile icons inside C:\ProgramData\Pearmium\Profiles\<sid>\. Also align
++  // the window AppUserModelId with Pearmium.lnk ("Chromium") so pinned taskbar
++  // shortcuts group with the running isolated window and display chrome.exe,0.
++  if ((browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
++       browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP) &&
++      install_static::HasEnvironmentVariable("PEARMIUM_TIER2_USER_DATA")) {
++    std::optional<base::win::AccessToken> token =
++        base::win::AccessToken::FromCurrentProcess();
++    if (token &&
++        token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++      base::FilePath exe_path;
++      if (base::PathService::Get(base::FILE_EXE, &exe_path)) {
++        const std::wstring base_app_id = install_static::GetBaseAppId();
++        const std::wstring relaunch_cmd =
++            base::CommandLine(exe_path).GetCommandLineString();
++        ui::win::SetAppDetailsForWindow(base_app_id, exe_path, 0, relaunch_cmd,
++                                        L"Pearmium", hwnd_);
++        return;
++      }
++    }
++  }
++
+   ProfileManager* const profile_manager = g_browser_process->profile_manager();
+   ProfileShortcutManager* const shortcut_manager =
+       profile_manager ? profile_manager->profile_shortcut_manager() : nullptr;

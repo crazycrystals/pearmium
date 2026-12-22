@@ -129,7 +129,7 @@ diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_star
 new file mode 100644
 --- /dev/null
 +++ b/chrome/app/pearmium_startup_hardening.cc
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,319 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -294,9 +294,17 @@ new file mode 100644
 +      return false;
 +    }
 +    const auto* header = static_cast<const PACE_HEADER>(ace_ptr);
-+    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
++    if (header->AceType == ACCESS_DENIED_ACE_TYPE ||
++        header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE) {
 +      continue;
 +    }
++    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE &&
++        header->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
++      // Fail closed on unexpected/object allow ACE types.
++      return false;
++    }
++    // ACCESS_ALLOWED_ACE and ACCESS_ALLOWED_CALLBACK_ACE share Header, Mask,
++    // and SidStart layout.
 +    const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace_ptr);
 +    if ((allowed->Mask & kWriteMask) == 0) {
 +      continue;

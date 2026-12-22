@@ -58,6 +58,8 @@ int WINAPI wWinMain(HINSTANCE hInstance,
   (void)pCmdLine;
   (void)nCmdShow;
 
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (!argv || argc != 2) {

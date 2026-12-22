@@ -74,7 +74,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +134,522 @@
+@@ -128,6 +134,569 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -184,20 +184,41 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  return true;
 +}
 +
++void PearCleanseBytes(uint8_t* ptr, size_t len) {
++  volatile uint8_t* p = ptr;
++  while (len--) {
++    *p++ = 0;
++  }
++}
++
++bool PearIsAllZero(const uint8_t* ptr, size_t len) {
++  uint8_t acc = 0;
++  for (size_t i = 0; i < len; ++i) {
++    acc |= ptr[i];
++  }
++  return acc == 0;
++}
++
 +bool PearSealBlock(const uint8_t key[kPearKeySize],
++                   const uint8_t file_id[16],
 +                   uint64_t block_idx,
 +                   base::span<const uint8_t> plaintext,
 +                   std::vector<uint8_t>* out) {
 +  uint8_t nonce[kPearNonceSize] = {};
 +  base::RandBytes(base::span(nonce));
-+  uint8_t aad[16] = {};
++  uint8_t aad[32] = {};
 +  memcpy(aad, kPearBlkMagic, 8);
 +  WriteLe64(aad + 8, block_idx);
++  size_t aad_len = 16;
++  if (!PearIsAllZero(file_id, 16)) {
++    memcpy(aad + 16, file_id, 16);
++    aad_len = 32;
++  }
 +
 +  crypto::Aead aead(crypto::Aead::AES_256_GCM,
 +                    base::span<const uint8_t>(key, kPearKeySize));
 +  std::vector<uint8_t> ct =
-+      aead.Seal(plaintext, base::span(nonce), base::span(aad));
++      aead.Seal(plaintext, base::span(nonce), base::span(aad).first(aad_len));
 +  if (ct.size() != plaintext.size() + kPearTagSize) {
 +    return false;
 +  }
@@ -208,21 +229,27 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +}
 +
 +bool PearOpenBlock(const uint8_t key[kPearKeySize],
++                   const uint8_t file_id[16],
 +                   uint64_t block_idx,
 +                   base::span<const uint8_t> enc,
 +                   std::vector<uint8_t>* out) {
 +  if (enc.size() <= kPearNonceSize + kPearTagSize) {
 +    return false;
 +  }
-+  uint8_t aad[16] = {};
++  uint8_t aad[32] = {};
 +  memcpy(aad, kPearBlkMagic, 8);
 +  WriteLe64(aad + 8, block_idx);
++  size_t aad_len = 16;
++  if (!PearIsAllZero(file_id, 16)) {
++    memcpy(aad + 16, file_id, 16);
++    aad_len = 32;
++  }
 +
 +  crypto::Aead aead(crypto::Aead::AES_256_GCM,
 +                    base::span<const uint8_t>(key, kPearKeySize));
 +  std::optional<std::vector<uint8_t>> plain =
 +      aead.Open(enc.subspan(kPearNonceSize), enc.first(kPearNonceSize),
-+                base::span(aad));
++                base::span(aad).first(aad_len));
 +  if (!plain) {
 +    return false;
 +  }
@@ -237,9 +264,16 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +                                 const uint8_t key[kPearKeySize])
 +      : filepath_(std::move(file_path)), file_(std::move(file)) {
 +    memcpy(key_, key, kPearKeySize);
++    uint8_t hdr[kPearBlkHeaderSize] = {};
++    std::optional<size_t> n = file_.Read(0, base::span(hdr));
++    if (n && *n == kPearBlkHeaderSize) {
++      memcpy(file_id_, hdr + 8, 16);
++    }
 +  }
 +
-+  ~EncryptedBlockRandomAccessFile() override = default;
++  ~EncryptedBlockRandomAccessFile() override {
++    PearCleanseBytes(key_, kPearKeySize);
++  }
 +
 +  Status Read(uint64_t offset,
 +              size_t n,
@@ -285,7 +319,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +        return MakeIOError(filepath_.AsUTF8Unsafe(), "Encrypted read failed",
 +                           kRandomAccessFileRead);
 +      }
-+      if (!PearOpenBlock(key_, block_idx, base::span(enc_buf).first(read_len),
++      if (!PearOpenBlock(key_, file_id_, block_idx, base::span(enc_buf).first(read_len),
 +                         &plain_buf)) {
 +        return Status::Corruption(filepath_.AsUTF8Unsafe(),
 +                                  "LevelDB block GCM auth failed");
@@ -307,6 +341,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  mutable base::Lock mu_;
 +  mutable base::File file_ GUARDED_BY(mu_);
 +  uint8_t key_[kPearKeySize];
++  uint8_t file_id_[16] = {};
 +};
 +
 +class EncryptedBlockWritableFile : public leveldb::WritableFile {
@@ -316,13 +351,20 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +                             const uint8_t key[kPearKeySize])
 +      : filename_(fname), file_(std::move(f)) {
 +    memcpy(key_, key, kPearKeySize);
++    base::RandBytes(base::span(file_id_));
++    if (PearIsAllZero(file_id_, 16)) {
++      file_id_[0] = 1;
++    }
 +    uint8_t header[kPearBlkHeaderSize] = {};
 +    memcpy(header, kPearBlkMagic, 8);
++    memcpy(header + 8, file_id_, 16);
 +    header_ok_ = file_.Write(0, base::span(header)) ==
 +                 static_cast<int>(kPearBlkHeaderSize);
 +  }
 +
-+  ~EncryptedBlockWritableFile() override = default;
++  ~EncryptedBlockWritableFile() override {
++    PearCleanseBytes(key_, kPearKeySize);
++  }
 +
 +  Status Append(const Slice& data) override {
 +    if (!header_ok_ || !file_.IsValid()) {
@@ -378,7 +420,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 + private:
 +  Status WriteCurrentBlock(bool advance) {
 +    std::vector<uint8_t> enc;
-+    if (!PearSealBlock(key_, block_idx_, base::span(buf_), &enc)) {
++    if (!PearSealBlock(key_, file_id_, block_idx_, base::span(buf_), &enc)) {
 +      return MakeIOError(filename_, "Block encryption failed",
 +                         kWritableFileAppend);
 +    }
@@ -398,6 +440,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  std::string filename_;
 +  base::File file_;
 +  uint8_t key_[kPearKeySize];
++  uint8_t file_id_[16] = {};
 +  bool header_ok_ = false;
 +  uint64_t block_idx_ = 0;
 +  std::vector<uint8_t> buf_;
@@ -419,7 +462,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    }
 +  }
 +
-+  ~EncryptedSeqWritableFile() override = default;
++  ~EncryptedSeqWritableFile() override {
++    PearCleanseBytes(key_, kPearKeySize);
++  }
 +
 +  Status Append(const Slice& data) override {
 +    if (!header_ok_ || !file_.IsValid()) {
@@ -496,7 +541,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    file_.Seek(base::File::FROM_BEGIN, kPearSeqHeaderSize);
 +  }
 +
-+  ~EncryptedSeqSequentialFile() override = default;
++  ~EncryptedSeqSequentialFile() override {
++    PearCleanseBytes(key_, kPearKeySize);
++  }
 +
 +  Status Read(size_t n, Slice* result, char* scratch) override {
 +    size_t copied = 0;
@@ -597,7 +644,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  class ChromiumSequentialFile : public leveldb::SequentialFile {
   public:
    ChromiumSequentialFile(const std::string& fname, base::File f)
-@@ -494,6 +1016,9 @@
+@@ -494,6 +1063,9 @@
    // is that databases opens take longer as the open is blocked on compaction.
    reuse_logs = !base::SysInfo::IsLowEndDeviceOrPartialLowEndModeEnabled();
  #endif
@@ -607,7 +654,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    // By default use a single shared block cache to conserve memory. The owner of
    // this object can create their own, or set to NULL to have leveldb create a
    // new db-specific block cache.
-@@ -662,6 +1187,19 @@
+@@ -662,6 +1234,19 @@
    return patterns[code - 1];
  }
  
@@ -627,7 +674,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  bool IndicatesDiskFull(const leveldb::Status& status) {
    if (status.ok())
      return false;
-@@ -861,7 +1399,19 @@
+@@ -861,7 +1446,19 @@
      *size = 0;
      s = MakeIOError(fname, "Could not determine file size.", kGetFileSize);
    } else {
@@ -648,7 +695,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return s;
  }
-@@ -960,6 +1510,20 @@
+@@ -960,6 +1557,20 @@
                         path, base::File::FLAG_OPEN | base::File::FLAG_READ),
                     MakeIOError, fname, "Unable to create sequential file",
                     kNewSequentialFile);
@@ -669,7 +716,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumSequentialFile(fname, std::move(open_result));
    return Status::OK();
  }
-@@ -975,6 +1539,16 @@
+@@ -975,6 +1586,16 @@
                       return MakeIOError(fname, FileErrorString(error),
                                          kNewRandomAccessFile, error);
                     });
@@ -686,7 +733,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1570,17 @@
+@@ -996,6 +1617,17 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
@@ -704,7 +751,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1590,28 @@
+@@ -1005,6 +1637,28 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
@@ -914,7 +961,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
  #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
    os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
-@@ -1727,6 +1734,46 @@
+@@ -1727,6 +1734,50 @@
           scoped_refptr<os_crypt_async::Encryptor> encryptor) {
          base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
                                  base::TimeTicks::Now() - start_time);
@@ -934,8 +981,12 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +                key.assign(plain->begin(), plain->end());
 +              }
 +            }
-+          }
-+          if (key.size() != 32) {
++            if (key.size() != 32) {
++              // Never overwrite an existing encrypted key on transient decrypt
++              // failure, which would permanently brick existing LevelDB stores.
++              LOG(ERROR) << "Pearmium: failed to decrypt existing pearmium.leveldb_key";
++            }
++          } else {
 +            key.resize(32);
 +            base::RandBytes(base::span(key));
 +            if (auto enc = encryptor->EncryptString(

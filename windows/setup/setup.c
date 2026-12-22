@@ -11,11 +11,16 @@
 #include "bootstrap_encoded.h"  // kPearScript: generated, base64 of UTF-16LE
 
 int wmain(void) {
-  wchar_t ps[MAX_PATH];
-  UINT n = GetSystemDirectoryW(ps, MAX_PATH);
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+  wchar_t sys_dir[MAX_PATH];
+  UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
   if (n == 0 || n > MAX_PATH - 64)
     return 1;
-  wcscat_s(ps, MAX_PATH, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+  wchar_t ps[MAX_PATH];
+  if (swprintf_s(ps, MAX_PATH, L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe",
+                 sys_dir) <= 0)
+    return 1;
 
   size_t len = wcslen(ps) + wcslen(kPearScript) + 96;
   wchar_t* cmd = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, len * sizeof(wchar_t));
@@ -32,7 +37,7 @@ int wmain(void) {
 
   STARTUPINFOW si = {sizeof(si)};
   PROCESS_INFORMATION pi = {0};
-  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, sys_dir, &si, &pi)) {
     DWORD err = GetLastError();
     HeapFree(GetProcessHeap(), 0, cmd);
     fwprintf(stderr, L"PearmiumSetup: cannot start PowerShell (error %lu)\n", err);

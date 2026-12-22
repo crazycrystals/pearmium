@@ -1,0 +1,728 @@
+Pearmium Tier 2: PWA icon/shortcut broker and dedicated taskbar AUMIDs.
+
+OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
+- Provisions read-only-to-user C:\ProgramData\Pearmium\Dropbox\<sid>\AppIcons\
+  (writable by PearmiumBrowser) and injects PEARMIUM_TIER2_APP_ICONS.
+- Adds SyncUserPwaShortcuts() in elevation_service to repair existing user PWA
+  shortcuts (Desktop, Start Menu, Taskbar) and materialize brokered shortcut
+  descriptors (*.json) written by PearmiumBrowser when installing new PWAs.
+- Switches Tier 2 browser windows to AUMID "Pearmium.Browser" (with chrome.exe,0)
+  so taskbar icons never collide with ChromiumHTM or stale Chromium icon cache,
+  and PWA windows to "Pearmium.App.<id>" with exported AppIcons\<id>.ico.
+
+--- a/chrome/elevation_service/BUILD.gn
++++ b/chrome/elevation_service/BUILD.gn
+@@ -82,7 +82,9 @@
+   libs = [
+     "advapi32.lib",
+     "crypt32.lib",
++    "ole32.lib",
+     "rpcrt4.lib",
++    "shell32.lib",
+     "user32.lib",
+     "userenv.lib",
+   ]
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -8,9 +8,13 @@
+ #include <dpapi.h>
+ #include <ntsecapi.h>
+ #include <oleauto.h>
++#include <propsys.h>
+ #include <sddl.h>
++#include <shlobj.h>
++#include <shobjidl.h>
+ #include <stdint.h>
+ #include <userenv.h>
++#include <wrl/client.h>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -301,13 +301,24 @@
+ BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
+                                  std::wstring_view cond_expr,
+                                  DWORD uncond_user_access,
+                                  DWORD admin_access,
+-                                 DWORD cond_user_access) {
++                                 DWORD cond_user_access,
++                                 const base::win::Sid* extra_query_sid = nullptr) {
+   std::optional<base::win::AccessControlList> dacl = BuildIsolationDacl(
+       user_sid, cond_expr, uncond_user_access, admin_access, cond_user_access);
+   if (!dacl) {
+     return std::nullopt;
+   }
++  if (extra_query_sid) {
++    // Allow interactive user's explorer.exe to query the process image path
++    // for taskbar grouping and pinning, with zero VM/handle/terminate rights.
++    if (!dacl->SetEntry(
++            *extra_query_sid, base::win::SecurityAccessMode::kGrant,
++            READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
++            /*inheritance=*/0)) {
++      return std::nullopt;
++    }
++  }
+   base::win::SecurityDescriptor sd;
+   sd.set_dacl(*dacl);
+   sd.set_dacl_protected(true);
+@@ -325,6 +329,7 @@
+   std::wstring tier2_user_data_dir;
+   std::wstring tier2_downloads_dir;
+   std::wstring tier2_uploads_dir;
++  std::wstring tier2_app_icons_dir;
+ };
+ 
+ bool IsDedicatedIdentityEnabled() {
+@@ -537,7 +542,8 @@
+                             const std::wstring& browser_sid_str,
+                             std::wstring* out_user_data_dir,
+                             std::wstring* out_downloads_dir,
+-                            std::wstring* out_uploads_dir) {
++                            std::wstring* out_uploads_dir,
++                            std::wstring* out_app_icons_dir) {
+   base::FilePath program_data;
+   if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
+     return false;
+@@ -578,19 +584,27 @@
+ 
+   const base::FilePath dropbox_root = pear_root.Append(L"Dropbox");
+   const base::FilePath caller_dropbox = dropbox_root.Append(caller_sid_str);
++  const std::wstring app_icons_sddl = base::StrCat(
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;",
++       caller_sid_str, L")(A;;0x1201bf;;;", browser_sid_str,
++       L")(A;OICIIO;0x1301bf;;;", browser_sid_str, L")"});
++
+   const base::FilePath downloads_dir = caller_dropbox.Append(L"Downloads");
+   const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
++  const base::FilePath app_icons_dir = caller_dropbox.Append(L"AppIcons");
+ 
+   if (!CreateAndSecureDirectory(dropbox_root, dropbox_root_sddl) ||
+       !CreateAndSecureDirectory(caller_dropbox, dropbox_user_sddl) ||
+       !CreateAndSecureDirectory(downloads_dir, downloads_sddl) ||
+-      !CreateAndSecureDirectory(uploads_dir, uploads_sddl)) {
++      !CreateAndSecureDirectory(uploads_dir, uploads_sddl) ||
++      !CreateAndSecureDirectory(app_icons_dir, app_icons_sddl)) {
+     return false;
+   }
+ 
+   *out_user_data_dir = user_data_dir.value();
+   *out_downloads_dir = downloads_dir.value();
+   *out_uploads_dir = uploads_dir.value();
++  *out_app_icons_dir = app_icons_dir.value();
+   return true;
+ }
+ 
+@@ -887,6 +901,362 @@
+             << " to " << dst_user_data_dir;
+ }
+ 
++bool IsValidPwaAppId(std::string_view app_id) {
++  if (app_id.size() != 32) {
++    return false;
++  }
++  for (char c : app_id) {
++    if (c < 'a' || c > 'p') {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool IsValidProfileDirName(std::string_view name) {
++  if (name == "Default") {
++    return true;
++  }
++  constexpr std::string_view kPrefix = "Profile ";
++  if (!name.starts_with(kPrefix) || name.size() <= kPrefix.size()) {
++    return false;
++  }
++  for (char c : name.substr(kPrefix.size())) {
++    if (c < '0' || c > '9') {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::wstring SanitizeShortcutTitle(const std::wstring& raw) {
++  std::wstring out;
++  out.reserve(std::min<size_t>(raw.size(), 80));
++  for (wchar_t c : raw) {
++    if (c < 0x20 || c == L'\\' || c == L'/' || c == L':' || c == L'*' ||
++        c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
++      continue;
++    }
++    out.push_back(c);
++    if (out.size() >= 80) {
++      break;
++    }
++  }
++  while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) {
++    out.pop_back();
++  }
++  // Reject Windows reserved DOS device names (including with extension).
++  const size_t dot = out.find(L'.');
++  const std::wstring stem =
++      base::ToUpperASCII(dot == std::wstring::npos ? out : out.substr(0, dot));
++  if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" ||
++      (stem.size() == 4 &&
++       (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
++       stem[3] >= L'1' && stem[3] <= L'9')) {
++    return std::wstring();
++  }
++  return out;
++}
++
++bool SetShortcutAppUserModelId(const base::FilePath& lnk_path,
++                               const std::wstring& app_id) {
++  Microsoft::WRL::ComPtr<IPropertyStore> ps;
++  if (FAILED(::SHGetPropertyStoreFromParsingName(
++          lnk_path.value().c_str(), nullptr, GPS_READWRITE,
++          IID_PPV_ARGS(&ps)))) {
++    return false;
++  }
++  PROPERTYKEY pk = {
++      {0x9F4C2855, 0x9F79, 0x4B39,
++       {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
++      5};
++  PROPVARIANT pv = {};
++  pv.vt = VT_LPWSTR;
++  pv.pwszVal = const_cast<LPWSTR>(app_id.c_str());
++  const HRESULT hr_set = ps->SetValue(pk, pv);
++  const HRESULT hr_commit = SUCCEEDED(hr_set) ? ps->Commit() : hr_set;
++  return SUCCEEDED(hr_commit);
++}
++
++bool ExportPwaIconIfAvailable(const base::FilePath& user_data_dir,
++                              const std::string& profile_dir,
++                              const std::string& app_id,
++                              const base::FilePath& app_icons_dir,
++                              base::FilePath* out_ico_path) {
++  const base::FilePath dst_ico =
++      app_icons_dir.Append(base::StrCat({base::UTF8ToWide(app_id), L".ico"}));
++  if (base::PathExists(dst_ico) && RejectReparsePoint(dst_ico)) {
++    *out_ico_path = dst_ico;
++    return true;
++  }
++  const base::FilePath crx_dir =
++      user_data_dir.Append(base::UTF8ToWide(profile_dir))
++          .Append(L"Web Applications")
++          .Append(base::StrCat({L"_crx_", base::UTF8ToWide(app_id)}));
++  if (!base::DirectoryExists(crx_dir) || !RejectReparsePoint(crx_dir)) {
++    return false;
++  }
++  base::FileEnumerator ico_enum(crx_dir, /*recursive=*/false,
++                                base::FileEnumerator::FILES, L"*.ico");
++  const base::FilePath src_ico = ico_enum.Next();
++  if (src_ico.empty()) {
++    return false;
++  }
++  const DWORD attrs = ::GetFileAttributesW(src_ico.value().c_str());
++  if (attrs == INVALID_FILE_ATTRIBUTES ||
++      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    return false;
++  }
++  if (!::CopyFileW(src_ico.value().c_str(), dst_ico.value().c_str(), FALSE)) {
++    return false;
++  }
++  *out_ico_path = dst_ico;
++  return true;
++}
++
++std::string ExtractAppIdFromArgs(const std::wstring& args) {
++  constexpr std::wstring_view kFlag = L"--app-id=";
++  const size_t pos = args.find(kFlag);
++  if (pos == std::wstring::npos) {
++    return std::string();
++  }
++  const size_t start = pos + kFlag.size();
++  const size_t end = args.find_first_of(L" \t\"", start);
++  const std::string candidate = base::WideToUTF8(
++      end == std::wstring::npos ? args.substr(start)
++                                : args.substr(start, end - start));
++  return IsValidPwaAppId(candidate) ? candidate : std::string();
++}
++
++void FixExistingUserPwaShortcut(HANDLE imp_caller_token,
++                                const base::FilePath& lnk_path,
++                                const base::FilePath& chrome_proxy_exe,
++                                const base::FilePath& user_data_dir,
++                                const base::FilePath& app_icons_dir) {
++  if (!::ImpersonateLoggedOnUser(imp_caller_token)) {
++    return;
++  }
++  absl::Cleanup revert = [] { ::RevertToSelf(); };
++
++  const DWORD attrs = ::GetFileAttributesW(lnk_path.value().c_str());
++  if (attrs == INVALID_FILE_ATTRIBUTES ||
++      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    return;
++  }
++  Microsoft::WRL::ComPtr<IShellLinkW> link;
++  if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
++                                IID_PPV_ARGS(&link)))) {
++    return;
++  }
++  Microsoft::WRL::ComPtr<IPersistFile> pf;
++  if (FAILED(link.As(&pf)) ||
++      FAILED(pf->Load(lnk_path.value().c_str(), STGM_READWRITE))) {
++    return;
++  }
++  wchar_t target[MAX_PATH] = {};
++  wchar_t args[1024] = {};
++  if (FAILED(link->GetPath(target, MAX_PATH, nullptr, 0)) ||
++      FAILED(link->GetArguments(args, 1024))) {
++    return;
++  }
++  if (!base::FilePath::CompareEqualIgnoreCase(target,
++                                              chrome_proxy_exe.value())) {
++    return;
++  }
++  const std::string app_id = ExtractAppIdFromArgs(args);
++  if (app_id.empty()) {
++    return;
++  }
++  // Temporarily revert to LocalSystem solely to export the icon from the
++  // SYSTEM-owned Tier 2 profile into AppIcons, then re-impersonate caller.
++  ::RevertToSelf();
++  base::FilePath ico_path;
++  const bool exported = ExportPwaIconIfAvailable(
++      user_data_dir, "Default", app_id, app_icons_dir, &ico_path);
++  if (!::ImpersonateLoggedOnUser(imp_caller_token)) {
++    return;
++  }
++  if (exported) {
++    link->SetIconLocation(ico_path.value().c_str(), 0);
++    pf->Save(lnk_path.value().c_str(), TRUE);
++  }
++  const std::wstring aumid =
++      base::StrCat({L"Pearmium.App.", base::UTF8ToWide(app_id)});
++  SetShortcutAppUserModelId(lnk_path, aumid);
++}
++
++void CreateBrokeredPwaShortcut(HANDLE imp_caller_token,
++                               const base::FilePath& lnk_path,
++                               const base::FilePath& chrome_proxy_exe,
++                               const std::string& profile_dir,
++                               const std::string& app_id,
++                               const std::wstring& title,
++                               const base::FilePath& ico_path) {
++  if (!::ImpersonateLoggedOnUser(imp_caller_token)) {
++    return;
++  }
++  absl::Cleanup revert = [] { ::RevertToSelf(); };
++
++  if (!RejectReparsePoint(lnk_path.DirName())) {
++    return;
++  }
++  if (!base::CreateDirectory(lnk_path.DirName())) {
++    return;
++  }
++  const DWORD existing_attrs = ::GetFileAttributesW(lnk_path.value().c_str());
++  if (existing_attrs != INVALID_FILE_ATTRIBUTES &&
++      (existing_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    return;
++  }
++  Microsoft::WRL::ComPtr<IShellLinkW> link;
++  if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
++                                IID_PPV_ARGS(&link)))) {
++    return;
++  }
++  link->SetPath(chrome_proxy_exe.value().c_str());
++  link->SetWorkingDirectory(chrome_proxy_exe.DirName().value().c_str());
++  const std::wstring args = base::StrCat(
++      {L"--profile-directory=\"", base::UTF8ToWide(profile_dir),
++       L"\" --app-id=", base::UTF8ToWide(app_id)});
++  link->SetArguments(args.c_str());
++  link->SetDescription(title.c_str());
++  if (!ico_path.empty() && base::PathExists(ico_path)) {
++    link->SetIconLocation(ico_path.value().c_str(), 0);
++  }
++  Microsoft::WRL::ComPtr<IPersistFile> pf;
++  if (FAILED(link.As(&pf)) ||
++      FAILED(pf->Save(lnk_path.value().c_str(), TRUE))) {
++    return;
++  }
++  const std::wstring aumid =
++      base::StrCat({L"Pearmium.App.", base::UTF8ToWide(app_id)});
++  SetShortcutAppUserModelId(lnk_path, aumid);
++}
++
++void SyncUserPwaShortcuts(HANDLE caller_token,
++                          const base::FilePath& user_data_dir,
++                          const base::FilePath& app_icons_dir) {
++  wchar_t profile_buf[MAX_PATH] = {};
++  DWORD profile_len = static_cast<DWORD>(std::size(profile_buf));
++  if (!::GetUserProfileDirectoryW(caller_token, profile_buf, &profile_len)) {
++    return;
++  }
++  base::FilePath self_exe;
++  if (!base::PathService::Get(base::FILE_EXE, &self_exe)) {
++    return;
++  }
++  // elevation_service.exe lives in <app>\<version>\elevation_service.exe.
++  const base::FilePath chrome_proxy_exe =
++      self_exe.DirName().DirName().Append(L"chrome_proxy.exe");
++  if (!base::PathExists(chrome_proxy_exe)) {
++    return;
++  }
++
++  const base::FilePath user_home(profile_buf);
++  const base::FilePath user_desktop = user_home.Append(L"Desktop");
++  const base::FilePath user_apps_menu =
++      user_home.Append(L"AppData")
++          .Append(L"Roaming")
++          .Append(L"Microsoft")
++          .Append(L"Windows")
++          .Append(L"Start Menu")
++          .Append(L"Programs")
++          .Append(L"Pearmium Apps");
++  const base::FilePath user_taskbar =
++      user_home.Append(L"AppData")
++          .Append(L"Roaming")
++          .Append(L"Microsoft")
++          .Append(L"Internet Explorer")
++          .Append(L"Quick Launch")
++          .Append(L"User Pinned")
++          .Append(L"TaskBar");
++
++  HANDLE raw_imp_caller = nullptr;
++  if (!::DuplicateTokenEx(caller_token, TOKEN_IMPERSONATE | TOKEN_QUERY,
++                          nullptr, SecurityImpersonation, TokenImpersonation,
++                          &raw_imp_caller)) {
++    return;
++  }
++  base::win::ScopedHandle imp_caller(raw_imp_caller);
++
++  // 1. Repair existing user PWA shortcuts (readable icon in AppIcons + AUMID).
++  // Enumerate user-writable directories while impersonating the caller so
++  // ancestor junctions cannot redirect LocalSystem into privileged locations.
++  for (const base::FilePath& dir :
++       {user_desktop, user_apps_menu, user_taskbar}) {
++    std::vector<base::FilePath> lnk_paths;
++    if (!::ImpersonateLoggedOnUser(imp_caller.get())) {
++      continue;
++    }
++    if (base::DirectoryExists(dir) && RejectReparsePoint(dir)) {
++      base::FileEnumerator lnk_enum(dir, /*recursive=*/false,
++                                    base::FileEnumerator::FILES, L"*.lnk");
++      for (base::FilePath lnk = lnk_enum.Next(); !lnk.empty();
++           lnk = lnk_enum.Next()) {
++        lnk_paths.push_back(std::move(lnk));
++      }
++    }
++    ::RevertToSelf();
++    for (const base::FilePath& lnk : lnk_paths) {
++      FixExistingUserPwaShortcut(imp_caller.get(), lnk, chrome_proxy_exe,
++                                 user_data_dir, app_icons_dir);
++    }
++  }
++
++  // 2. Materialize brokered PWA shortcut descriptors written by Tier 2.
++  if (!base::DirectoryExists(app_icons_dir) ||
++      !RejectReparsePoint(app_icons_dir)) {
++    return;
++  }
++  base::FileEnumerator json_enum(app_icons_dir, /*recursive=*/false,
++                                 base::FileEnumerator::FILES, L"*.json");
++  for (base::FilePath desc_path = json_enum.Next(); !desc_path.empty();
++       desc_path = json_enum.Next()) {
++    const DWORD attrs = ::GetFileAttributesW(desc_path.value().c_str());
++    if (attrs == INVALID_FILE_ATTRIBUTES ||
++        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++      continue;
++    }
++    std::string text;
++    if (!base::ReadFileToStringWithMaxSize(desc_path, &text, 16384)) {
++      continue;
++    }
++    std::optional<base::DictValue> dict =
++        base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
++    if (!dict) {
++      continue;
++    }
++    const std::string* app_id = dict->FindString("app_id");
++    const std::string* raw_title = dict->FindString("title");
++    const std::string* profile_dir = dict->FindString("profile_dir");
++    if (!app_id || !raw_title || !profile_dir || !IsValidPwaAppId(*app_id) ||
++        !IsValidProfileDirName(*profile_dir)) {
++      continue;
++    }
++    const std::wstring title = SanitizeShortcutTitle(base::UTF8ToWide(*raw_title));
++    if (title.empty()) {
++      continue;
++    }
++    const base::FilePath ico_path =
++        app_icons_dir.Append(base::StrCat({base::UTF8ToWide(*app_id), L".ico"}));
++    const bool want_desktop = dict->FindBool("desktop").value_or(false);
++    const bool want_start_menu = dict->FindBool("start_menu").value_or(true);
++    const std::wstring lnk_name = base::StrCat({title, L".lnk"});
++    if (want_desktop) {
++      CreateBrokeredPwaShortcut(imp_caller.get(), user_desktop.Append(lnk_name),
++                                chrome_proxy_exe, *profile_dir, *app_id, title,
++                                ico_path);
++    }
++    if (want_start_menu) {
++      CreateBrokeredPwaShortcut(imp_caller.get(),
++                                user_apps_menu.Append(lnk_name),
++                                chrome_proxy_exe, *profile_dir, *app_id, title,
++                                ico_path);
++    }
++    base::DeleteFile(desc_path);
++  }
++}
++
+ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
+     const base::win::AccessToken& impersonation_token) {
+   if (!EnsureTcbPrivilegeEnabled()) {
+@@ -900,6 +1269,7 @@
+   std::wstring tier2_user_data_dir;
+   std::wstring tier2_downloads_dir;
+   std::wstring tier2_uploads_dir;
++  std::wstring tier2_app_icons_dir;
+ 
+   if (tier2_enabled) {
+     // Fail closed if Tier 2 is enabled: never silently downgrade to Tier 1.
+@@ -963,13 +1333,16 @@
+ 
+     if (!EnsureTier2Directories(*caller_sid_str, *browser_sid_str,
+                                 &tier2_user_data_dir, &tier2_downloads_dir,
+-                                &tier2_uploads_dir)) {
++                                &tier2_uploads_dir, &tier2_app_icons_dir)) {
+       return base::unexpected(Elevator::kErrorTier2DirectorySetupFailed);
+     }
+     SyncCallerThemeToDedicatedAccount(*caller_sid_str, *browser_sid_str);
+     tier2_caller_is_default_browser = IsCallerDefaultBrowser(*caller_sid_str);
+     MaybeMigrateTier1Profile(impersonation_token.get(), primary->get(),
+                              base::FilePath(tier2_user_data_dir));
++    SyncUserPwaShortcuts(impersonation_token.get(),
++                         base::FilePath(tier2_user_data_dir),
++                         base::FilePath(tier2_app_icons_dir));
+   } else {
+     primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
+     if (!primary) {
+@@ -1020,12 +1390,14 @@
+     return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
+   }
+ 
++  const base::win::Sid caller_user_sid = impersonation_token.User();
+   std::optional<base::win::SecurityDescriptor::SelfRelative> process_sd =
+       BuildIsolationSecurityDescriptor(
+           user_sid, cond_expr,
+           /*uncond_user_access=*/READ_CONTROL | PROCESS_TERMINATE |
+               PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+           /*admin_access=*/PROCESS_ALL_ACCESS,
+-          /*cond_user_access=*/PROCESS_ALL_ACCESS);
++          /*cond_user_access=*/PROCESS_ALL_ACCESS,
++          tier2_enabled ? &caller_user_sid : nullptr);
+   if (!process_sd) {
+     PLOG(ERROR) << "Cannot build isolated process security descriptor.";
+@@ -1051,6 +1424,7 @@
+       .tier2_user_data_dir = std::move(tier2_user_data_dir),
+       .tier2_downloads_dir = std::move(tier2_downloads_dir),
+       .tier2_uploads_dir = std::move(tier2_uploads_dir),
++      .tier2_app_icons_dir = std::move(tier2_app_icons_dir),
+   };
+ }
+ 
+@@ -1404,6 +1778,8 @@
+                            iso_ctx->tier2_downloads_dir);
+     extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
+                            iso_ctx->tier2_uploads_dir);
++    extra_env.emplace_back(L"PEARMIUM_TIER2_APP_ICONS",
++                           iso_ctx->tier2_app_icons_dir);
+     extra_env.emplace_back(
+         L"PEARMIUM_TIER2_CALLER_DEFAULT_BROWSER",
+         iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
+--- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
++++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+@@ -5,8 +5,12 @@
+ #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
+ 
+ #include "base/command_line.h"
++#include "base/environment.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/path_service.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/win/access_token.h"
+ #include "base/win/windows_version.h"
+@@ -74,6 +78,78 @@
+                 profile->GetPath())
+           : shell_integration::win::GetAppUserModelIdForBrowser(
+                 profile->GetPath());
++  // Pearmium Tier 2: Explorer runs as the interactive user and cannot read
++  // icons inside C:\ProgramData\Pearmium\Profiles\<sid>\. Use dedicated
++  // AUMIDs ("Pearmium.Browser" for browser windows, "Pearmium.App.<id>" for
++  // PWAs) so taskbar icons never collide with ChromiumHTM/stale Chromium cache
++  // and pinned shortcuts group cleanly with running isolated windows.
++  if (install_static::HasEnvironmentVariable("PEARMIUM_TIER2_USER_DATA")) {
++    std::optional<base::win::AccessToken> token =
++        base::win::AccessToken::FromCurrentProcess();
++    if (token &&
++        token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++      base::FilePath exe_path;
++      if (browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
++          browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP) {
++        if (base::PathService::Get(base::FILE_EXE, &exe_path)) {
++          const std::wstring relaunch_cmd =
++              base::CommandLine(exe_path).GetCommandLineString();
++          ui::win::SetAppDetailsForWindow(L"Pearmium.Browser", exe_path, 0,
++                                          relaunch_cmd, L"Pearmium", hwnd_);
++          return;
++        }
++      }
++      if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
++          browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
++        const std::string pwa_id = web_app::GetAppIdFromApplicationName(
++            BrowserInitState::From(browser)->create_params().app_name);
++        if (pwa_id.size() == 32 &&
++            base::PathService::Get(base::FILE_EXE, &exe_path)) {
++          std::unique_ptr<base::Environment> env(base::Environment::Create());
++          base::FilePath icon_path = exe_path;
++          std::string icons_dir_utf8 =
++              env->GetVar("PEARMIUM_TIER2_APP_ICONS").value_or("");
++          if (!icons_dir_utf8.empty()) {
++            const base::FilePath icons_dir =
++                base::FilePath::FromUTF8Unsafe(icons_dir_utf8);
++            const base::FilePath exported_ico = icons_dir.Append(
++                base::StrCat({base::UTF8ToWide(pwa_id), L".ico"}));
++            if (!base::PathExists(exported_ico)) {
++              const base::FilePath crx_dir =
++                  profile->GetPath()
++                      .Append(L"Web Applications")
++                      .Append(base::StrCat({L"_crx_", base::UTF8ToWide(pwa_id)}));
++              if (base::DirectoryExists(crx_dir)) {
++                base::FileEnumerator ico_enum(crx_dir, /*recursive=*/false,
++                                              base::FileEnumerator::FILES,
++                                              L"*.ico");
++                const base::FilePath src_ico = ico_enum.Next();
++                if (!src_ico.empty()) {
++                  base::CopyFile(src_ico, exported_ico);
++                }
++              }
++            }
++            if (base::PathExists(exported_ico)) {
++              icon_path = exported_ico;
++            }
++          }
++          const base::FilePath proxy_exe =
++              exe_path.DirName().Append(L"chrome_proxy.exe");
++          const std::wstring profile_dir =
++              profile->GetPath().BaseName().value();
++          const std::wstring relaunch_cmd = base::StrCat(
++              {L"\"", proxy_exe.value(), L"\" --profile-directory=\"",
++               profile_dir, L"\" --app-id=", base::UTF8ToWide(pwa_id)});
++          const std::wstring tier2_app_id =
++              base::StrCat({L"Pearmium.App.", base::UTF8ToWide(pwa_id)});
++          ui::win::SetAppDetailsForWindow(tier2_app_id, icon_path, 0,
++                                          relaunch_cmd, std::wstring(), hwnd_);
++          return;
++        }
++      }
++    }
++  }
++
+   // Apps set their relaunch details based on app's details.
+   if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
+@@ -86,29 +162,6 @@
+       ui::win::SetAppIdForWindow(app_id, hwnd_);
+       web_app::UpdateRelaunchDetailsForApp(profile, extension, hwnd_);
+       return;
+-    }
+-  }
+-
+-  // Pearmium Tier 2: Explorer runs as the interactive user and cannot read
+-  // profile icons inside C:\ProgramData\Pearmium\Profiles\<sid>\. Also align
+-  // the window AppUserModelId with Pearmium.lnk ("Chromium") so pinned taskbar
+-  // shortcuts group with the running isolated window and display chrome.exe,0.
+-  if ((browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
+-       browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP) &&
+-      install_static::HasEnvironmentVariable("PEARMIUM_TIER2_USER_DATA")) {
+-    std::optional<base::win::AccessToken> token =
+-        base::win::AccessToken::FromCurrentProcess();
+-    if (token &&
+-        token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
+-      base::FilePath exe_path;
+-      if (base::PathService::Get(base::FILE_EXE, &exe_path)) {
+-        const std::wstring base_app_id = install_static::GetBaseAppId();
+-        const std::wstring relaunch_cmd =
+-            base::CommandLine(exe_path).GetCommandLineString();
+-        ui::win::SetAppDetailsForWindow(base_app_id, exe_path, 0, relaunch_cmd,
+-                                        L"Pearmium", hwnd_);
+-        return;
+-      }
+     }
+   }
+ 
+--- a/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
++++ b/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
+@@ -20,7 +20,11 @@
+ #include "base/containers/span.h"
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
++#include "base/environment.h"
+ #include "base/files/file_util.h"
++#include "base/json/json_writer.h"
++#include "base/values.h"
++#include "base/win/access_token.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/i18n/file_util_icu.h"
+@@ -172,6 +176,54 @@
+   std::wstring win_app_id(shell_integration::win::GetAppUserModelIdForApp(
+       base::UTF8ToWide(app_name), shortcut_info.profile_path));
+ 
++  // Pearmium Tier 2: export the PWA icon to Dropbox\<sid>\AppIcons\ (read-only
++  // for the interactive user) and emit a validated descriptor JSON so
++  // elevation_service places the shortcut on the user's Desktop/Start Menu.
++  if (shortcut_info.app_id.size() == 32 &&
++      install_static::HasEnvironmentVariable("PEARMIUM_TIER2_APP_ICONS")) {
++    std::optional<base::win::AccessToken> token =
++        base::win::AccessToken::FromCurrentProcess();
++    if (token &&
++        token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++      win_app_id = base::StrCat(
++          {L"Pearmium.App.", base::UTF8ToWide(shortcut_info.app_id)});
++      std::unique_ptr<base::Environment> env(base::Environment::Create());
++      std::string icons_dir_utf8 =
++          env->GetVar("PEARMIUM_TIER2_APP_ICONS").value_or("");
++      if (!icons_dir_utf8.empty()) {
++        const base::FilePath icons_dir =
++            base::FilePath::FromUTF8Unsafe(icons_dir_utf8);
++        const base::FilePath exported_ico = icons_dir.Append(base::StrCat(
++            {base::UTF8ToWide(shortcut_info.app_id), L".ico"}));
++        if (base::PathExists(icon_file)) {
++          base::CopyFile(icon_file, exported_ico);
++        }
++        base::DictValue desc;
++        desc.Set("app_id", shortcut_info.app_id);
++        desc.Set("title", base::UTF16ToUTF8(shortcut_info.title));
++        desc.Set("profile_dir",
++                 base::WideToUTF8(shortcut_info.profile_path.BaseName().value()));
++        bool want_desktop = false;
++        bool want_start_menu = false;
++        for (const auto& sp : shortcut_paths) {
++          const std::wstring s = sp.value();
++          if (s.find(L"Desktop") != std::wstring::npos) want_desktop = true;
++          if (s.find(L"Start Menu") != std::wstring::npos ||
++              s.find(L"Programs") != std::wstring::npos) want_start_menu = true;
++        }
++        if (!want_desktop && !want_start_menu) want_start_menu = true;
++        desc.Set("desktop", want_desktop);
++        desc.Set("start_menu", want_start_menu);
++        std::string json_out;
++        if (base::JSONWriter::Write(desc, &json_out)) {
++          const base::FilePath desc_path = icons_dir.Append(base::StrCat(
++              {base::UTF8ToWide(shortcut_info.app_id), L".json"}));
++          base::WriteFile(desc_path, json_out);
++        }
++      }
++    }
++  }
++
+   bool success = true;
+   for (const auto& shortcut_path : shortcut_paths) {
+     base::FilePath shortcut_file =

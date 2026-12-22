@@ -1,0 +1,240 @@
+Pearmium Tier 2: Route default User Data and Downloads to isolated paths.
+
+OURS. Applied AFTER Trivalent's patches and Tier 1 Windows patches.
+- Honors PEARMIUM_TIER2_USER_DATA inside GetDefaultUserDataDirectory() in BOTH
+  chrome/common/chrome_paths_win.cc AND chrome/install_static/user_data_dir.cc
+  only when CHROMIUM://ISOLATION is present and the path is strictly rooted
+  under %ProgramData%\Pearmium\Profiles\ without parent traversal. Returning it
+  from both preserves IsUsingDefaultDataDirectory() == true so v20 App-Bound
+  Encryption (PROTECTION_PATH_VALIDATION_WITH_ISOLATION), Tier 1.2 LevelDB
+  encryption, and Tier 1.4c v10 DPAPI disable all stay active.
+- Honors PEARMIUM_TIER2_DOWNLOADS inside GetUserDownloadsDirectory() and
+  GetUserDownloadsDirectorySafe() so downloads land in the controlled
+  per-user Dropbox folder shared between PearmiumBrowser and the interactive user.
+
+diff --git a/chrome/common/chrome_paths_win.cc b/chrome/common/chrome_paths_win.cc
+index 9ab3427..6d8e05a 100644
+--- a/chrome/common/chrome_paths_win.cc
++++ b/chrome/common/chrome_paths_win.cc
+@@ -8,8 +8,13 @@
+ #include <shellapi.h>
+ #include <shlobj.h>
+ 
++#include <string>
++
++#include "base/base_paths_win.h"
+ #include "base/files/file_path.h"
+ #include "base/path_service.h"
++#include "base/strings/string_util.h"
++#include "base/win/access_token.h"
+ #include "base/win/scoped_co_mem.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_paths_internal.h"
+@@ -37,9 +42,60 @@ bool GetUserDirectory(int csidl_folder, base::FilePath* result) {
+   return true;
+ }
+ 
++// Validates a Tier 2 directory path injected by LocalSystem elevation_service
++// via sanitized environment variables. Only honored when running with the
++// CHROMIUM://ISOLATION security attribute and strictly rooted under
++// %ProgramData%\Pearmium\<expected_subdir>\ with no parent traversal.
++bool ReadValidatedTier2EnvDir(const wchar_t* env_name,
++                              const wchar_t* expected_subdir,
++                              base::FilePath* result) {
++  std::optional<base::win::AccessToken> token =
++      base::win::AccessToken::FromCurrentProcess();
++  if (!token ||
++      !token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++    return false;
++  }
++
++  DWORD needed = ::GetEnvironmentVariableW(env_name, nullptr, 0);
++  if (needed <= 1 || needed > 32768) {
++    return false;
++  }
++  std::wstring value(needed, L'\0');
++  DWORD got = ::GetEnvironmentVariableW(env_name, value.data(), needed);
++  if (got == 0 || got >= needed) {
++    return false;
++  }
++  value.resize(got);
++
++  base::FilePath candidate(value);
++  if (!candidate.IsAbsolute() || candidate.ReferencesParent()) {
++    return false;
++  }
++
++  base::FilePath program_data;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
++    return false;
++  }
++  base::FilePath expected_root =
++      program_data.Append(L"Pearmium").Append(expected_subdir);
++  if (!expected_root.IsParent(candidate)) {
++    return false;
++  }
++
++  *result = std::move(candidate);
++  return true;
++}
++
+ }  // namespace
+ 
+ bool GetDefaultUserDataDirectory(base::FilePath* result) {
++  // Pearmium Tier 2: treat the NTFS-isolated ProgramData profile as the
++  // default user data directory so IsUsingDefaultDataDirectory() stays true
++  // and v20 App-Bound Encryption + Tier 1.2 LevelDB encryption remain active.
++  if (ReadValidatedTier2EnvDir(L"PEARMIUM_TIER2_USER_DATA", L"Profiles",
++                               result)) {
++    return true;
++  }
+   if (!base::PathService::Get(base::DIR_LOCAL_APP_DATA, result))
+     return false;
+   *result = result->Append(install_static::GetChromeInstallSubDirectory());
+@@ -70,6 +126,10 @@ bool GetUserDocumentsDirectory(base::FilePath* result) {
+ // 'downloads' is not a good idea because Chrome's UI language
+ // can be changed.
+ bool GetUserDownloadsDirectorySafe(base::FilePath* result) {
++  if (ReadValidatedTier2EnvDir(L"PEARMIUM_TIER2_DOWNLOADS", L"Dropbox",
++                               result)) {
++    return true;
++  }
+   if (!GetUserDocumentsDirectory(result))
+     return false;
+ 
+@@ -81,6 +141,10 @@ bool GetUserDownloadsDirectorySafe(base::FilePath* result) {
+ // "dangerous" folder, callers should validate that the returned path is not
+ // dangerous before using it.
+ bool GetUserDownloadsDirectory(base::FilePath* result) {
++  if (ReadValidatedTier2EnvDir(L"PEARMIUM_TIER2_DOWNLOADS", L"Dropbox",
++                               result)) {
++    return true;
++  }
+   base::win::ScopedCoMem<wchar_t> path_buf;
+   if (SUCCEEDED(
+           ::SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &path_buf))) {
+diff --git a/chrome/install_static/user_data_dir.cc b/chrome/install_static/user_data_dir.cc
+index 1111111..2222222 100644
+--- a/chrome/install_static/user_data_dir.cc
++++ b/chrome/install_static/user_data_dir.cc
+@@ -10,6 +10,7 @@
+ #include <stdlib.h>
+ 
+ #include <optional>
++#include <vector>
+ 
+ #include "chrome/chrome_elf/nt_registry/nt_registry.h"
+ #include "chrome/install_static/install_details.h"
+@@ -76,11 +77,110 @@ bool GetUserDataDirectoryUsingProcessCommandLine(
+                                   invalid_supplied_directory, policy_set);
+ }
+ 
++// Returns true if the current process token carries the CHROMIUM://ISOLATION
++// security attribute. Uses ntdll directly so chrome_elf avoids loading
++// advapi32.dll during early initialization.
++bool CurrentProcessHasIsolationAttribute() {
++  struct PearUnicodeString {
++    USHORT Length;
++    USHORT MaximumLength;
++    PWSTR Buffer;
++  };
++  struct PearTokenSecAttrV1 {
++    PearUnicodeString Name;
++    USHORT ValueType;
++    USHORT Reserved;
++    ULONG Flags;
++    ULONG ValueCount;
++    void* Values;
++  };
++  struct PearTokenSecAttrsInfo {
++    USHORT Version;
++    USHORT Reserved;
++    ULONG AttributeCount;
++    PearTokenSecAttrV1* pAttributeV1;
++  };
++  using NtOpenProcessTokenFn = LONG(NTAPI*)(HANDLE, ACCESS_MASK, PHANDLE);
++  using NtQueryInformationTokenFn =
++      LONG(NTAPI*)(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG, PULONG);
++  using NtCloseFn = LONG(NTAPI*)(HANDLE);
++
++  HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
++  if (!ntdll)
++    return false;
++  auto nt_open_token = reinterpret_cast<NtOpenProcessTokenFn>(
++      ::GetProcAddress(ntdll, "NtOpenProcessToken"));
++  auto nt_query_token = reinterpret_cast<NtQueryInformationTokenFn>(
++      ::GetProcAddress(ntdll, "NtQueryInformationToken"));
++  auto nt_close =
++      reinterpret_cast<NtCloseFn>(::GetProcAddress(ntdll, "NtClose"));
++  if (!nt_open_token || !nt_query_token || !nt_close)
++    return false;
++
++  HANDLE token = nullptr;
++  if (nt_open_token(::GetCurrentProcess(), TOKEN_QUERY, &token) != 0 ||
++      !token) {
++    return false;
++  }
++  constexpr TOKEN_INFORMATION_CLASS kTokenSecurityAttributes =
++      static_cast<TOKEN_INFORMATION_CLASS>(39);
++  ULONG needed = 0;
++  nt_query_token(token, kTokenSecurityAttributes, nullptr, 0, &needed);
++  bool found = false;
++  if (needed > sizeof(PearTokenSecAttrsInfo) && needed <= 65536) {
++    std::vector<BYTE> buf(needed);
++    if (nt_query_token(token, kTokenSecurityAttributes, buf.data(), needed,
++                       &needed) == 0) {
++      const auto* info =
++          reinterpret_cast<const PearTokenSecAttrsInfo*>(buf.data());
++      if (info->Version == 1 && info->pAttributeV1) {
++        constexpr wchar_t kAttr[] = L"CHROMIUM://ISOLATION";
++        constexpr USHORT kAttrBytes =
++            static_cast<USHORT>((sizeof(kAttr) / sizeof(wchar_t) - 1) * 2);
++        for (ULONG i = 0; i < info->AttributeCount; ++i) {
++          const PearTokenSecAttrV1& a = info->pAttributeV1[i];
++          if (a.Name.Length == kAttrBytes && a.Name.Buffer &&
++              ::_wcsnicmp(a.Name.Buffer, kAttr, kAttrBytes / 2) == 0) {
++            found = true;
++            break;
++          }
++        }
++      }
++    }
++  }
++  nt_close(token);
++  return found;
++}
++
++bool ReadValidatedTier2UserDataDir(std::wstring* result) {
++  if (!CurrentProcessHasIsolationAttribute())
++    return false;
++  std::wstring candidate = GetEnvironmentString(L"PEARMIUM_TIER2_USER_DATA");
++  std::wstring program_data = GetEnvironmentString(L"ProgramData");
++  if (candidate.empty() || program_data.empty())
++    return false;
++  if (candidate.find(L"..") != std::wstring::npos)
++    return false;
++  std::wstring expected_prefix = program_data;
++  if (expected_prefix.back() != L'\\' && expected_prefix.back() != L'/')
++    expected_prefix.push_back(L'\\');
++  expected_prefix.append(L"Pearmium\\Profiles\\");
++  if (candidate.size() <= expected_prefix.size() ||
++      ::_wcsnicmp(candidate.c_str(), expected_prefix.c_str(),
++                  expected_prefix.size()) != 0) {
++    return false;
++  }
++  *result = std::move(candidate);
++  return true;
++}
++
+ // Populates |result| with the default User Data directory for the current
+ // user. Returns false if all attempts at locating a User Data directory fail.
+ // TODO(ananta)
+ // http://crbug.com/604923
+ // Unify this with the Browser Distribution code.
+ bool GetDefaultUserDataDirectory(const InstallConstants& mode,
+                                  std::wstring* result) {
++  if (ReadValidatedTier2UserDataDir(result))
++    return true;
+   // This environment variable should be set on Windows Vista and later
+   // (https://msdn.microsoft.com/library/windows/desktop/dd378457.aspx).
+   std::wstring user_data_dir = GetEnvironmentString(L"LOCALAPPDATA");

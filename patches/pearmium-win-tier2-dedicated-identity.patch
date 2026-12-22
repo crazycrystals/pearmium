@@ -1,0 +1,704 @@
+Pearmium Tier 2: Launch isolated browser under dedicated Windows identity.
+
+OURS. Applied AFTER Trivalent's patches and Tier 1 Windows patches
+(pearmium-win-isolated-browser.patch, pearmium-win-disable-recovery-crx.patch).
+- When HKLM\SOFTWARE\Pearmium\DedicatedIdentityEnabled == 1, elevation_service
+  authenticates the dedicated non-admin local account (PearmiumBrowser) using
+  the LSA Private Data secret L$PearmiumBrowserCred (LOGON32_LOGON_BATCH),
+  binds its primary token to the calling user's interactive session
+  (TokenSessionId), loads its user profile (LoadUserProfileW), grants minimal
+  WinSta0 and WinSta0\Default ACEs inside the target session via a short-lived
+  Session-N LocalSystem self-invocation (--grant-winsta-acl), and provisions
+  reparse-checked NTFS-isolated profile and Dropbox directories under
+  C:\ProgramData\Pearmium\{Profiles,Dropbox}\<caller-sid>\.
+- Layers Tier 1 CHROMIUM://ISOLATION token claims and locked DACLs on top of
+  the Tier 2 token and injects PEARMIUM_TIER2_{USER_DATA,DOWNLOADS,UPLOADS}
+  into the sanitized child environment block. Fails closed if any step fails.
+
+diff --git a/chrome/elevation_service/BUILD.gn b/chrome/elevation_service/BUILD.gn
+index 0d6230b..fa0b601 100644
+--- a/chrome/elevation_service/BUILD.gn
++++ b/chrome/elevation_service/BUILD.gn
+@@ -81,8 +81,11 @@ source_set("lib") {
+   ]
+ 
+   libs = [
++    "advapi32.lib",
+     "crypt32.lib",
+     "rpcrt4.lib",
++    "user32.lib",
++    "userenv.lib",
+   ]
+ }
+ 
+diff --git a/chrome/elevation_service/elevation_service.cc b/chrome/elevation_service/elevation_service.cc
+index f65d7aa..48a605b 100644
+--- a/chrome/elevation_service/elevation_service.cc
++++ b/chrome/elevation_service/elevation_service.cc
+@@ -2,13 +2,28 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <string>
++
++#include "base/command_line.h"
+ #include "chrome/elevation_service/elevation_service_delegate.h"
++#include "chrome/elevation_service/elevator.h"
+ #include "chrome/windows_services/service_program/service_program_main.h"
+ 
+ extern "C" int WINAPI wWinMain(HINSTANCE /*instance*/,
+                                HINSTANCE /*prev_instance*/,
+                                wchar_t* /*command_line*/,
+                                int /*show_command*/) {
++  // Pearmium Tier 2: short-lived Session-N LocalSystem helper mode invoked by
++  // Session-0 elevation_service to grant WinSta0\Default access to the
++  // dedicated PearmiumBrowser SID before launching chrome.exe --isolated.
++  base::CommandLine::Init(0, nullptr);
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch(elevation_service::switches::kGrantWinStaAclSwitch)) {
++    const std::wstring sid = cmd->GetSwitchValueNative(
++        elevation_service::switches::kGrantWinStaAclSwitch);
++    return elevation_service::GrantWindowStationAndDesktopAccess(sid) ? 0 : 1;
++  }
++
+   elevation_service::Delegate delegate;
+ 
+   return ServiceProgramMain(delegate);
+diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
+index f228a8d..6062fa6 100644
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -4,14 +4,18 @@
+ 
+ #include "chrome/elevation_service/elevator.h"
+ 
++#include <aclapi.h>
+ #include <dpapi.h>
++#include <ntsecapi.h>
+ #include <oleauto.h>
++#include <sddl.h>
+ #include <stdint.h>
+ #include <userenv.h>
+ 
+ #include <algorithm>
+ #include <array>
+ #include <map>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -20,6 +24,7 @@
+ #include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/base_paths_win.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/logging.h"
+@@ -38,6 +43,8 @@
+ #include "base/version_info/version_info.h"
+ #include "base/win/access_control_list.h"
+ #include "base/win/access_token.h"
++#include "base/win/registry.h"
++#include "base/win/scoped_handle.h"
+ #include "base/win/scoped_localalloc.h"
+ #include "base/win/scoped_process_information.h"
+ #include "base/win/security_descriptor.h"
+@@ -139,7 +146,8 @@ void OverrideFromServiceEnv(
+ }
+ 
+ std::optional<std::vector<wchar_t>> BuildSanitizedEnvironmentBlock(
+-    LPVOID raw_env) {
++    LPVOID raw_env,
++    const std::vector<std::pair<std::wstring, std::wstring>>& extra_vars = {}) {
+   if (!raw_env) {
+     return std::nullopt;
+   }
+@@ -210,6 +218,10 @@ std::optional<std::vector<wchar_t>> BuildSanitizedEnvironmentBlock(
+                              sys_win_dir, L"\\System32\\Wbem;", sys_win_dir,
+                              L"\\System32\\WindowsPowerShell\\v1.0\\"}));
+ 
++  for (const auto& [k, v] : extra_vars) {
++    env_map.insert_or_assign(k, v);
++  }
++
+   std::vector<wchar_t> block;
+   for (const auto& [k, v] : env_map) {
+     block.insert(block.end(), k.begin(), k.end());
+@@ -295,23 +307,400 @@ BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
+   return sd.ToSelfRelative();
+ }
+ 
++constexpr wchar_t kTier2AccountName[] = L"PearmiumBrowser";
++constexpr wchar_t kTier2LsaSecretName[] = L"L$PearmiumBrowserCred";
++constexpr wchar_t kTier2RegistryKey[] = L"SOFTWARE\\Pearmium";
++constexpr wchar_t kTier2EnabledValue[] = L"DedicatedIdentityEnabled";
++
+ struct IsolatedLaunchContext {
+   base::win::AccessToken primary_token;
+   base::win::SecurityDescriptor::SelfRelative process_sd;
+   base::win::SecurityDescriptor::SelfRelative thread_sd;
++  bool is_tier2 = false;
++  std::wstring tier2_user_data_dir;
++  std::wstring tier2_downloads_dir;
++  std::wstring tier2_uploads_dir;
+ };
+ 
++bool IsDedicatedIdentityEnabled() {
++  base::win::RegKey key;
++  DWORD enabled = 0;
++  if (key.Open(HKEY_LOCAL_MACHINE, kTier2RegistryKey,
++               KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      key.ReadValueDW(kTier2EnabledValue, &enabled) == ERROR_SUCCESS) {
++    return enabled == 1;
++  }
++  return false;
++}
++
++bool RetrieveLsaSecret(const wchar_t* secret_name, std::wstring* out_secret) {
++  if (!out_secret) {
++    return false;
++  }
++  out_secret->clear();
++  LSA_OBJECT_ATTRIBUTES attrs = {};
++  attrs.Length = sizeof(attrs);
++  LSA_HANDLE policy = nullptr;
++  NTSTATUS status = ::LsaOpenPolicy(
++      nullptr, &attrs, POLICY_GET_PRIVATE_INFORMATION, &policy);
++  if (status != 0 || !policy) {
++    return false;
++  }
++  absl::Cleanup close_policy = [&policy] { ::LsaClose(policy); };
++
++  const size_t name_len = ::wcslen(secret_name);
++  LSA_UNICODE_STRING key_name = {};
++  key_name.Buffer = const_cast<PWSTR>(secret_name);
++  key_name.Length = static_cast<USHORT>(name_len * sizeof(wchar_t));
++  key_name.MaximumLength =
++      static_cast<USHORT>((name_len + 1) * sizeof(wchar_t));
++
++  PLSA_UNICODE_STRING private_data = nullptr;
++  status = ::LsaRetrievePrivateData(policy, &key_name, &private_data);
++  if (status != 0 || !private_data || !private_data->Buffer ||
++      private_data->Length == 0) {
++    if (private_data) {
++      ::LsaFreeMemory(private_data);
++    }
++    return false;
++  }
++  absl::Cleanup free_secret = [&private_data] {
++    if (private_data->Buffer && private_data->Length > 0) {
++      ::SecureZeroMemory(private_data->Buffer, private_data->Length);
++    }
++    ::LsaFreeMemory(private_data);
++  };
++
++  out_secret->assign(private_data->Buffer,
++                     private_data->Length / sizeof(wchar_t));
++  // Strip any trailing NUL characters stored by PowerShell/LsaStorePrivateData.
++  while (!out_secret->empty() && out_secret->back() == L'\0') {
++    out_secret->pop_back();
++  }
++  return !out_secret->empty();
++}
++
++bool EnsureDedicatedProfileLoaded(HANDLE token, const wchar_t* username) {
++  static base::NoDestructor<base::Lock> lock;
++  static HANDLE loaded_profile_handle = nullptr;
++  base::AutoLock auto_lock(*lock);
++  if (loaded_profile_handle != nullptr) {
++    return true;
++  }
++  PROFILEINFOW pi = {};
++  pi.dwSize = sizeof(pi);
++  pi.dwFlags = PI_NOUI;
++  pi.lpUserName = const_cast<LPWSTR>(username);
++  if (!::LoadUserProfileW(token, &pi)) {
++    PLOG(ERROR) << "Tier 2: LoadUserProfileW failed for " << username;
++    return false;
++  }
++  loaded_profile_handle = pi.hProfile;
++  return true;
++}
++
++bool EnsureSessionWindowStationAccess(DWORD target_session_id,
++                                      const std::wstring& browser_sid_str) {
++  static base::NoDestructor<base::Lock> lock;
++  static base::NoDestructor<std::set<DWORD>> granted_sessions;
++  base::AutoLock auto_lock(*lock);
++  if (granted_sessions->contains(target_session_id)) {
++    return true;
++  }
++
++  std::optional<base::win::AccessToken> self_token =
++      base::win::AccessToken::FromCurrentProcess(
++          /*impersonation=*/false,
++          TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY |
++              TOKEN_ADJUST_SESSIONID);
++  if (!self_token) {
++    return false;
++  }
++  std::optional<base::win::AccessToken> session_system_token =
++      self_token->DuplicatePrimary(TOKEN_ALL_ACCESS);
++  if (!session_system_token) {
++    return false;
++  }
++  if (!::SetTokenInformation(session_system_token->get(), TokenSessionId,
++                             &target_session_id, sizeof(target_session_id))) {
++    PLOG(ERROR) << "Tier 2: SetTokenInformation(TokenSessionId) failed on "
++                   "SYSTEM helper token.";
++    return false;
++  }
++
++  base::FilePath self_exe;
++  if (!base::PathService::Get(base::FILE_EXE, &self_exe)) {
++    return false;
++  }
++  base::CommandLine helper_cmd(self_exe);
++  helper_cmd.AppendSwitchNative(switches::kGrantWinStaAclSwitch,
++                                browser_sid_str);
++  std::wstring cmd_str = helper_cmd.GetCommandLineString();
++
++  STARTUPINFOW si = {};
++  si.cb = sizeof(si);
++  wchar_t desktop_name[] = L"WinSta0\\Default";
++  si.lpDesktop = desktop_name;
++  PROCESS_INFORMATION pi = {};
++  if (!::CreateProcessAsUserW(
++          session_system_token->get(), self_exe.value().c_str(),
++          cmd_str.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
++          self_exe.DirName().value().c_str(), &si, &pi)) {
++    PLOG(ERROR) << "Tier 2: Failed to launch Session-N WinSta ACL helper.";
++    return false;
++  }
++  base::win::ScopedProcessInformation scoped_pi(pi);
++  DWORD wait_rc = ::WaitForSingleObject(scoped_pi.process_handle(), 5000);
++  if (wait_rc != WAIT_OBJECT_0) {
++    ::TerminateProcess(scoped_pi.process_handle(), 1);
++    LOG(ERROR) << "Tier 2: Session-N WinSta ACL helper timed out.";
++    return false;
++  }
++  DWORD exit_code = 1;
++  if (!::GetExitCodeProcess(scoped_pi.process_handle(), &exit_code) ||
++      exit_code != 0) {
++    LOG(ERROR) << "Tier 2: Session-N WinSta ACL helper exited with "
++               << exit_code;
++    return false;
++  }
++
++  granted_sessions->insert(target_session_id);
++  return true;
++}
++
++bool RejectReparsePoint(const base::FilePath& path) {
++  const DWORD attrs = ::GetFileAttributesW(path.value().c_str());
++  if (attrs == INVALID_FILE_ATTRIBUTES) {
++    return true;  // Does not exist yet.
++  }
++  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    LOG(ERROR) << "Tier 2: Refusing reparse point at " << path;
++    return false;
++  }
++  return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
++}
++
++bool CreateAndSecureDirectory(const base::FilePath& dir,
++                              const std::wstring& sddl) {
++  PSECURITY_DESCRIPTOR raw_sd = nullptr;
++  if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
++          sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr)) {
++    PLOG(ERROR) << "Tier 2: Invalid SDDL for " << dir;
++    return false;
++  }
++  base::win::ScopedLocalAlloc sd_freer(raw_sd);
++
++  PSID owner = nullptr;
++  BOOL owner_defaulted = FALSE;
++  PACL dacl = nullptr;
++  BOOL dacl_present = FALSE;
++  BOOL dacl_defaulted = FALSE;
++  if (!::GetSecurityDescriptorOwner(raw_sd, &owner, &owner_defaulted) ||
++      !::GetSecurityDescriptorDacl(raw_sd, &dacl_present, &dacl,
++                                   &dacl_defaulted) ||
++      !dacl_present) {
++    return false;
++  }
++
++  SECURITY_ATTRIBUTES sa = {};
++  sa.nLength = sizeof(sa);
++  sa.lpSecurityDescriptor = raw_sd;
++  sa.bInheritHandle = FALSE;
++  if (!::CreateDirectoryW(dir.value().c_str(), &sa)) {
++    if (::GetLastError() != ERROR_ALREADY_EXISTS) {
++      PLOG(ERROR) << "Tier 2: CreateDirectoryW failed for " << dir;
++      return false;
++    }
++  }
++
++  // Open the directory handle without following reparse points so the reparse
++  // check and DACL/owner update operate atomically on the same object.
++  HANDLE raw_handle = ::CreateFileW(
++      dir.value().c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING,
++      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw_handle == INVALID_HANDLE_VALUE) {
++    PLOG(ERROR) << "Tier 2: CreateFileW failed for " << dir;
++    return false;
++  }
++  base::win::ScopedHandle dir_handle(raw_handle);
++
++  FILE_ATTRIBUTE_TAG_INFO tag_info = {};
++  if (!::GetFileInformationByHandleEx(dir_handle.get(), FileAttributeTagInfo,
++                                      &tag_info, sizeof(tag_info))) {
++    PLOG(ERROR) << "Tier 2: GetFileInformationByHandleEx failed for " << dir;
++    return false;
++  }
++  if ((tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++      (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
++    LOG(ERROR) << "Tier 2: Refusing reparse point or non-directory at " << dir;
++    return false;
++  }
++
++  DWORD err = ::SetSecurityInfo(
++      dir_handle.get(), SE_FILE_OBJECT,
++      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
++          PROTECTED_DACL_SECURITY_INFORMATION,
++      owner, nullptr, dacl, nullptr);
++  if (err != ERROR_SUCCESS) {
++    LOG(ERROR) << "Tier 2: SetSecurityInfo failed on " << dir
++               << " err=" << err;
++    return false;
++  }
++  return true;
++}
++
++bool EnsureTier2Directories(const std::wstring& caller_sid_str,
++                            const std::wstring& browser_sid_str,
++                            std::wstring* out_user_data_dir,
++                            std::wstring* out_downloads_dir,
++                            std::wstring* out_uploads_dir) {
++  base::FilePath program_data;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
++    return false;
++  }
++  const base::FilePath pear_root = program_data.Append(L"Pearmium");
++  if (!RejectReparsePoint(pear_root)) {
++    return false;
++  }
++
++  // Zero access for caller_sid, BU, AU, WD on Profiles tree.
++  const std::wstring profile_sddl = base::StrCat(
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;",
++       browser_sid_str, L")"});
++  const base::FilePath profiles_root = pear_root.Append(L"Profiles");
++  const base::FilePath caller_profile_root =
++      profiles_root.Append(caller_sid_str);
++  const base::FilePath user_data_dir =
++      caller_profile_root.Append(L"User Data");
++  if (!CreateAndSecureDirectory(profiles_root, profile_sddl) ||
++      !CreateAndSecureDirectory(caller_profile_root, profile_sddl) ||
++      !CreateAndSecureDirectory(user_data_dir, profile_sddl)) {
++    return false;
++  }
++
++  // Controlled Dropbox: traverse-only root for Users and per-SID container
++  // (so caller_sid cannot rename/delete Downloads, Uploads, or AppIcons into
++  // junctions); per-SID Downloads (R/W without folder DELETE for user/browser)
++  // and Uploads (R/W without folder DELETE for user, RX-only for browser).
++  const std::wstring dropbox_root_sddl =
++      L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)";
++  const std::wstring dropbox_user_sddl = base::StrCat(
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;",
++       caller_sid_str, L")(A;;0x1200a9;;;", browser_sid_str, L")"});
++  const std::wstring downloads_sddl = base::StrCat(
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1201bf;;;",
++       caller_sid_str, L")(A;OICIIO;0x1301bf;;;", caller_sid_str,
++       L")(A;;0x1201bf;;;", browser_sid_str, L")(A;OICIIO;0x1301bf;;;",
++       browser_sid_str, L")"});
++  const std::wstring uploads_sddl = base::StrCat(
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1201bf;;;",
++       caller_sid_str, L")(A;OICIIO;0x1301bf;;;", caller_sid_str,
++       L")(A;OICI;0x1200a9;;;", browser_sid_str, L")"});
++
++  const base::FilePath dropbox_root = pear_root.Append(L"Dropbox");
++  const base::FilePath caller_dropbox = dropbox_root.Append(caller_sid_str);
++  const base::FilePath downloads_dir = caller_dropbox.Append(L"Downloads");
++  const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
++
++  if (!CreateAndSecureDirectory(dropbox_root, dropbox_root_sddl) ||
++      !CreateAndSecureDirectory(caller_dropbox, dropbox_user_sddl) ||
++      !CreateAndSecureDirectory(downloads_dir, downloads_sddl) ||
++      !CreateAndSecureDirectory(uploads_dir, uploads_sddl)) {
++    return false;
++  }
++
++  *out_user_data_dir = user_data_dir.value();
++  *out_downloads_dir = downloads_dir.value();
++  *out_uploads_dir = uploads_dir.value();
++  return true;
++}
++
+ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
+     const base::win::AccessToken& impersonation_token) {
+   if (!EnsureTcbPrivilegeEnabled()) {
+     PLOG(ERROR) << "Cannot enable SeTcbPrivilege for process isolation.";
+     return base::unexpected(Elevator::kErrorCouldMutatePrimaryToken);
+   }
+-  std::optional<base::win::AccessToken> primary =
+-      impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
+-  if (!primary) {
+-    PLOG(ERROR) << "Cannot duplicate primary token.";
+-    return base::unexpected(Elevator::kErrorCouldNotCreatePrimaryToken);
++
++  const bool tier2_enabled = IsDedicatedIdentityEnabled();
++  std::optional<base::win::AccessToken> primary;
++  std::wstring tier2_user_data_dir;
++  std::wstring tier2_downloads_dir;
++  std::wstring tier2_uploads_dir;
++
++  if (tier2_enabled) {
++    // Fail closed if Tier 2 is enabled: never silently downgrade to Tier 1.
++    std::wstring password;
++    if (!RetrieveLsaSecret(kTier2LsaSecretName, &password)) {
++      LOG(ERROR) << "Tier 2: Missing LSA credential " << kTier2LsaSecretName;
++      return base::unexpected(Elevator::kErrorTier2CredentialMissing);
++    }
++    absl::Cleanup zero_pw = [&password] {
++      if (!password.empty()) {
++        ::SecureZeroMemory(password.data(),
++                           password.size() * sizeof(wchar_t));
++        password.clear();
++      }
++    };
++
++    HANDLE raw_logon_token = nullptr;
++    if (!::LogonUserW(kTier2AccountName, L".", password.c_str(),
++                      LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT,
++                      &raw_logon_token)) {
++      PLOG(ERROR) << "Tier 2: LogonUserW failed for " << kTier2AccountName;
++      return base::unexpected(Elevator::kErrorTier2LogonFailed);
++    }
++    primary = base::win::AccessToken::FromToken(raw_logon_token,
++                                                TOKEN_ALL_ACCESS);
++    ::CloseHandle(raw_logon_token);
++    if (!primary) {
++      return base::unexpected(Elevator::kErrorTier2LogonFailed);
++    }
++
++    DWORD caller_session_id = 0;
++    DWORD ret_len = 0;
++    if (!::GetTokenInformation(impersonation_token.get(), TokenSessionId,
++                               &caller_session_id, sizeof(caller_session_id),
++                               &ret_len)) {
++      PLOG(ERROR) << "Tier 2: Cannot query caller TokenSessionId.";
++      return base::unexpected(Elevator::kErrorTier2SessionBindFailed);
++    }
++    if (!::SetTokenInformation(primary->get(), TokenSessionId,
++                               &caller_session_id, sizeof(caller_session_id))) {
++      PLOG(ERROR) << "Tier 2: Cannot bind dedicated token to caller session.";
++      return base::unexpected(Elevator::kErrorTier2SessionBindFailed);
++    }
++
++    if (!EnsureDedicatedProfileLoaded(primary->get(), kTier2AccountName)) {
++      return base::unexpected(Elevator::kErrorTier2ProfileLoadFailed);
++    }
++
++    std::optional<std::wstring> caller_sid_str =
++        impersonation_token.User().ToSddlString();
++    std::optional<std::wstring> browser_sid_str =
++        primary->User().ToSddlString();
++    if (!caller_sid_str || !browser_sid_str) {
++      return base::unexpected(Elevator::kErrorCouldNotObtainSidString);
++    }
++
++    if (!EnsureSessionWindowStationAccess(caller_session_id,
++                                          *browser_sid_str)) {
++      return base::unexpected(Elevator::kErrorTier2WinStaAclFailed);
++    }
++
++    if (!EnsureTier2Directories(*caller_sid_str, *browser_sid_str,
++                                &tier2_user_data_dir, &tier2_downloads_dir,
++                                &tier2_uploads_dir)) {
++      return base::unexpected(Elevator::kErrorTier2DirectorySetupFailed);
++    }
++  } else {
++    primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
++    if (!primary) {
++      PLOG(ERROR) << "Cannot duplicate primary token.";
++      return base::unexpected(Elevator::kErrorCouldNotCreatePrimaryToken);
++    }
+   }
+ 
+   // Attach an inheritable isolation claim and locked DefaultDacl BEFORE
+@@ -382,6 +771,10 @@ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
+       .primary_token = std::move(*primary),
+       .process_sd = std::move(*process_sd),
+       .thread_sd = std::move(*thread_sd),
++      .is_tier2 = tier2_enabled,
++      .tier2_user_data_dir = std::move(tier2_user_data_dir),
++      .tier2_downloads_dir = std::move(tier2_downloads_dir),
++      .tier2_uploads_dir = std::move(tier2_uploads_dir),
+   };
+ }
+ 
+@@ -725,8 +1118,22 @@ HRESULT Elevator::RunIsolatedChrome(DWORD flags,
+     ::DestroyEnvironmentBlock(env);
+   };
+ 
++  std::vector<std::pair<std::wstring, std::wstring>> extra_env;
++  wchar_t tier2_desktop_name[] = L"WinSta0\\Default";
++#if !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++  if (iso_ctx->is_tier2) {
++    extra_env.emplace_back(L"PEARMIUM_TIER2_USER_DATA",
++                           iso_ctx->tier2_user_data_dir);
++    extra_env.emplace_back(L"PEARMIUM_TIER2_DOWNLOADS",
++                           iso_ctx->tier2_downloads_dir);
++    extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
++                           iso_ctx->tier2_uploads_dir);
++    startup_information.startup_info()->lpDesktop = tier2_desktop_name;
++  }
++#endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++
+   std::optional<std::vector<wchar_t>> sanitized_env =
+-      BuildSanitizedEnvironmentBlock(env);
++      BuildSanitizedEnvironmentBlock(env, extra_env);
+   if (!sanitized_env) {
+     return kErrorCouldNotObtainUserEnvironment;
+   }
+@@ -894,4 +1301,97 @@ std::string Elevator::PopFromStringFront(std::string& str) {
+   return value;
+ }
+ 
++bool GrantWindowStationAndDesktopAccess(const std::wstring& sid_string) {
++  std::optional<base::win::AccessToken> self_token =
++      base::win::AccessToken::FromCurrentProcess();
++  if (!self_token ||
++      self_token->User() !=
++          base::win::Sid(base::win::WellKnownSid::kLocalSystem)) {
++    return false;
++  }
++  std::optional<base::win::Sid> target_sid =
++      base::win::Sid::FromSddlString(sid_string);
++  if (!target_sid) {
++    return false;
++  }
++
++  HWINSTA winsta = ::OpenWindowStationW(L"WinSta0", FALSE,
++                                        READ_CONTROL | WRITE_DAC);
++  if (!winsta) {
++    return false;
++  }
++  absl::Cleanup close_winsta = [&winsta] { ::CloseWindowStation(winsta); };
++
++  // Least-privilege WinSta0 access: omit WRITE_DAC, WRITE_OWNER, DELETE,
++  // WINSTA_EXITWINDOWS, WINSTA_CREATEDESKTOP, and inherit-only GENERIC_ALL.
++  // WINSTA_WRITEATTRIBUTES + inherit-only R/W/X are required by user32.dll
++  // DllMain across users on Windows 11.
++  constexpr DWORD kWinStaRights =
++      (WINSTA_ALL_ACCESS | READ_CONTROL) &
++      ~(WRITE_DAC | WRITE_OWNER | DELETE | WINSTA_EXITWINDOWS |
++        WINSTA_CREATEDESKTOP);
++  std::optional<base::win::SecurityDescriptor> winsta_sd =
++      base::win::SecurityDescriptor::FromHandle(
++          winsta, base::win::SecurityObjectType::kWindowStation,
++          DACL_SECURITY_INFORMATION);
++  if (!winsta_sd || !winsta_sd->dacl()) {
++    return false;
++  }
++  std::vector<base::win::ExplicitAccessEntry> winsta_aces;
++  winsta_aces.emplace_back(*target_sid, base::win::SecurityAccessMode::kGrant,
++                           kWinStaRights, NO_PROPAGATE_INHERIT_ACE);
++  winsta_aces.emplace_back(
++      *target_sid, base::win::SecurityAccessMode::kGrant,
++      GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
++      OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERIT_ONLY_ACE);
++  if (!winsta_sd->dacl()->SetEntries(winsta_aces)) {
++    return false;
++  }
++  if (!winsta_sd->WriteToHandle(winsta,
++                                base::win::SecurityObjectType::kWindowStation,
++                                DACL_SECURITY_INFORMATION)) {
++    return false;
++  }
++
++  HWINSTA prev_winsta = ::GetProcessWindowStation();
++  if (!::SetProcessWindowStation(winsta)) {
++    return false;
++  }
++  absl::Cleanup restore_winsta = [&prev_winsta] {
++    if (prev_winsta) {
++      ::SetProcessWindowStation(prev_winsta);
++    }
++  };
++
++  HDESK desktop =
++      ::OpenDesktopW(L"Default", 0, FALSE, READ_CONTROL | WRITE_DAC);
++  if (!desktop) {
++    return false;
++  }
++  absl::Cleanup close_desktop = [&desktop] { ::CloseDesktop(desktop); };
++
++  // Least-privilege WinSta0\Default access: omit WRITE_DAC, WRITE_OWNER,
++  // DELETE, and DESKTOP_JOURNAL*. Keep DESKTOP_HOOKCONTROL/SWITCHDESKTOP
++  // needed by Windows 11 user32/SHELL32 DllMain across users.
++  constexpr DWORD kDesktopRights =
++      DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE |
++      DESKTOP_HOOKCONTROL | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP |
++      DESKTOP_WRITEOBJECTS | READ_CONTROL;
++  std::optional<base::win::SecurityDescriptor> desktop_sd =
++      base::win::SecurityDescriptor::FromHandle(
++          desktop, base::win::SecurityObjectType::kDesktop,
++          DACL_SECURITY_INFORMATION);
++  if (!desktop_sd || !desktop_sd->dacl()) {
++    return false;
++  }
++  if (!desktop_sd->dacl()->SetEntry(*target_sid,
++                                    base::win::SecurityAccessMode::kGrant,
++                                    kDesktopRights, /*inheritance=*/0)) {
++    return false;
++  }
++  return desktop_sd->WriteToHandle(desktop,
++                                   base::win::SecurityObjectType::kDesktop,
++                                   DACL_SECURITY_INFORMATION);
++}
++
+ }  // namespace elevation_service
+diff --git a/chrome/elevation_service/elevator.h b/chrome/elevation_service/elevator.h
+index e8e5907..534adf8 100644
+--- a/chrome/elevation_service/elevator.h
++++ b/chrome/elevation_service/elevator.h
+@@ -51,8 +51,14 @@ inline constexpr char kAllowUntrustedSwitchesForTesting[] =
+     "elevator-allow-untrusted-switches-for-testing";
+ inline constexpr char kAllowUntrustedRecoveryHashForTesting[] =
+     "elevator-allow-untrusted-recovery-hash-for-testing";
++inline constexpr char kGrantWinStaAclSwitch[] = "grant-winsta-acl";
+ }  // namespace switches
+ 
++// Grants the specified SID minimal interactive access to the current session's
++// WinSta0 and WinSta0\Default objects. Must be called as LocalSystem inside
++// the target interactive terminal session.
++bool GrantWindowStationAndDesktopAccess(const std::wstring& sid_string);
++
+ namespace internal {
+ 
+ // Deprecated flag. Do not reuse value.
+@@ -170,6 +176,18 @@ class Elevator
+       MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA01B);
+   static constexpr HRESULT kErrorCouldNotResumeThread =
+       MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA01C);
++  static constexpr HRESULT kErrorTier2CredentialMissing =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA101);
++  static constexpr HRESULT kErrorTier2LogonFailed =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA102);
++  static constexpr HRESULT kErrorTier2SessionBindFailed =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA103);
++  static constexpr HRESULT kErrorTier2ProfileLoadFailed =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA104);
++  static constexpr HRESULT kErrorTier2WinStaAclFailed =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA105);
++  static constexpr HRESULT kErrorTier2DirectorySetupFailed =
++      MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0xA106);
+ 
+   // Success codes.
+   static constexpr HRESULT kSuccessShouldReencrypt =

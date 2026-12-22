@@ -1,0 +1,49 @@
+Pearmium Tier 2: Handle cross-user Session N BaseNamedObjects in ProcessSingleton.
+
+OURS. Applied AFTER pearmium-win-tier2-paths-and-dropbox.patch.
+When PearmiumBrowser runs inside another user's interactive Terminal Session
+(Session N), Session N's \Sessions\N\BaseNamedObjects directory can deny
+CreateMutexW(L"Local\\ChromeProcessSingletonStartup!") with ERROR_ACCESS_DENIED
+(5), causing ProcessSingleton::Create() to abort immediately with
+CHROME_RESULT_CODE_PROFILE_IN_USE (0x15 / 21) before even attempting to
+acquire the exclusive user_data_dir\lockfile.
+
+When CreateMutex fails with ERROR_ACCESS_DENIED, proceed using the atomic
+exclusive-write lockfile in user_data_dir instead of failing closed.
+
+diff --git a/chrome/browser/process_singleton_win.cc b/chrome/browser/process_singleton_win.cc
+index 1111111..2222222 100644
+--- a/chrome/browser/process_singleton_win.cc
++++ b/chrome/browser/process_singleton_win.cc
+@@ -8,6 +8,8 @@
+ #include <shellapi.h>
+ #include <stddef.h>
+ 
++#include <optional>
++
+ #include "base/base_paths.h"
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+@@ -459,13 +461,20 @@ bool ProcessSingleton::Create() {
+     // access. As documented, it's clearer to NOT request ownership on creation
+     // since it isn't guaranteed we will get it. It is better to create it
+     // without ownership and explicitly get the ownership afterward.
+     base::win::ScopedHandle only_me(::CreateMutex(NULL, FALSE, kMutexName));
+-    if (!only_me.is_valid()) {
++    const DWORD mutex_err = only_me.is_valid() ? ERROR_SUCCESS : ::GetLastError();
++    if (!only_me.is_valid() && mutex_err != ERROR_ACCESS_DENIED) {
+       DPLOG(FATAL) << "CreateMutex failed";
+       return false;
+     }
+ 
+-    AutoLockMutex auto_lock_only_me(only_me.get());
++    std::optional<AutoLockMutex> auto_lock_only_me;
++    if (only_me.is_valid()) {
++      auto_lock_only_me.emplace(only_me.get());
++    } else {
++      LOG(WARNING) << "Tier 2: CreateMutex(" << kMutexName
++                   << ") denied (err=5); relying on exclusive lockfile.";
++    }
+ 
+     // We now own the mutex so we are the only process that can create the
+     // window at this time, but we must still check if someone created it

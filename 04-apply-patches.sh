@@ -223,6 +223,14 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-win-disable-v10-dpapi.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-encrypt-leveldb.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-stub-hardening.patch"
 
+# Tier 2 Windows dedicated-identity isolation (opt-in via HKLM DedicatedIdentityEnabled=1).
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-dedicated-identity.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-paths-and-dropbox.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-process-singleton.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-ux-and-migration.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-pwa-and-taskbar.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-multiuser-isolation.patch"
+
 # chrome://pearmium-faq page.
 apply_pear_patch "$PEAR_PATCHES/pearmium-faq-page.patch"
 

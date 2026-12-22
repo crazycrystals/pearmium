@@ -21,6 +21,8 @@ param(
   [switch]$DisableProcessIsolation,
   [switch]$LockProxy,
   [switch]$AllowSystemProxy,
+  [switch]$EnableDedicatedIdentity,
+  [switch]$DisableDedicatedIdentity,
   [switch]$ShowPolicy,
   [switch]$NoPause
 )
@@ -32,6 +34,10 @@ $PEAR_INSTALL = Join-Path $env:ProgramFiles 'Pearmium'
 $PEAR_APP = Join-Path $PEAR_INSTALL 'Application'
 $PEAR_UPD = Join-Path $PEAR_INSTALL 'Updater'
 $PEAR_DATA = Join-Path $env:ProgramData 'Pearmium'
+$PEAR_PROFILES = Join-Path $PEAR_DATA 'Profiles'
+$PEAR_DROPBOX = Join-Path $PEAR_DATA 'Dropbox'
+$PEAR_TIER2_USER = 'PearmiumBrowser'
+$PEAR_TIER2_LSA_SECRET = 'L$PearmiumBrowserCred'
 $PEAR_REG = 'HKLM:\SOFTWARE\Pearmium'
 $PEAR_POLICY = 'HKLM:\SOFTWARE\Policies\Chromium'
 $PEAR_UNINST = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmium'
@@ -48,6 +54,7 @@ $PEAR_HTML_PROGID = 'ChromiumHTM'
 $PEAR_PDF_PROGID = 'ChromiumPDF'
 $PEAR_DIRECT_SCHEME = 'chromium'
 $PEAR_BASE_APP_NAME = 'Chromium'
+$PEAR_BROWSER_AUMID = 'Pearmium.Browser'
 $PEAR_SHELL_REG_VERSION = 1
 $PEAR_FILE_EXTS = @('.htm', '.html', '.mhtml', '.shtml', '.svg', '.xht', '.xhtml', '.webp')
 $PEAR_URL_SCHEMES = @('http', 'https', 'irc', 'mailto', 'mms', 'news', 'nntp', 'sms', 'smsto', 'snews', 'tel', 'urn', 'webcal', 'chromium')
@@ -59,7 +66,9 @@ $PEAR_POLICY_SUBKEYS = @(
 $PEAR_POLICY_VALUES = @(
   'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',
   'BrowserLegacyExtensionPointsBlocked', 'DynamicCodeSettings',
-  'ExtensionSettings', 'ProcessIsolationEnabled', 'ProxyMode'
+  'ExtensionSettings', 'NativeMessagingUserLevelHosts',
+  'ProcessIsolationEnabled', 'ProxyMode', 'ProxySettings',
+  'RemoteDebuggingAllowed'
 )
 
 function Pear-Done([int]$rc) {
@@ -189,9 +198,187 @@ function Pear-ShowPolicy {
   Write-Host ("Allowed extension IDs : " + $(if (@($allowed).Count -gt 0) { $allowed -join ', ' } else { '(none)' }))
   Write-Host "AllowUnsafeFlags      : $unsafe"
   Write-Host "AppBound / DynCode    : $abe / $dyn (HKLM)"
+  $t2 = Pear-GetRegStr $PEAR_REG 'DedicatedIdentityEnabled' '0'
+  $t2Sid = Pear-GetRegStr $PEAR_REG 'DedicatedIdentitySid' '(unprovisioned)'
   Write-Host "ProcessIsolation      : $iso (HKLM)"
+  Write-Host "DedicatedIdentity(T2) : $t2 (account=$PEAR_TIER2_USER, sid=$t2Sid)"
   Write-Host "ProxyMode             : $pm (HKLM)"
   Write-Host "Elevation service     : $svcState"
+}
+
+function Pear-EnsureLsaHelperType {
+  if ('PearmiumLsaHelper' -as [type]) { return }
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PearmiumLsaHelper {
+  [StructLayout(LayoutKind.Sequential)]
+  struct LSA_UNICODE_STRING {
+    public ushort Length;
+    public ushort MaximumLength;
+    public IntPtr Buffer;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct LSA_OBJECT_ATTRIBUTES {
+    public uint Length;
+    public IntPtr RootDirectory;
+    public IntPtr ObjectName;
+    public uint Attributes;
+    public IntPtr SecurityDescriptor;
+    public IntPtr SecurityQualityOfService;
+  }
+
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
+
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern uint LsaStorePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, ref LSA_UNICODE_STRING PrivateData);
+
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern uint LsaAddAccountRights(IntPtr PolicyHandle, byte[] AccountSid, LSA_UNICODE_STRING[] UserRights, uint CountOfRights);
+
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern uint LsaClose(IntPtr ObjectHandle);
+
+  [DllImport("advapi32.dll")]
+  static extern uint LsaNtStatusToWinError(uint status);
+
+  static LSA_UNICODE_STRING MakeLsaStr(string s) {
+    var u = new LSA_UNICODE_STRING();
+    u.Buffer = Marshal.StringToHGlobalUni(s);
+    u.Length = (ushort)(s.Length * 2);
+    u.MaximumLength = (ushort)((s.Length + 1) * 2);
+    return u;
+  }
+
+  public static void StoreSecret(string keyName, string secretValue) {
+    var oa = new LSA_OBJECT_ATTRIBUTES();
+    oa.Length = (uint)Marshal.SizeOf(oa);
+    IntPtr policy;
+    uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, 0x00000004u, out policy); // POLICY_CREATE_SECRET
+    if (st != 0) throw new InvalidOperationException("LsaOpenPolicy failed: " + LsaNtStatusToWinError(st));
+    LSA_UNICODE_STRING k = MakeLsaStr(keyName);
+    LSA_UNICODE_STRING v = MakeLsaStr(secretValue);
+    try {
+      st = LsaStorePrivateData(policy, ref k, ref v);
+      if (st != 0) throw new InvalidOperationException("LsaStorePrivateData failed: " + LsaNtStatusToWinError(st));
+    } finally {
+      Marshal.ZeroFreeGlobalAllocUnicode(v.Buffer);
+      Marshal.FreeHGlobal(k.Buffer);
+      LsaClose(policy);
+    }
+  }
+
+  public static void AddAccountRights(byte[] sidBytes, string[] rights) {
+    var oa = new LSA_OBJECT_ATTRIBUTES();
+    oa.Length = (uint)Marshal.SizeOf(oa);
+    IntPtr policy;
+    // POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES
+    uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, 0x00000010u | 0x00000800u, out policy);
+    if (st != 0) throw new InvalidOperationException("LsaOpenPolicy(rights) failed: " + LsaNtStatusToWinError(st));
+    var arr = new LSA_UNICODE_STRING[rights.Length];
+    try {
+      for (int i = 0; i < rights.Length; i++) arr[i] = MakeLsaStr(rights[i]);
+      st = LsaAddAccountRights(policy, sidBytes, arr, (uint)arr.Length);
+      if (st != 0) throw new InvalidOperationException("LsaAddAccountRights failed: " + LsaNtStatusToWinError(st));
+    } finally {
+      for (int i = 0; i < arr.Length; i++) if (arr[i].Buffer != IntPtr.Zero) Marshal.FreeHGlobal(arr[i].Buffer);
+      LsaClose(policy);
+    }
+  }
+}
+'@
+}
+
+function Pear-NewTier2Password {
+  $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^*_-+='
+  $bytes = New-Object byte[] 40
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+  $sb = New-Object System.Text.StringBuilder
+  # Guarantee complexity classes (upper, lower, digit, symbol) plus 36 random chars.
+  [void]$sb.Append('P')
+  [void]$sb.Append('m')
+  [void]$sb.Append('7')
+  [void]$sb.Append('!')
+  for ($i = 0; $i -lt 36; $i++) {
+    [void]$sb.Append($chars[$bytes[$i] % $chars.Length])
+  }
+  return $sb.ToString()
+}
+
+function Pear-EnableDedicatedIdentity {
+  Pear-EnsureLsaHelperType
+  $pwPlain = Pear-NewTier2Password
+  $pwSec = ConvertTo-SecureString $pwPlain -AsPlainText -Force
+
+  $existing = Get-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue
+  if ($existing) {
+    Set-LocalUser -Name $PEAR_TIER2_USER -Password $pwSec -PasswordNeverExpires $true -UserMayChangePassword $false -AccountNeverExpires
+    Enable-LocalUser -Name $PEAR_TIER2_USER
+  } else {
+    New-LocalUser -Name $PEAR_TIER2_USER -Password $pwSec -FullName 'Pearmium Isolated Browser' `
+      -Description 'Dedicated non-admin identity for Pearmium.' `
+      -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires | Out-Null
+  }
+  # Ensure member of Users (needed for Program Files RX, audio, GPU) and NEVER Administrators.
+  $inUsers = @(Get-LocalGroupMember -SID 'S-1-5-32-545' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*\$PEAR_TIER2_USER" }).Count -gt 0
+  if (-not $inUsers) { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $PEAR_TIER2_USER }
+  try { Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
+
+  $acct = Get-LocalUser -Name $PEAR_TIER2_USER
+  $sidObj = $acct.SID
+  $sidStr = $sidObj.Value
+  $sidBytes = New-Object byte[] $sidObj.BinaryLength
+  $sidObj.GetBinaryForm($sidBytes, 0)
+
+  # Store password in LocalSystem-only LSA Private Data and restrict logon rights.
+  [PearmiumLsaHelper]::StoreSecret($PEAR_TIER2_LSA_SECRET, $pwPlain)
+  [PearmiumLsaHelper]::AddAccountRights($sidBytes, @(
+    'SeBatchLogonRight',
+    'SeDenyInteractiveLogonRight',
+    'SeDenyRemoteInteractiveLogonRight',
+    'SeDenyNetworkLogonRight'
+  ))
+
+  # Hide account from the Windows logon screen.
+  $specialKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+  if (-not (Test-Path -LiteralPath $specialKey)) { New-Item -Path $specialKey -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $specialKey -Name $PEAR_TIER2_USER -Value 0 -Type DWord
+
+  # Pre-create and lock Profiles (zero BU/AU/WD access) and Dropbox root.
+  if (-not (Test-Path -LiteralPath $PEAR_DATA)) { New-Item -ItemType Directory -Path $PEAR_DATA -Force | Out-Null }
+  if (((Get-Item -LiteralPath $PEAR_DATA -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing reparse point: $PEAR_DATA"
+  }
+  $profSddl = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
+  if (-not (Test-Path -LiteralPath $PEAR_PROFILES)) { New-Item -ItemType Directory -Path $PEAR_PROFILES -Force | Out-Null }
+  if (((Get-Item -LiteralPath $PEAR_PROFILES -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing reparse point: $PEAR_PROFILES"
+  }
+  $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $profAcl.SetSecurityDescriptorSddlForm($profSddl)
+  Set-Acl -LiteralPath $PEAR_PROFILES -AclObject $profAcl
+
+  $boxSddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'
+  if (-not (Test-Path -LiteralPath $PEAR_DROPBOX)) { New-Item -ItemType Directory -Path $PEAR_DROPBOX -Force | Out-Null }
+  if (((Get-Item -LiteralPath $PEAR_DROPBOX -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing reparse point: $PEAR_DROPBOX"
+  }
+  $boxAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $boxAcl.SetSecurityDescriptorSddlForm($boxSddl)
+  Set-Acl -LiteralPath $PEAR_DROPBOX -AclObject $boxAcl
+
+  if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentityEnabled' -Value 1 -Type DWord
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentitySid' -Value $sidStr
+}
+
+function Pear-DisableDedicatedIdentity {
+  if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
+  Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentityEnabled' -Value 0 -Type DWord
 }
 
 function Pear-RemoveElevationServiceAndCom {
@@ -246,6 +433,65 @@ public static class PearmiumShellNotify {
     }
     [PearmiumShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
   } catch { }
+}
+
+function Pear-SetShortcutAppId([string]$lnkPath, [string]$appId) {
+  if (-not ('PearmiumShortcutAumid' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PearmiumShortcutAumid {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)]
+  struct PROPERTYKEY {
+    public Guid fmtid;
+    public uint pid;
+  }
+
+  [StructLayout(LayoutKind.Explicit, Size = 24)]
+  struct PROPVARIANT {
+    [FieldOffset(0)] public ushort vt;
+    [FieldOffset(8)] public IntPtr ptr;
+  }
+
+  [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+  interface IPropertyStore {
+    [PreserveSig] int GetCount(out uint cProps);
+    [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+    [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+    [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT propvar);
+    [PreserveSig] int Commit();
+  }
+
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+  static extern int SHGetPropertyStoreFromParsingName(string path, IntPtr pbc, int flags, ref Guid riid, out IPropertyStore store);
+
+  [DllImport("ole32.dll")]
+  static extern int PropVariantClear(ref PROPVARIANT pvar);
+
+  static Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+  static PROPERTYKEY PKEY_AppUserModel_ID = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+
+  public static void Set(string lnkPath, string appId) {
+    IPropertyStore ps;
+    int hr = SHGetPropertyStoreFromParsingName(lnkPath, IntPtr.Zero, 2, ref IID_IPropertyStore, out ps); // GPS_READWRITE
+    if (hr != 0 || ps == null) Marshal.ThrowExceptionForHR(hr != 0 ? hr : -2147467259);
+    try {
+      var pv = new PROPVARIANT { vt = 31, ptr = Marshal.StringToCoTaskMemUni(appId) }; // VT_LPWSTR
+      try {
+        Marshal.ThrowExceptionForHR(ps.SetValue(ref PKEY_AppUserModel_ID, ref pv));
+        Marshal.ThrowExceptionForHR(ps.Commit());
+      } finally {
+        PropVariantClear(ref pv);
+      }
+    } finally {
+      Marshal.ReleaseComObject(ps);
+    }
+  }
+}
+'@
+  }
+  [PearmiumShortcutAumid]::Set($lnkPath, $appId)
 }
 
 function Pear-GetDefaultBrowserSpec([string]$chromeExe) {
@@ -448,6 +694,7 @@ function Pear-UnregisterBrowser {
 $hasPolicyMutation = $LockExtensions -or $UnlockExtensions -or $ResetExtensions -or
                      $AllowUnsafeFlags -or $DenyUnsafeFlags -or
                      $EnableProcessIsolation -or $DisableProcessIsolation -or
+                     $EnableDedicatedIdentity -or $DisableDedicatedIdentity -or
                      $LockProxy -or $AllowSystemProxy -or
                      (@($AllowExtensions).Count -gt 0) -or (@($RemoveAllowedExtensions).Count -gt 0)
 
@@ -485,6 +732,8 @@ if (-not $isElevated) {
   if ($DenyUnsafeFlags) { $a += '-DenyUnsafeFlags' }
   if ($EnableProcessIsolation) { $a += '-EnableProcessIsolation' }
   if ($DisableProcessIsolation) { $a += '-DisableProcessIsolation' }
+  if ($EnableDedicatedIdentity) { $a += '-EnableDedicatedIdentity' }
+  if ($DisableDedicatedIdentity) { $a += '-DisableDedicatedIdentity' }
   if ($LockProxy) { $a += '-LockProxy' }
   if ($AllowSystemProxy) { $a += '-AllowSystemProxy' }
   if ($ShowPolicy) { $a += '-ShowPolicy' }
@@ -547,6 +796,7 @@ if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not
     if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
     if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
     if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+    if ($EnableDedicatedIdentity -and $DisableDedicatedIdentity) { throw 'cannot combine -EnableDedicatedIdentity and -DisableDedicatedIdentity' }
     if ($LockProxy -and $AllowSystemProxy) { throw 'cannot combine -LockProxy and -AllowSystemProxy' }
 
     $currentMode = Pear-GetRegStr $PEAR_REG 'ExtensionPolicyMode' 'locked'
@@ -577,6 +827,8 @@ if ($hasPolicyMutation -and -not $Uninstall -and -not $RegisterBrowser -and -not
     elseif ($AllowSystemProxy) { $pm = 'system' }
 
     Pear-ApplyPolicies $currentMode @($ids.ToArray()) $unsafe $iso $pm
+    if ($EnableDedicatedIdentity) { Pear-EnableDedicatedIdentity }
+    elseif ($DisableDedicatedIdentity) { Pear-DisableDedicatedIdentity }
     Pear-ShowPolicy
     Write-Host 'Restart Pearmium (or open chrome://policy and click Reload policies) for changes to take effect.'
     Pear-Done 0
@@ -596,7 +848,7 @@ if ($Uninstall) {
   Pear-RemoveManagedPolicies
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
   foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
-  foreach ($d in $PEAR_INSTALL, $PEAR_DATA) {
+  foreach ($d in $PEAR_INSTALL) {
     if (-not (Test-Path -LiteralPath $d)) { continue }
     $item = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
     if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -613,7 +865,15 @@ if ($Uninstall) {
     }
     Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
   }
-  Write-Host 'Pearmium is uninstalled. Profiles in %LOCALAPPDATA%\Chromium\User Data were left alone.'
+  if (Test-Path -LiteralPath $PEAR_DATA) {
+    # Preserve Tier 2 Profiles\ and Dropbox\ directories on uninstall.
+    foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
+      if ($child.Name -in @('Profiles', 'Dropbox')) { continue }
+      if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      Remove-Item -LiteralPath $child.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Write-Host 'Pearmium is uninstalled. Profiles in %LOCALAPPDATA%\Chromium\User Data and C:\ProgramData\Pearmium\{Profiles,Dropbox} were left alone.'
   Pear-Done 0
 }
 
@@ -651,6 +911,7 @@ try {
   if ($LockExtensions -and $UnlockExtensions) { throw 'cannot combine -LockExtensions and -UnlockExtensions' }
   if ($AllowUnsafeFlags -and $DenyUnsafeFlags) { throw 'cannot combine -AllowUnsafeFlags and -DenyUnsafeFlags' }
   if ($EnableProcessIsolation -and $DisableProcessIsolation) { throw 'cannot combine -EnableProcessIsolation and -DisableProcessIsolation' }
+  if ($EnableDedicatedIdentity -and $DisableDedicatedIdentity) { throw 'cannot combine -EnableDedicatedIdentity and -DisableDedicatedIdentity' }
   if ($LockProxy -and $AllowSystemProxy) { throw 'cannot combine -LockProxy and -AllowSystemProxy' }
 
   if (-not $Cpu) {
@@ -726,6 +987,8 @@ try {
   elseif ((Pear-GetRegStr $PEAR_REG 'ProxyMode' '') -eq '') { $pm = 'direct' }
 
   Pear-ApplyPolicies $mode @($ids.ToArray()) $unsafe $iso $pm
+  if ($EnableDedicatedIdentity) { Pear-EnableDedicatedIdentity }
+  elseif ($DisableDedicatedIdentity) { Pear-DisableDedicatedIdentity }
 
   $upd = Join-Path $PEAR_UPD 'pear-updater.ps1'
   $ntf = Join-Path $PEAR_UPD 'pear-notify.ps1'
@@ -760,13 +1023,16 @@ try {
   try { $state = Get-Content -LiteralPath (Join-Path $PEAR_DATA 'state.json') -Raw | ConvertFrom-Json } catch { }
 
   if (Test-Path -LiteralPath (Join-Path $PEAR_APP 'chrome.exe')) {
+    $chromeExe = Join-Path $PEAR_APP 'chrome.exe'
     $sh = New-Object -ComObject WScript.Shell
     foreach ($l in $PEAR_LNK) {
       $s = $sh.CreateShortcut($l)
-      $s.TargetPath = Join-Path $PEAR_APP 'chrome.exe'
+      $s.TargetPath = $chromeExe
       $s.WorkingDirectory = $PEAR_APP
+      $s.IconLocation = "$chromeExe,0"
       $s.Description = 'Pearmium'
       $s.Save()
+      try { Pear-SetShortcutAppId $l $PEAR_BROWSER_AUMID } catch { }
     }
     if (-not (Test-Path -LiteralPath $PEAR_UNINST)) { New-Item -Path $PEAR_UNINST -Force | Out-Null }
     $v = (Get-Item -LiteralPath (Join-Path $PEAR_APP 'chrome.exe')).VersionInfo.FileVersion

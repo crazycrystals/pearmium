@@ -134,8 +134,25 @@ function Pear-SecureDataDir {
   }
   # Reset descendants so inherited protected ACL from $PEAR_DATA replaces any
   # pre-existing explicit ACEs or non-admin owners without breaking file ACEs.
+  # CRITICAL (Tier 2): never /reset Profiles\ or Dropbox\, which carry strict
+  # protected DACLs denying BU access to browser profiles.
   foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
     Pear-AssertNoReparsePoint $child.FullName
+    if ($child.Name -eq 'Profiles') {
+      $t2Sid = Pear-RegValue 'DedicatedIdentitySid' ''
+      if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
+        $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $profAcl.SetSecurityDescriptorSddlForm("O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)")
+        Set-Acl -LiteralPath $child.FullName -AclObject $profAcl
+      }
+      continue
+    }
+    if ($child.Name -eq 'Dropbox') {
+      $boxAcl = New-Object System.Security.AccessControl.DirectorySecurity
+      $boxAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)')
+      Set-Acl -LiteralPath $child.FullName -AclObject $boxAcl
+      continue
+    }
     & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
     & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
