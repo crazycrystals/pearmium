@@ -223,7 +223,7 @@ PEAR_CURL_UI="-sS"
 if [ -t 2 ]; then
   PEAR_CURL_UI="--progress-bar"
 fi
-/usr/bin/curl -fL "$PEAR_CURL_UI" --max-time 1800 --retry 2 --retry-delay 3 \
+/usr/bin/curl -fL --proto '=https' --tlsv1.2 "$PEAR_CURL_UI" --max-time 1800 --retry 2 --retry-delay 3 \
   -o "$PEAR_TMP/$PEAR_ZIP" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$PEAR_ZIP" \
   || die "download failed"
 
@@ -362,7 +362,10 @@ chmod 700 "$PEAR_LAUNCHER"
 PEAR_HELPER="$PEAR_LOCAL/Pearmium Updater.app"
 PEAR_HELPER_EXE="$PEAR_HELPER/Contents/MacOS/Pearmium Updater"
 PEAR_HELPER_ID="com.pear.pearmium.updater"
-if [ -x "$PEAR_HELPER_EXE" ] && /usr/bin/codesign --verify --strict "$PEAR_HELPER" >/dev/null 2>&1; then
+PEAR_HELPER_REQ="identifier \"$PEAR_HELPER_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+if [ -x "$PEAR_HELPER_EXE" ] \
+   && /usr/bin/codesign --verify --deep --strict "$PEAR_HELPER" >/dev/null 2>&1 \
+   && /usr/bin/codesign --verify -R "=$PEAR_HELPER_REQ" "$PEAR_HELPER" >/dev/null 2>&1; then
   PEAR_PROGRAM="$PEAR_HELPER_EXE"
 else
   PEAR_PROGRAM="$PEAR_LAUNCHER"

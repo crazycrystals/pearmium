@@ -38,15 +38,15 @@ pear_load_conf() {
       PEAR_IDENTITY)    PEAR_IDENTITY="$val" ;;
       PEAR_INSTALL_DIR) PEAR_INSTALL_DIR="$val" ;;
       PEAR_PROFILE_DIR) PEAR_PROFILE_DIR="$val" ;;
-      PEAR_CSREQ)       PEAR_CSREQ="$val" ;;
     esac
   done < "$1"
 }
 pear_load_conf "$PEAR_CONF"
-case "${PEAR_BASEURL:-}" in
-  ''|https://*) ;;
-  *) PEAR_BASEURL="" ;;
-esac
+if [ -n "${PEAR_BASEURL:-}" ]; then
+  if ! printf '%s' "$PEAR_BASEURL" | /usr/bin/grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+    PEAR_BASEURL=""
+  fi
+fi
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_STAGE"
 exec >> "$PEAR_LOG" 2>&1
@@ -110,9 +110,32 @@ case "$PEAR_ARCH" in
 esac
 
 pear_curl() {
-  /usr/bin/curl -fsSL --max-time 1800 --retry 2 --retry-delay 3 "$@"
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 1800 --retry 2 --retry-delay 3 "$@"
 }
 
+pear_json_get() {
+  local json="$1" key="$2" fallback="${3:-}"
+  PEAR_JSON="$json" /usr/bin/osascript -l JavaScript - "$key" "$fallback" 2>/dev/null <<'PEARJXA'
+ObjC.import("Foundation");
+function run(argv) {
+  var raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PEAR_JSON")) || "";
+  var obj = JSON.parse(raw);
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) $.exit(1);
+  var key = String(argv[0]);
+  var fb = argv.length > 1 ? String(argv[1]) : "";
+  var val = obj[key];
+  if (val === undefined || val === null) {
+    if (fb === "__REQ__") $.exit(1);
+    return fb;
+  }
+  if (typeof val === "boolean") return val ? "1" : "0";
+  return String(val);
+}
+PEARJXA
+}
+
+PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
+PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
 PEAR_MAC_SIGNER_PUBKEY='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy1AIzCfkxBlyD8C+Zls8pGC92fR2+q8TKvuSLRcew8h3EuiTbk3h1Tm73y0fJoHaD4/eCfhwbFkgKspDfUgBhvZlNIIg5oHgJfaoIc+6SPpTVWGEdO4g0sKJ0CmK0NvdFWnW4u8IbJrpqJzRK8AD/C8zRjBLP26XktxQGvWvILNygtg/VylCub9mvaUu+2Nf0eXpn9xFDwi1Q4Rsl0Ecd14mNwPF4XtAAJe8l15jNAMAUgsk/qGhgvzSj6rmioqBmK9R9RJSR8kWNXuSCJwlzMqJkDkTFzKgeUsnnT7HTOAeIuo4AJGkiVQu/u1Da/UpCQnbNyejWZ5EuLOUZ9x0vb0ig/8Ob2L+ehaD5f/vKcofsSjVk1JfOpmXEx4ijeKRnjU3rZEJSO6stqGCBl9Xxk1dli3Y0mEaBq0Vm6Gkk61vM/dDEjP/WAfzYO2PynIi5xD2t4MF63QljSA0QPCDFTBb4aXV6uQ+r7N1w3HZMmLiDicKz56BRrOlAHOE+lfdAgMBAAE='
 
 pear_verify_manifest_sig() {
@@ -148,7 +171,7 @@ pear_fetch_status()   { pear_curl "$PEAR_BASEURL/status.json"; }
 # Resumable artifact download; caller verifies sha256 before promoting .part.
 pear_fetch_artifact() {
   local pear_rc
-  /usr/bin/curl -fsSL -C - --max-time 1800 --retry 2 --retry-delay 3 \
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 -C - --max-time 1800 --retry 2 --retry-delay 3 \
     -o "$2" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$1"
   pear_rc=$?
   # Let sha256 handle partial/416 cases (curl 22 = HTTP 416 already complete, 33 = range unsupported).
@@ -500,27 +523,6 @@ PEAR_MANIFEST=$(pear_verify_manifest_sig "$PEAR_MANIFEST_ENV") || {
 }
 echo "$PEAR_MANIFEST" | sed 's/^/    /'
 
-pear_json_get() {
-  local json="$1" key="$2" fallback="${3:-}"
-  PEAR_JSON="$json" /usr/bin/osascript -l JavaScript - "$key" "$fallback" 2>/dev/null <<'PEARJXA'
-ObjC.import("Foundation");
-function run(argv) {
-  var raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PEAR_JSON")) || "";
-  var obj = JSON.parse(raw);
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) $.exit(1);
-  var key = String(argv[0]);
-  var fb = argv.length > 1 ? String(argv[1]) : "";
-  var val = obj[key];
-  if (val === undefined || val === null) {
-    if (fb === "__REQ__") $.exit(1);
-    return fb;
-  }
-  if (typeof val === "boolean") return val ? "1" : "0";
-  return String(val);
-}
-PEARJXA
-}
-
 PEAR_VERSION=$(pear_json_get "$PEAR_MANIFEST" version __REQ__) || {
   pear_warn "malformed manifest"; exit 1; }
 PEAR_TAR_FILE=$(pear_json_get "$PEAR_MANIFEST" filename __REQ__) || {
@@ -734,6 +736,23 @@ if [ ! -f "$PEAR_CSREQ" ]; then
   pear_warn "cannot verify provenance - refusing (re-run 09-setup-autoupdate.sh)"
   exit 1
 fi
+pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ" -t 2>/dev/null || echo "")
+case "$pear_req" in
+  *"$PEAR_EXPECT_ID"*) ;;
+  *)
+    rm -rf "$PEAR_EXTRACT_DIR"
+    pear_warn "designated-requirement blob at $PEAR_CSREQ does not match pinned identifier - refusing"
+    exit 1
+    ;;
+esac
+case "$pear_req" in
+  *"$PEAR_EXPECT_LEAF"*) ;;
+  *)
+    rm -rf "$PEAR_EXTRACT_DIR"
+    pear_warn "designated-requirement blob at $PEAR_CSREQ does not match pinned leaf cert - refusing"
+    exit 1
+    ;;
+esac
 
 # 1. Is the signature structurally sound, all the way down? This is the check
 #    rcodesign cannot do on Linux, so it is the authoritative one.
