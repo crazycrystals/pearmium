@@ -147,9 +147,9 @@ pear_verify_manifest_sig() {
   env_ver=$(pear_json_get "$env_json" version "")
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX") || return 1
   chmod 700 "$tmp"
-  if ! printf '%s' "$payload" | /usr/bin/base64 -d > "$tmp/payload.json" \
-     || ! printf '%s' "$sig" | /usr/bin/base64 -d > "$tmp/sig.bin" \
-     || ! printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -d > "$tmp/pub.der" \
+  if ! printf '%s' "$payload" | /usr/bin/base64 -D > "$tmp/payload.json" \
+     || ! printf '%s' "$sig" | /usr/bin/base64 -D > "$tmp/sig.bin" \
+     || ! printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -D > "$tmp/pub.der" \
      || ! /usr/bin/openssl pkey -pubin -inform DER -in "$tmp/pub.der" -out "$tmp/pub.pem" >/dev/null 2>&1 \
      || ! /usr/bin/openssl dgst -sha256 -verify "$tmp/pub.pem" -signature "$tmp/sig.bin" "$tmp/payload.json" >/dev/null 2>&1; then
     rm -rf "$tmp"

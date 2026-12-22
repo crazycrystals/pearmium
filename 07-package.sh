@@ -211,6 +211,7 @@ PEAR_P12="$PEAR_ROOT/signing/pearsign.p12"
 PEAR_PASS_FILE="$PEAR_ROOT/signing/pearsign.pass"
 if [ -f "$PEAR_P12" ] && [ -f "$PEAR_PASS_FILE" ]; then
   PEAR_SIG_TMP=$(mktemp -d)
+  trap 'rm -rf "${PEAR_SIG_TMP:-}"' EXIT INT TERM
   chmod 700 "$PEAR_SIG_TMP"
   PEAR_P12_PASS=$(cat "$PEAR_PASS_FILE")
   export PEAR_P12_PASS
@@ -234,6 +235,8 @@ with open(sys.argv[4], "w", encoding="utf-8") as f:
 PYEOF
   mv -f "$PEAR_DIST/manifest.sig.json.tmp" "$PEAR_DIST/manifest.sig.json"
   rm -rf "$PEAR_SIG_TMP"
+  PEAR_SIG_TMP=""
+  trap - EXIT INT TERM
   echo "  signed envelope: $PEAR_DIST/manifest.sig.json"
 fi
 

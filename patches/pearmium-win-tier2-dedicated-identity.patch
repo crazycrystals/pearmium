@@ -125,7 +125,7 @@ index f228a8d..6062fa6 100644
    std::vector<wchar_t> block;
    for (const auto& [k, v] : env_map) {
      block.insert(block.end(), k.begin(), k.end());
-@@ -295,23 +307,400 @@ BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
+@@ -295,23 +307,395 @@ BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
    return sd.ToSelfRelative();
  }
  
@@ -224,11 +224,7 @@ index f228a8d..6062fa6 100644
 +bool EnsureSessionWindowStationAccess(DWORD target_session_id,
 +                                      const std::wstring& browser_sid_str) {
 +  static base::NoDestructor<base::Lock> lock;
-+  static base::NoDestructor<std::set<DWORD>> granted_sessions;
 +  base::AutoLock auto_lock(*lock);
-+  if (granted_sessions->contains(target_session_id)) {
-+    return true;
-+  }
 +
 +  std::optional<base::win::AccessToken> self_token =
 +      base::win::AccessToken::FromCurrentProcess(
@@ -286,7 +282,6 @@ index f228a8d..6062fa6 100644
 +    return false;
 +  }
 +
-+  granted_sessions->insert(target_session_id);
 +  return true;
 +}
 +

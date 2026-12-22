@@ -140,11 +140,11 @@ PEAR_ENV_VER=$(pear_json_get "$PEAR_ENV_JSON" version "")
 
 PEAR_SIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX")
 chmod 700 "$PEAR_SIG_DIR"
-printf '%s' "$PEAR_ENV_PAYLOAD" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/payload.json" \
+printf '%s' "$PEAR_ENV_PAYLOAD" | /usr/bin/base64 -D > "$PEAR_SIG_DIR/payload.json" \
   || { rm -rf "$PEAR_SIG_DIR"; die "invalid base64 manifest payload"; }
-printf '%s' "$PEAR_ENV_SIG" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/sig.bin" \
+printf '%s' "$PEAR_ENV_SIG" | /usr/bin/base64 -D > "$PEAR_SIG_DIR/sig.bin" \
   || { rm -rf "$PEAR_SIG_DIR"; die "invalid base64 manifest signature"; }
-printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -d > "$PEAR_SIG_DIR/pub.der" \
+printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -D > "$PEAR_SIG_DIR/pub.der" \
   || { rm -rf "$PEAR_SIG_DIR"; die "invalid embedded macOS public key"; }
 /usr/bin/openssl pkey -pubin -inform DER -in "$PEAR_SIG_DIR/pub.der" -out "$PEAR_SIG_DIR/pub.pem" >/dev/null 2>&1 \
   || { rm -rf "$PEAR_SIG_DIR"; die "cannot parse embedded macOS public key"; }
@@ -341,7 +341,7 @@ PEAR_IDENTITY=""
 if [ -f "$PEAR_LOCAL/updater.conf" ]; then
   PEAR_IDENTITY=$(/usr/bin/sed -n 's/^PEAR_IDENTITY="\(.*\)"$/\1/p' "$PEAR_LOCAL/updater.conf" | tail -1)
   case "$PEAR_IDENTITY" in
-    *'"'*|*'`'*|*'$'*|*'\\'*|*$'\n'*) PEAR_IDENTITY="" ;;
+    *'"'*|*'`'*|*'$'*|*'\\'*|*$PEAR_NL*) PEAR_IDENTITY="" ;;
   esac
 fi
 cat > "$PEAR_LOCAL/updater.conf" <<PEARCONF

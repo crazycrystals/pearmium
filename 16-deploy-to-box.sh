@@ -85,7 +85,11 @@ else
 fi
 
 pear_local_upd=$(git ls-files -z 'pear-*.sh' 'com.pear.*.plist' | xargs -0 sha256sum | LC_ALL=C sort)
-pear_remote_upd=$(ssh "$PEAR_BOX" "cd '$PEAR_REMOTE/site/updater' && sha256sum * | LC_ALL=C sort")
+pear_remote_upd=$(ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" <<'PEAREOF'
+set -eu
+cd -- "$1/site/updater" && sha256sum -- * | LC_ALL=C sort
+PEAREOF
+)
 if [ "$pear_remote_upd" = "$pear_local_upd" ]; then
   echo "  site/updater  : $(printf '%s\n' "$pear_local_upd" | wc -l | tr -d ' ') files byte-identical"
 else
@@ -95,15 +99,17 @@ else
 fi
 
 say "[4/4] upstream patch source on the box"
-pear_triv=$(ssh "$PEAR_BOX" "
-  if [ -d '$PEAR_REMOTE/trivalent/.git' ]; then
-    printf '%s %s %s' \
-      \"\$(git -C '$PEAR_REMOTE/trivalent' rev-parse --short HEAD)\" \
-      \"\$(git -C '$PEAR_REMOTE/trivalent' rev-parse --abbrev-ref HEAD)\" \
-      \"\$(find '$PEAR_REMOTE/trivalent/patches' -name '*.patch' | wc -l)\"
-  else
-    printf 'MISSING'
-  fi" 2>/dev/null || echo MISSING)
+pear_triv=$(ssh "$PEAR_BOX" bash -s -- "$PEAR_REMOTE" 2>/dev/null <<'PEAREOF' || echo MISSING
+if [ -d "$1/trivalent/.git" ]; then
+  printf '%s %s %s' \
+    "$(git -C "$1/trivalent" rev-parse --short HEAD)" \
+    "$(git -C "$1/trivalent" rev-parse --abbrev-ref HEAD)" \
+    "$(find "$1/trivalent/patches" -name '*.patch' | wc -l)"
+else
+  printf 'MISSING'
+fi
+PEAREOF
+)
 if [ "$pear_triv" = "MISSING" ]; then
   warn "no Trivalent checkout at $PEAR_REMOTE/trivalent (10-autobuild.sh will clone it on next run)"
 else

@@ -264,7 +264,11 @@ func runUpdater(_ extra: [String: String]) -> Int32 {
   let p = Process()
   p.executableURL = URL(fileURLWithPath: "/bin/bash")
   p.arguments = [updaterScript]
-  var env = ProcessInfo.processInfo.environment
+  let inherited = ProcessInfo.processInfo.environment
+  var env: [String: String] = [:]
+  for key in ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+    if let val = inherited[key] { env[key] = val }
+  }
   env["PATH"] = updaterPATH
   env["PEAR_NOTIFIER"] = selfExe
   for (key, value) in extra { env[key] = value }

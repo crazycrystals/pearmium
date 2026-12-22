@@ -529,7 +529,7 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
     Move-Item -LiteralPath $tree -Destination $PEAR_APP
     # Same-volume moves preserve the source DACL; reset so Application\ inherits
     # Program Files ACLs (including ALL APPLICATION PACKAGES for AppContainer).
-    & icacls.exe $PEAR_APP /reset /T /Q | Out-Null
+    & icacls.exe $PEAR_APP /reset /T /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset on $PEAR_APP failed ($LASTEXITCODE)" }
     # Re-verify where it LANDED. Antivirus quarantining one freshly written DLL,
     # or a cross-volume move that stopped half way, both show up here and nowhere

@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +901,362 @@
+@@ -887,6 +901,392 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -199,7 +199,11 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +                              base::FilePath* out_ico_path) {
 +  const base::FilePath dst_ico =
 +      app_icons_dir.Append(base::StrCat({base::UTF8ToWide(app_id), L".ico"}));
-+  if (base::PathExists(dst_ico) && RejectReparsePoint(dst_ico)) {
++  const DWORD dst_attrs = ::GetFileAttributesW(dst_ico.value().c_str());
++  if (dst_attrs != INVALID_FILE_ATTRIBUTES) {
++    if ((dst_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
++      return false;
++    }
 +    *out_ico_path = dst_ico;
 +    return true;
 +  }
@@ -218,11 +222,37 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  }
 +  const DWORD attrs = ::GetFileAttributesW(src_ico.value().c_str());
 +  if (attrs == INVALID_FILE_ATTRIBUTES ||
-+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++      (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
 +    return false;
 +  }
-+  if (!::CopyFileW(src_ico.value().c_str(), dst_ico.value().c_str(), FALSE)) {
++  HANDLE raw_src = ::CreateFileW(
++      src_ico.value().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
++      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw_src == INVALID_HANDLE_VALUE) {
 +    return false;
++  }
++  base::win::ScopedHandle src_handle(raw_src);
++  HANDLE raw_dst = ::CreateFileW(
++      dst_ico.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
++      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw_dst == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle dst_handle(raw_dst);
++  char buf[32768];
++  for (;;) {
++    DWORD nread = 0;
++    if (!::ReadFile(src_handle.get(), buf, sizeof(buf), &nread, nullptr)) {
++      return false;
++    }
++    if (nread == 0) {
++      break;
++    }
++    DWORD nwritten = 0;
++    if (!::WriteFile(dst_handle.get(), buf, nread, &nwritten, nullptr) ||
++        nwritten != nread) {
++      return false;
++    }
 +  }
 +  *out_ico_path = dst_ico;
 +  return true;

@@ -939,11 +939,12 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    g_test_quota_settings = settings;
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -124,7 +124,11 @@
+@@ -124,7 +124,12 @@
  #include "components/metrics_services_manager/metrics_services_manager.h"
  #include "components/metrics_services_manager/metrics_services_manager_client.h"
  #include "components/network_time/network_time_tracker.h"
 +#include "base/base64.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
 +#include "base/rand_util.h"
  #include "components/os_crypt/async/browser/os_crypt_async.h"
 +#include "content/public/browser/storage_partition.h"
@@ -961,7 +962,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
  #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
    os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
-@@ -1727,6 +1734,50 @@
+@@ -1727,6 +1734,51 @@
           scoped_refptr<os_crypt_async::Encryptor> encryptor) {
          base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
                                  base::TimeTicks::Now() - start_time);
@@ -1000,6 +1001,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +          if (key.size() == 32) {
 +            leveldb_env::SetEncryptionKey(base::span(key));
 +            content::StoragePartition::SetStorageServiceEncryptionKey(key);
++            OPENSSL_cleanse(key.data(), key.size());
 +          } else {
 +            content::StoragePartition::SetStorageServiceEncryptionKey(
 +                std::vector<uint8_t>(32, 0));
