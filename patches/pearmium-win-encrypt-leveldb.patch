@@ -74,7 +74,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +134,569 @@
+@@ -128,6 +134,659 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -91,6 +91,8 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +
 +constexpr char kPearSeqMagic[8] = {'P', 'E', 'A', 'R', 'S', 'E', 'Q', '1'};
 +constexpr size_t kPearSeqHeaderSize = 8;
++constexpr char kPearSeq2Magic[8] = {'P', 'E', 'A', 'R', 'S', 'E', 'Q', '2'};
++constexpr size_t kPearSeq2HeaderSize = 24;  // magic[8] + file_id[16]
 +constexpr uint32_t kPearSeqMaxFrameLen = 16 * 1024 * 1024;
 +
 +base::Lock& GetPearKeyLock() {
@@ -451,12 +453,51 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  EncryptedSeqWritableFile(const std::string& fname,
 +                           base::File f,
 +                           const uint8_t key[kPearKeySize],
-+                           bool write_header)
-+      : filename_(fname), file_(std::move(f)) {
++                           bool write_header,
++                           bool is_v2 = true)
++      : filename_(fname), file_(std::move(f)), is_v2_(write_header || is_v2) {
 +    memcpy(key_, key, kPearKeySize);
 +    if (write_header) {
-+      header_ok_ = file_.WriteAtCurrentPosAndCheck(
-+          base::as_byte_span(std::string_view(kPearSeqMagic, 8)));
++      base::RandBytes(base::span(file_id_));
++      uint8_t hdr[kPearSeq2HeaderSize] = {};
++      memcpy(hdr, kPearSeq2Magic, 8);
++      memcpy(hdr + 8, file_id_, 16);
++      header_ok_ = file_.WriteAtCurrentPosAndCheck(base::span(hdr));
++    } else if (is_v2_) {
++      uint8_t hdr[kPearSeq2HeaderSize] = {};
++      std::optional<size_t> n = file_.Read(0, base::span(hdr));
++      int64_t file_len = file_.GetLength();
++      if (n && *n == kPearSeq2HeaderSize &&
++          memcmp(hdr, kPearSeq2Magic, 8) == 0 &&
++          file_len >= static_cast<int64_t>(kPearSeq2HeaderSize)) {
++        memcpy(file_id_, hdr + 8, 16);
++        int64_t pos = static_cast<int64_t>(kPearSeq2HeaderSize);
++        bool scan_ok = true;
++        while (pos < file_len) {
++          uint8_t len_le[4] = {};
++          std::optional<size_t> r = file_.Read(pos, base::span(len_le));
++          if (!r || *r != 4) {
++            scan_ok = false;
++            break;
++          }
++          uint32_t plain_len = ReadLe32(len_le);
++          if (plain_len == 0 || plain_len > kPearSeqMaxFrameLen) {
++            scan_ok = false;
++            break;
++          }
++          int64_t frame_bytes =
++              4 + static_cast<int64_t>(kPearNonceSize) +
++              static_cast<int64_t>(plain_len) +
++              static_cast<int64_t>(kPearTagSize);
++          if (pos + frame_bytes > file_len) {
++            scan_ok = false;
++            break;
++          }
++          pos += frame_bytes;
++          frame_idx_++;
++        }
++        header_ok_ = scan_ok && file_.Seek(base::File::FROM_BEGIN, pos) == pos;
++      }
 +    } else {
 +      header_ok_ = file_.Seek(base::File::FROM_END, 0) != -1;
 +    }
@@ -482,17 +523,27 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +
 +      uint8_t len_le[4] = {};
 +      WriteLe32(len_le, static_cast<uint32_t>(chunk_len));
-+      uint8_t aad[12] = {};
-+      memcpy(aad, kPearSeqMagic, 8);
-+      memcpy(aad + 8, len_le, 4);
++      uint8_t aad[36] = {};
++      size_t aad_len = 0;
++      if (is_v2_) {
++        memcpy(aad, kPearSeq2Magic, 8);
++        memcpy(aad + 8, file_id_, 16);
++        WriteLe64(aad + 24, frame_idx_);
++        memcpy(aad + 32, len_le, 4);
++        aad_len = 36;
++      } else {
++        memcpy(aad, kPearSeqMagic, 8);
++        memcpy(aad + 8, len_le, 4);
++        aad_len = 12;
++      }
 +
 +      uint8_t nonce[kPearNonceSize] = {};
 +      base::RandBytes(base::span(nonce));
 +
 +      crypto::Aead aead(crypto::Aead::AES_256_GCM,
 +                        base::span<const uint8_t>(key_, kPearKeySize));
-+      std::vector<uint8_t> ct =
-+          aead.Seal(chunk, base::span(nonce), base::span(aad));
++      std::vector<uint8_t> ct = aead.Seal(
++          chunk, base::span(nonce), base::span(aad).first(aad_len));
 +      if (ct.size() != chunk_len + kPearTagSize) {
 +        return MakeIOError(filename_, "Seq encryption failed",
 +                           kWritableFileAppend);
@@ -503,6 +554,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +        base::File::Error error = base::File::GetLastFileError();
 +        return MakeIOError(filename_, base::File::ErrorToString(error),
 +                           kWritableFileAppend, error);
++      }
++      if (is_v2_) {
++        frame_idx_++;
 +      }
 +    }
 +    return Status::OK();
@@ -528,6 +582,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  std::string filename_;
 +  base::File file_;
 +  uint8_t key_[kPearKeySize];
++  uint8_t file_id_[16] = {};
++  uint64_t frame_idx_ = 0;
++  bool is_v2_ = true;
 +  bool header_ok_ = false;
 +};
 +
@@ -535,10 +592,23 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 + public:
 +  EncryptedSeqSequentialFile(const std::string& fname,
 +                             base::File f,
-+                             const uint8_t key[kPearKeySize])
-+      : filename_(fname), file_(std::move(f)) {
++                             const uint8_t key[kPearKeySize],
++                             bool is_v2)
++      : filename_(fname), file_(std::move(f)), is_v2_(is_v2) {
 +    memcpy(key_, key, kPearKeySize);
-+    file_.Seek(base::File::FROM_BEGIN, kPearSeqHeaderSize);
++    if (is_v2_) {
++      uint8_t hdr[kPearSeq2HeaderSize] = {};
++      std::optional<size_t> n = file_.Read(0, base::span(hdr));
++      if (n && *n == kPearSeq2HeaderSize &&
++          memcmp(hdr, kPearSeq2Magic, 8) == 0) {
++        memcpy(file_id_, hdr + 8, 16);
++        header_ok_ = file_.Seek(base::File::FROM_BEGIN, kPearSeq2HeaderSize) ==
++                     static_cast<int64_t>(kPearSeq2HeaderSize);
++      }
++    } else {
++      header_ok_ = file_.Seek(base::File::FROM_BEGIN, kPearSeqHeaderSize) ==
++                   static_cast<int64_t>(kPearSeqHeaderSize);
++    }
 +  }
 +
 +  ~EncryptedSeqSequentialFile() override {
@@ -589,6 +659,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  Status ReadNextFrame() {
 +    buf_.clear();
 +    buf_pos_ = 0;
++    if (!header_ok_) {
++      return Status::Corruption(filename_, "Invalid encrypted seq header");
++    }
 +    uint8_t header[4 + kPearNonceSize] = {};
 +    std::optional<size_t> got =
 +        file_.ReadAtCurrentPosNoBestEffort(base::span(header));
@@ -618,17 +691,30 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +      }
 +      total_ct += *r;
 +    }
-+    uint8_t aad[12] = {};
-+    memcpy(aad, kPearSeqMagic, 8);
-+    memcpy(aad + 8, header, 4);
++    uint8_t aad[36] = {};
++    size_t aad_len = 0;
++    if (is_v2_) {
++      memcpy(aad, kPearSeq2Magic, 8);
++      memcpy(aad + 8, file_id_, 16);
++      WriteLe64(aad + 24, frame_idx_);
++      memcpy(aad + 32, header, 4);
++      aad_len = 36;
++    } else {
++      memcpy(aad, kPearSeqMagic, 8);
++      memcpy(aad + 8, header, 4);
++      aad_len = 12;
++    }
 +
 +    crypto::Aead aead(crypto::Aead::AES_256_GCM,
 +                      base::span<const uint8_t>(key_, kPearKeySize));
-+    std::optional<std::vector<uint8_t>> plain =
-+        aead.Open(base::span(ct), base::span(header).subspan(size_t{4}, kPearNonceSize),
-+                  base::span(aad));
++    std::optional<std::vector<uint8_t>> plain = aead.Open(
++        base::span(ct), base::span(header).subspan(size_t{4}, kPearNonceSize),
++        base::span(aad).first(aad_len));
 +    if (!plain) {
 +      return Status::Corruption(filename_, "LevelDB seq GCM auth failed");
++    }
++    if (is_v2_) {
++      frame_idx_++;
 +    }
 +    buf_ = std::move(*plain);
 +    return Status::OK();
@@ -637,6 +723,10 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  std::string filename_;
 +  base::File file_;
 +  uint8_t key_[kPearKeySize];
++  uint8_t file_id_[16] = {};
++  uint64_t frame_idx_ = 0;
++  bool is_v2_ = false;
++  bool header_ok_ = false;
 +  std::vector<uint8_t> buf_;
 +  size_t buf_pos_ = 0;
 +};
@@ -695,17 +785,19 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return s;
  }
-@@ -960,6 +1557,20 @@
+@@ -960,6 +1557,22 @@
                         path, base::File::FLAG_OPEN | base::File::FLAG_READ),
                     MakeIOError, fname, "Unable to create sequential file",
                     kNewSequentialFile);
-+  if (PearFileHasMagic(&open_result, kPearSeqMagic)) {
++  const bool is_seq2 = PearFileHasMagic(&open_result, kPearSeq2Magic);
++  if (is_seq2 || PearFileHasMagic(&open_result, kPearSeqMagic)) {
 +    uint8_t key[kPearKeySize] = {};
 +    if (!GetPearEncryptionKey(key)) {
 +      return MakeIOError(fname, "Missing encryption key for LevelDB seq file",
 +                         kNewSequentialFile);
 +    }
-+    *result = new EncryptedSeqSequentialFile(fname, std::move(open_result), key);
++    *result = new EncryptedSeqSequentialFile(fname, std::move(open_result), key,
++                                             is_seq2);
 +    return Status::OK();
 +  }
 +  if (PearFileHasMagic(&open_result, kPearBlkMagic)) {
@@ -751,7 +843,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1637,28 @@
+@@ -1005,6 +1637,29 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
@@ -770,9 +862,10 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +                                             /*write_header=*/true);
 +      return Status::OK();
 +    }
-+    if (PearFileHasMagic(&rw_file, kPearSeqMagic)) {
++    const bool is_seq2 = PearFileHasMagic(&rw_file, kPearSeq2Magic);
++    if (is_seq2 || PearFileHasMagic(&rw_file, kPearSeqMagic)) {
 +      *result = new EncryptedSeqWritableFile(fname, std::move(rw_file), key,
-+                                             /*write_header=*/false);
++                                             /*write_header=*/false, is_seq2);
 +      return Status::OK();
 +    }
 +    rw_file.Close();

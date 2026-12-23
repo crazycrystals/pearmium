@@ -1,0 +1,1459 @@
+Pearmium Tier 2: Native file dialogs and Downloads brokered to the interactive user.
+
+OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
+- PearmiumBrowser has no Explorer shell state and cannot read the user's
+  profile, so Chromium's UtilWin dialog rendered a broken legacy picker that
+  could not reach the user's Downloads. Tier 2 browsers now send dialog,
+  download-commit, show-in-folder and open requests to elevation_service via
+  the otherwise-unused IElevator2::AcceptInvitation (no IDL/proxy change).
+- elevation_service authenticates the caller (Application\chrome.exe path +
+  SYSTEM-only CHROMIUM://ISOLATION and PEARMIUM://CALLER token attributes),
+  obtains the matching session's user token (WTSQueryUserToken, SID-checked),
+  and runs a short-lived Session-N helper as that user to show the native
+  Windows 11 IFileDialog defaulting to the user's Downloads.
+- All Dropbox file I/O is done while impersonating the browser (reading
+  requests) or the interactive user (staging uploads, committing downloads),
+  with FILE_FLAG_OPEN_REPARSE_POINT, single-link checks, CREATE_NEW results,
+  and depth/size/count caps. SYSTEM only writes its own BrokerState\<sid>.json
+  (SY/BA-only), which holds user-chosen save paths and the download folder so
+  a compromised browser cannot redirect writes elsewhere.
+- Committed downloads keep (or gain ZoneId=3) Mark-of-the-Web; "open" falls
+  back to "show in folder" for AssocIsDangerous types. Stale staged files are
+  pruned after 7 days.
+
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -11,7 +11,10 @@
+ #include <propsys.h>
+ #include <sddl.h>
+ #include <shlobj.h>
++#include <shellapi.h>
++#include <shlwapi.h>
+ #include <shobjidl.h>
++#include <wtsapi32.h>
+ #include <stdint.h>
+ #include <userenv.h>
+ #include <wrl/client.h>
+@@ -33,6 +36,7 @@
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/logging.h"
+@@ -48,6 +52,7 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/synchronization/lock.h"
++#include "base/time/time.h"
+ #include "base/types/expected.h"
+ #include "base/version_info/version_info.h"
+ #include "base/win/access_control_list.h"
+@@ -644,12 +649,15 @@
+   const base::FilePath downloads_dir = caller_dropbox.Append(L"Downloads");
+   const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
+   const base::FilePath app_icons_dir = caller_dropbox.Append(L"AppIcons");
++  const base::FilePath dialog_broker_dir =
++      caller_dropbox.Append(L"DialogBroker");
+ 
+   if (!CreateAndSecureDirectory(dropbox_root, dropbox_root_sddl) ||
+       !CreateAndSecureDirectory(caller_dropbox, dropbox_user_sddl) ||
+       !CreateAndSecureDirectory(downloads_dir, downloads_sddl) ||
+       !CreateAndSecureDirectory(uploads_dir, uploads_sddl) ||
+-      !CreateAndSecureDirectory(app_icons_dir, app_icons_sddl)) {
++      !CreateAndSecureDirectory(app_icons_dir, app_icons_sddl) ||
++      !CreateAndSecureDirectory(dialog_broker_dir, downloads_sddl)) {
+     return false;
+   }
+ 
+@@ -2063,8 +2071,980 @@
+   return S_OK;
+ }
+ 
++namespace {
++
++constexpr wchar_t kBrokerReqSuffix[] = L".req.json";
++constexpr wchar_t kBrokerDlgSuffix[] = L".dlg.json";
++constexpr wchar_t kBrokerOutSuffix[] = L".out.json";
++constexpr int64_t kBrokerMaxJsonBytes = 256 * 1024;
++constexpr double kBrokerStateTtlSeconds = 7 * 24 * 3600;
++constexpr uint64_t kBrokerMaxStageBytes = 4ull * 1024 * 1024 * 1024;
++constexpr int kBrokerMaxStageFiles = 5000;
++constexpr int kBrokerMaxStageDepth = 16;
++constexpr char kDefaultMotw[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
++
++// Impersonates `token` on the current thread for the lifetime of the object.
++// Must not be nested inside ScopedClientImpersonation.
++class ScopedTokenImpersonation {
++ public:
++  explicit ScopedTokenImpersonation(HANDLE token)
++      : ok_(::ImpersonateLoggedOnUser(token) != FALSE) {}
++  ScopedTokenImpersonation(const ScopedTokenImpersonation&) = delete;
++  ScopedTokenImpersonation& operator=(const ScopedTokenImpersonation&) =
++      delete;
++  ~ScopedTokenImpersonation() {
++    if (ok_) {
++      ::RevertToSelf();
++    }
++  }
++  bool ok() const { return ok_; }
++
++ private:
++  const bool ok_;
++};
++
++bool IsValidBrokerJobId(std::wstring_view id) {
++  if (id.size() != 32) {
++    return false;
++  }
++  return std::ranges::all_of(id, [](wchar_t ch) {
++    return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
++  });
++}
++
++std::wstring BrokerKey(const base::FilePath& path) {
++  return base::ToLowerASCII(path.value());
++}
++
++// Opens an existing regular file without following reparse points.
++bool OpenRegularFile(const base::FilePath& path,
++                     DWORD access,
++                     DWORD share,
++                     bool require_single_link,
++                     base::win::ScopedHandle* out) {
++  HANDLE raw = ::CreateFileW(path.value().c_str(), access, share, nullptr,
++                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
++                             nullptr);
++  if (raw == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle handle(raw);
++  BY_HANDLE_FILE_INFORMATION info = {};
++  if (!::GetFileInformationByHandle(handle.get(), &info) ||
++      (info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      (require_single_link && info.nNumberOfLinks != 1)) {
++    return false;
++  }
++  *out = std::move(handle);
++  return true;
++}
++
++bool ReadBrokerFile(const base::FilePath& path, std::string* out) {
++  base::win::ScopedHandle handle;
++  if (!OpenRegularFile(path, GENERIC_READ, FILE_SHARE_READ,
++                       /*require_single_link=*/true, &handle)) {
++    return false;
++  }
++  LARGE_INTEGER size = {};
++  if (!::GetFileSizeEx(handle.get(), &size) || size.QuadPart < 0 ||
++      size.QuadPart > kBrokerMaxJsonBytes) {
++    return false;
++  }
++  std::string data(static_cast<size_t>(size.QuadPart), '\0');
++  DWORD total = 0;
++  while (total < data.size()) {
++    DWORD nread = 0;
++    if (!::ReadFile(handle.get(), data.data() + total,
++                    static_cast<DWORD>(data.size() - total), &nread,
++                    nullptr) ||
++        nread == 0) {
++      return false;
++    }
++    total += nread;
++  }
++  *out = std::move(data);
++  return true;
++}
++
++// Replaces `path` with a brand-new file. The old directory entry (which may be
++// a hardlink or symlink planted by a less trusted writer) is only unlinked.
++bool WriteNewBrokerFile(const base::FilePath& path, std::string_view data) {
++  ::DeleteFileW(path.value().c_str());
++  HANDLE raw = ::CreateFileW(
++      path.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
++      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle handle(raw);
++  DWORD written = 0;
++  return ::WriteFile(handle.get(), data.data(), static_cast<DWORD>(data.size()),
++                     &written, nullptr) &&
++         written == data.size();
++}
++
++std::optional<base::DictValue> ParseBrokerJson(const std::string& raw) {
++  return base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
++}
++
++bool WriteBrokerJson(const base::FilePath& path, const base::DictValue& dict) {
++  std::string json;
++  return base::JSONWriter::Write(dict, &json) && WriteNewBrokerFile(path, json);
++}
++
++bool IsTrustedChromeCaller(const base::Process& caller_proc) {
++  wchar_t caller_path_buf[MAX_PATH * 4] = {};
++  DWORD caller_len = static_cast<DWORD>(std::size(caller_path_buf));
++  if (!::QueryFullProcessImageNameW(caller_proc.Handle(), 0, caller_path_buf,
++                                    &caller_len)) {
++    return false;
++  }
++  base::FilePath self_exe;
++  if (!base::PathService::Get(base::FILE_EXE, &self_exe)) {
++    return false;
++  }
++  const base::FilePath caller_path(caller_path_buf);
++  // elevation_service.exe lives in Application\<version>\.
++  const base::FilePath expected =
++      self_exe.DirName().DirName().Append(L"chrome.exe");
++  return base::FilePath::CompareEqualIgnoreCase(caller_path.value(),
++                                                expected.value());
++}
++
++// Only SYSTEM can attach CHROMIUM://ISOLATION and PEARMIUM://CALLER, so their
++// presence proves the caller is a Tier 2 browser launched by this service.
++bool GetCallerTier2BrokerInfo(const base::Process& caller_proc,
++                              std::wstring* out_caller_sid,
++                              DWORD* out_session_id) {
++  std::optional<base::win::AccessToken> token =
++      base::win::AccessToken::FromProcess(caller_proc.Handle(),
++                                          /*impersonation=*/false, TOKEN_QUERY);
++  if (!token ||
++      !token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++    return false;
++  }
++  auto sa = token->GetSecurityAttribute(L"PEARMIUM://CALLER");
++  if (!sa.has_value() || !sa->is_string() || sa->values().empty()) {
++    return false;
++  }
++  const std::wstring sid_str = sa->values().front();
++  if (!base::win::Sid::FromSddlString(sid_str).has_value()) {
++    return false;
++  }
++  DWORD session_id = 0;
++  DWORD ret_len = 0;
++  if (!::GetTokenInformation(token->get(), TokenSessionId, &session_id,
++                             sizeof(session_id), &ret_len) ||
++      session_id == 0) {
++    return false;
++  }
++  *out_caller_sid = sid_str;
++  *out_session_id = session_id;
++  return true;
++}
++
++bool OpenInteractiveUserToken(DWORD session_id,
++                              const std::wstring& expected_sid,
++                              base::win::ScopedHandle* out_token) {
++  HANDLE raw_user_token = nullptr;
++  if (!::WTSQueryUserToken(session_id, &raw_user_token)) {
++    PLOG(ERROR) << "Tier 2 broker: WTSQueryUserToken failed for session "
++                << session_id;
++    return false;
++  }
++  base::win::ScopedHandle user_token(raw_user_token);
++  std::optional<base::win::AccessToken> wrapped =
++      base::win::AccessToken::FromToken(user_token.get(), TOKEN_QUERY);
++  if (!wrapped) {
++    return false;
++  }
++  std::optional<std::wstring> actual_sid = wrapped->User().ToSddlString();
++  if (!actual_sid ||
++      !base::FilePath::CompareEqualIgnoreCase(*actual_sid, expected_sid)) {
++    LOG(ERROR) << "Tier 2 broker: session user does not match caller SID.";
++    return false;
++  }
++  *out_token = std::move(user_token);
++  return true;
++}
++
++bool SpawnUserBrokerHelper(HANDLE user_token,
++                           const base::FilePath& req_path,
++                           const std::string& action,
++                           const base::FilePath& target,
++                           DWORD timeout_ms) {
++  base::FilePath self_exe;
++  if (!base::PathService::Get(base::FILE_EXE, &self_exe)) {
++    return false;
++  }
++  LPVOID env = nullptr;
++  if (!::CreateEnvironmentBlock(&env, user_token, FALSE)) {
++    PLOG(ERROR) << "Tier 2 broker: CreateEnvironmentBlock failed.";
++    return false;
++  }
++  absl::Cleanup destroy_env = [&env] { ::DestroyEnvironmentBlock(env); };
++
++  base::CommandLine cmd(self_exe);
++  cmd.AppendSwitchNative(switches::kBrokerFileDialogSwitch, req_path.value());
++  cmd.AppendSwitchASCII(switches::kBrokerActionSwitch, action);
++  if (!target.empty()) {
++    cmd.AppendSwitchPath(switches::kBrokerTargetSwitch, target);
++  }
++  std::wstring cmd_str = cmd.GetCommandLineString();
++
++  STARTUPINFOW si = {};
++  si.cb = sizeof(si);
++  wchar_t desktop[] = L"WinSta0\\Default";
++  si.lpDesktop = desktop;
++  PROCESS_INFORMATION pi = {};
++  if (!::CreateProcessAsUserW(
++          user_token, self_exe.value().c_str(), cmd_str.data(), nullptr,
++          nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env,
++          self_exe.DirName().value().c_str(), &si, &pi)) {
++    PLOG(ERROR) << "Tier 2 broker: CreateProcessAsUserW failed.";
++    return false;
++  }
++  base::win::ScopedProcessInformation scoped_pi(pi);
++  if (::WaitForSingleObject(scoped_pi.process_handle(), timeout_ms) !=
++      WAIT_OBJECT_0) {
++    ::TerminateProcess(scoped_pi.process_handle(), 1);
++    return false;
++  }
++  DWORD exit_code = 1;
++  return ::GetExitCodeProcess(scoped_pi.process_handle(), &exit_code) &&
++         exit_code == 0;
++}
++
++bool CopyHandleToHandle(HANDLE src, HANDLE dst, uint64_t* budget) {
++  std::vector<char> buf(64 * 1024);
++  for (;;) {
++    DWORD nread = 0;
++    if (!::ReadFile(src, buf.data(), static_cast<DWORD>(buf.size()), &nread,
++                    nullptr)) {
++      return false;
++    }
++    if (nread == 0) {
++      return true;
++    }
++    if (budget) {
++      if (nread > *budget) {
++        return false;
++      }
++      *budget -= nread;
++    }
++    DWORD nwritten = 0;
++    if (!::WriteFile(dst, buf.data(), nread, &nwritten, nullptr) ||
++        nwritten != nread) {
++      return false;
++    }
++  }
++}
++
++bool CreateNewRegularFile(const base::FilePath& path,
++                          base::win::ScopedHandle* out) {
++  HANDLE raw = ::CreateFileW(
++      path.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
++      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  out->Set(raw);
++  return true;
++}
++
++// Must run while impersonating the interactive user.
++bool CopyFileAsUser(const base::FilePath& src,
++                    const base::FilePath& dst,
++                    uint64_t* budget) {
++  base::win::ScopedHandle src_handle;
++  base::win::ScopedHandle dst_handle;
++  return OpenRegularFile(src, GENERIC_READ,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         /*require_single_link=*/false, &src_handle) &&
++         CreateNewRegularFile(dst, &dst_handle) &&
++         CopyHandleToHandle(src_handle.get(), dst_handle.get(), budget);
++}
++
++// Must run while impersonating the interactive user. Skips reparse points.
++bool CopyTreeAsUser(const base::FilePath& src_dir,
++                    const base::FilePath& dst_dir,
++                    int depth,
++                    int* files_left,
++                    uint64_t* budget) {
++  if (depth > kBrokerMaxStageDepth ||
++      !::CreateDirectoryW(dst_dir.value().c_str(), nullptr)) {
++    return false;
++  }
++  WIN32_FIND_DATAW fd = {};
++  HANDLE find = ::FindFirstFileExW(src_dir.Append(L"*").value().c_str(),
++                                   FindExInfoBasic, &fd, FindExSearchNameMatch,
++                                   nullptr, 0);
++  if (find == INVALID_HANDLE_VALUE) {
++    return true;
++  }
++  absl::Cleanup close_find = [find] { ::FindClose(find); };
++  do {
++    const std::wstring_view name(fd.cFileName);
++    if (name == L"." || name == L".." ||
++        (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++      continue;
++    }
++    const base::FilePath src = src_dir.Append(fd.cFileName);
++    const base::FilePath dst = dst_dir.Append(fd.cFileName);
++    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++      if (!CopyTreeAsUser(src, dst, depth + 1, files_left, budget)) {
++        return false;
++      }
++    } else {
++      if (--*files_left < 0 || !CopyFileAsUser(src, dst, budget)) {
++        return false;
++      }
++    }
++  } while (::FindNextFileW(find, &fd));
++  return true;
++}
++
++// Must run while impersonating the interactive user. Deletes regular files
++// older than the broker TTL and then any directories left empty.
++void PruneStaleFilesAsUser(const base::FilePath& dir, int depth) {
++  WIN32_FIND_DATAW fd = {};
++  HANDLE find = ::FindFirstFileExW(dir.Append(L"*").value().c_str(),
++                                   FindExInfoBasic, &fd, FindExSearchNameMatch,
++                                   nullptr, 0);
++  if (find == INVALID_HANDLE_VALUE) {
++    return;
++  }
++  absl::Cleanup close_find = [find] { ::FindClose(find); };
++  const base::Time cutoff =
++      base::Time::Now() - base::Seconds(kBrokerStateTtlSeconds);
++  do {
++    const std::wstring_view name(fd.cFileName);
++    if (name == L"." || name == L".." ||
++        (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++      continue;
++    }
++    const base::FilePath child = dir.Append(fd.cFileName);
++    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++      if (depth > 0) {
++        PruneStaleFilesAsUser(child, depth - 1);
++        ::RemoveDirectoryW(child.value().c_str());
++      }
++    } else if (base::Time::FromFileTime(fd.ftLastWriteTime) < cutoff &&
++               !base::EndsWith(name, L".crdownload",
++                               base::CompareCase::INSENSITIVE_ASCII)) {
++      ::DeleteFileW(child.value().c_str());
++    }
++  } while (::FindNextFileW(find, &fd));
++}
++
++base::FilePath GetUserDownloadsFolder(HANDLE user_token) {
++  PWSTR raw = nullptr;
++  if (FAILED(::SHGetKnownFolderPath(FOLDERID_Downloads, 0, user_token, &raw)) ||
++      !raw) {
++    return base::FilePath();
++  }
++  base::FilePath path(raw);
++  ::CoTaskMemFree(raw);
++  return path;
++}
++
++// Must run while impersonating the interactive user. Copies a finished Tier 2
++// download out of the Dropbox into the user's chosen (or default) location,
++// preserving (or adding) Mark-of-the-Web. The Dropbox copy is kept so the
++// browser's DownloadItem stays valid; it is pruned after the TTL.
++bool CommitDownloadAsUser(HANDLE user_token,
++                          const base::FilePath& staged,
++                          const base::FilePath& chosen_dest,
++                          const base::FilePath& commit_dir,
++                          base::FilePath* out_final) {
++  base::win::ScopedHandle src;
++  if (!OpenRegularFile(staged, GENERIC_READ, FILE_SHARE_READ,
++                       /*require_single_link=*/false, &src)) {
++    return false;
++  }
++  std::string motw;
++  {
++    base::win::ScopedHandle ads;
++    const base::FilePath ads_path(staged.value() + L":Zone.Identifier");
++    if (OpenRegularFile(ads_path, GENERIC_READ, FILE_SHARE_READ,
++                        /*require_single_link=*/false, &ads)) {
++      char buf[4096];
++      DWORD nread = 0;
++      if (::ReadFile(ads.get(), buf, sizeof(buf), &nread, nullptr)) {
++        motw.assign(buf, nread);
++      }
++    }
++  }
++  if (motw.find("ZoneId=") == std::string::npos) {
++    motw = kDefaultMotw;
++  }
++
++  base::FilePath final_dest = chosen_dest;
++  base::win::ScopedHandle dst;
++  if (!final_dest.empty()) {
++    // The user picked this exact path (and confirmed any overwrite prompt).
++    HANDLE raw = ::CreateFileW(
++        final_dest.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (raw == INVALID_HANDLE_VALUE) {
++      return false;
++    }
++    dst.Set(raw);
++  } else {
++    base::FilePath dir = commit_dir;
++    if (dir.empty() || !base::DirectoryExists(dir)) {
++      dir = GetUserDownloadsFolder(user_token);
++    }
++    if (dir.empty()) {
++      return false;
++    }
++    const base::FilePath base_name = staged.BaseName();
++    for (int attempt = 0; attempt < 100 && !dst.is_valid(); ++attempt) {
++      const base::FilePath candidate =
++          attempt == 0
++              ? dir.Append(base_name)
++              : dir.Append(base_name.InsertBeforeExtension(base::StrCat(
++                    {L" (", base::NumberToWString(attempt), L")"})));
++      if (CreateNewRegularFile(candidate, &dst)) {
++        final_dest = candidate;
++      } else if (::GetLastError() != ERROR_FILE_EXISTS) {
++        return false;
++      }
++    }
++    if (!dst.is_valid()) {
++      return false;
++    }
++  }
++  BY_HANDLE_FILE_INFORMATION info = {};
++  if (!::GetFileInformationByHandle(dst.get(), &info) ||
++      (info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      !CopyHandleToHandle(src.get(), dst.get(), /*budget=*/nullptr)) {
++    return false;
++  }
++  dst.Close();
++  {
++    const base::FilePath ads_path(final_dest.value() + L":Zone.Identifier");
++    HANDLE raw = ::CreateFileW(ads_path.value().c_str(), GENERIC_WRITE, 0,
++                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
++                               nullptr);
++    if (raw != INVALID_HANDLE_VALUE) {
++      base::win::ScopedHandle ads(raw);
++      DWORD written = 0;
++      ::WriteFile(ads.get(), motw.data(), static_cast<DWORD>(motw.size()),
++                  &written, nullptr);
++    }
++  }
++  *out_final = final_dest;
++  return true;
++}
++
++// Persistent broker state lives in a SYSTEM/Administrators-only directory so
++// user-chosen destinations can never be supplied or altered by the browser.
++base::Lock& GetBrokerStateLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++
++base::FilePath GetBrokerStatePath(const base::FilePath& pear_root,
++                                  const std::wstring& caller_sid) {
++  const base::FilePath dir = pear_root.Append(L"BrokerState");
++  if (!CreateAndSecureDirectory(
++          dir, L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
++    return base::FilePath();
++  }
++  return dir.Append(base::StrCat({caller_sid, L".json"}));
++}
++
++base::DictValue LoadBrokerState(const base::FilePath& path) {
++  base::DictValue state;
++  std::string raw;
++  if (!path.empty() && ReadBrokerFile(path, &raw)) {
++    if (std::optional<base::DictValue> parsed = ParseBrokerJson(raw)) {
++      state = std::move(*parsed);
++    }
++  }
++  const double now = base::Time::Now().InSecondsFSinceUnixEpoch();
++  for (const char* map_name : {"saves", "done"}) {
++    base::DictValue* map = state.EnsureDict(map_name);
++    std::vector<std::string> stale;
++    for (const auto [key, value] : *map) {
++      const base::DictValue* entry = value.GetIfDict();
++      if (!entry ||
++          now - entry->FindDouble("t").value_or(0) > kBrokerStateTtlSeconds) {
++        stale.push_back(key);
++      }
++    }
++    for (const std::string& key : stale) {
++      map->Remove(key);
++    }
++  }
++  return state;
++}
++
++bool SaveBrokerState(const base::FilePath& path, const base::DictValue& state) {
++  std::string json;
++  return !path.empty() && base::JSONWriter::Write(state, &json) &&
++         base::ImportantFileWriter::WriteFileAtomically(path, json);
++}
++
++void PutBrokerEntry(base::DictValue& state,
++                    const char* map_name,
++                    const base::FilePath& key_path,
++                    const base::FilePath& dest) {
++  base::DictValue entry;
++  entry.Set("dest", base::WideToUTF8(dest.value()));
++  entry.Set("t", base::Time::Now().InSecondsFSinceUnixEpoch());
++  state.EnsureDict(map_name)->Set(base::WideToUTF8(BrokerKey(key_path)),
++                                  std::move(entry));
++}
++
++base::FilePath TakeBrokerEntry(base::DictValue& state,
++                               const char* map_name,
++                               const base::FilePath& key_path,
++                               bool remove) {
++  base::DictValue* map = state.EnsureDict(map_name);
++  const std::string key = base::WideToUTF8(BrokerKey(key_path));
++  const base::DictValue* entry = map->FindDict(key);
++  const std::string* dest = entry ? entry->FindString("dest") : nullptr;
++  base::FilePath result =
++      dest ? base::FilePath(base::UTF8ToWide(*dest)) : base::FilePath();
++  if (remove) {
++    map->Remove(key);
++  }
++  return result;
++}
++
++bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
++  return parent.IsParent(path) && !path.ReferencesParent();
++}
++
++}  // namespace
++
+ HRESULT Elevator::AcceptInvitation(const wchar_t* server_name) {
+-  return E_NOTIMPL;
++  // Pearmium Tier 2 reuses this otherwise-unimplemented method as a file
++  // dialog / download broker so no IDL or proxy changes are required.
++  constexpr std::wstring_view kBrokerPrefix = L"pearmium-broker-v1:";
++  if (!server_name) {
++    return E_INVALIDARG;
++  }
++  const std::wstring_view req(server_name);
++  if (!req.starts_with(kBrokerPrefix)) {
++    return E_NOTIMPL;
++  }
++  const std::wstring job_id(req.substr(kBrokerPrefix.size()));
++  if (!IsValidBrokerJobId(job_id)) {
++    return E_INVALIDARG;
++  }
++
++  base::FilePath program_data;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
++    return E_FAIL;
++  }
++  const base::FilePath pear_root = program_data.Append(L"Pearmium");
++
++  std::wstring caller_sid;
++  DWORD session_id = 0;
++  std::string raw_req;
++  base::FilePath req_path;
++  base::FilePath broker_dir;
++  {
++    ScopedClientImpersonation impersonate;
++    if (!impersonate.is_valid()) {
++      return E_ACCESSDENIED;
++    }
++    const base::Process calling_proc = GetCallingProcess();
++    if (!calling_proc.IsValid() || !IsTrustedChromeCaller(calling_proc) ||
++        !GetCallerTier2BrokerInfo(calling_proc, &caller_sid, &session_id)) {
++      return E_ACCESSDENIED;
++    }
++    broker_dir = pear_root.Append(L"Dropbox")
++                     .Append(caller_sid)
++                     .Append(L"DialogBroker");
++    req_path = broker_dir.Append(job_id + kBrokerReqSuffix);
++    // Read the request with the browser's own rights.
++    if (!ReadBrokerFile(req_path, &raw_req)) {
++      return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++    }
++  }
++  const base::FilePath caller_dropbox = broker_dir.DirName();
++  const base::FilePath downloads_dir = caller_dropbox.Append(L"Downloads");
++  const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
++  if (!RejectReparsePoint(caller_dropbox) || !RejectReparsePoint(broker_dir) ||
++      !RejectReparsePoint(downloads_dir) || !RejectReparsePoint(uploads_dir)) {
++    return E_ACCESSDENIED;
++  }
++  std::optional<base::DictValue> request = ParseBrokerJson(raw_req);
++  const std::string* action = request ? request->FindString("action") : nullptr;
++  if (!action) {
++    return E_INVALIDARG;
++  }
++
++  base::win::ScopedHandle user_token;
++  if (!OpenInteractiveUserToken(session_id, caller_sid, &user_token)) {
++    return E_ACCESSDENIED;
++  }
++  const base::FilePath out_path = broker_dir.Append(job_id + kBrokerOutSuffix);
++  const base::FilePath state_path = GetBrokerStatePath(pear_root, caller_sid);
++  base::AutoLock state_lock(GetBrokerStateLock());
++  base::DictValue state = LoadBrokerState(state_path);
++
++  if (*action == "select_file") {
++    const int type = request->FindInt("type").value_or(0);
++    if (type < 1 || type > 6) {
++      return E_INVALIDARG;
++    }
++    if (!SpawnUserBrokerHelper(user_token.get(), req_path, *action,
++                               base::FilePath(),
++                               /*timeout_ms=*/2 * 60 * 60 * 1000)) {
++      return E_FAIL;
++    }
++    ScopedTokenImpersonation as_user(user_token.get());
++    if (!as_user.ok()) {
++      return E_ACCESSDENIED;
++    }
++    const base::FilePath dlg_path =
++        broker_dir.Append(job_id + kBrokerDlgSuffix);
++    std::string raw_dlg;
++    const bool have_dlg = ReadBrokerFile(dlg_path, &raw_dlg);
++    ::DeleteFileW(dlg_path.value().c_str());
++    std::optional<base::DictValue> dlg =
++        have_dlg ? ParseBrokerJson(raw_dlg) : std::nullopt;
++    const base::ListValue* picked = dlg ? dlg->FindList("paths") : nullptr;
++
++    base::DictValue out;
++    base::ListValue out_paths;
++    out.Set("filter_index", dlg ? dlg->FindInt("filter_index").value_or(0) : 0);
++    if (picked && !picked->empty() && dlg->FindBool("ok").value_or(false)) {
++      const base::FilePath stage_root =
++          (type == 4 ? downloads_dir : uploads_dir).Append(L".pear_stage");
++      const base::FilePath stage_job = stage_root.Append(job_id);
++      PruneStaleFilesAsUser(stage_root, /*depth=*/kBrokerMaxStageDepth);
++      ::CreateDirectoryW(stage_root.value().c_str(), nullptr);
++      if (!::CreateDirectoryW(stage_job.value().c_str(), nullptr)) {
++        return E_FAIL;
++      }
++      int files_left = kBrokerMaxStageFiles;
++      uint64_t budget = kBrokerMaxStageBytes;
++      int idx = 0;
++      for (const base::Value& entry : *picked) {
++        const std::string* utf8 = entry.GetIfString();
++        if (!utf8 || utf8->empty()) {
++          continue;
++        }
++        const base::FilePath user_path(base::UTF8ToWide(*utf8));
++        if (!user_path.IsAbsolute() || user_path.ReferencesParent()) {
++          continue;
++        }
++        if (type == 4) {
++          // SELECT_SAVEAS_FILE: the browser writes into the Dropbox and the
++          // commit step copies it to the user's chosen destination.
++          const base::FilePath staged = stage_job.Append(user_path.BaseName());
++          PutBrokerEntry(state, "saves", staged, user_path);
++          out_paths.Append(base::WideToUTF8(staged.value()));
++          break;
++        }
++        if (type == 1 || type == 3) {
++          // Folder picks (e.g. the download location setting) cannot be
++          // written by PearmiumBrowser; remember the folder for commits and
++          // hand the browser its writable Dropbox folder instead.
++          state.Set("commit_dir", base::WideToUTF8(user_path.value()));
++          out_paths.Append(base::WideToUTF8(downloads_dir.value()));
++          break;
++        }
++        const base::FilePath item_dir =
++            stage_job.Append(base::NumberToWString(idx++));
++        if (!::CreateDirectoryW(item_dir.value().c_str(), nullptr)) {
++          continue;
++        }
++        const base::FilePath staged = item_dir.Append(user_path.BaseName());
++        const bool copied =
++            type == 2 ? CopyTreeAsUser(user_path, staged, 0, &files_left,
++                                       &budget)
++                      : (--files_left >= 0 &&
++                         CopyFileAsUser(user_path, staged, &budget));
++        if (copied) {
++          out_paths.Append(base::WideToUTF8(staged.value()));
++        }
++        if (type == 2) {
++          break;
++        }
++      }
++    }
++    out.Set("ok", !out_paths.empty());
++    out.Set("paths", std::move(out_paths));
++    if (!WriteBrokerJson(out_path, out)) {
++      return E_FAIL;
++    }
++    SaveBrokerState(state_path, state);
++    return S_OK;
++  }
++
++  const std::string* path_utf8 = request->FindString("path");
++  const base::FilePath req_target =
++      path_utf8 ? base::FilePath(base::UTF8ToWide(*path_utf8))
++                : base::FilePath();
++
++  if (*action == "commit_download") {
++    if (!IsStrictlyUnder(downloads_dir, req_target)) {
++      return E_ACCESSDENIED;
++    }
++    const base::FilePath chosen =
++        TakeBrokerEntry(state, "saves", req_target, /*remove=*/true);
++    const std::string* commit_dir = state.FindString("commit_dir");
++    base::FilePath final_dest;
++    {
++      ScopedTokenImpersonation as_user(user_token.get());
++      if (!as_user.ok() ||
++          !CommitDownloadAsUser(
++              user_token.get(), req_target, chosen,
++              commit_dir ? base::FilePath(base::UTF8ToWide(*commit_dir))
++                         : base::FilePath(),
++              &final_dest)) {
++        return E_FAIL;
++      }
++      PruneStaleFilesAsUser(downloads_dir, /*depth=*/kBrokerMaxStageDepth);
++    }
++    PutBrokerEntry(state, "done", req_target, final_dest);
++    SaveBrokerState(state_path, state);
++    return S_OK;
++  }
++
++  if (*action == "show_in_folder" || *action == "open_item") {
++    base::FilePath resolved =
++        TakeBrokerEntry(state, "done", req_target, /*remove=*/false);
++    if (resolved.empty()) {
++      if (!IsStrictlyUnder(caller_dropbox, req_target)) {
++        return E_ACCESSDENIED;
++      }
++      resolved = req_target;
++    }
++    std::string helper_action = *action;
++    if (helper_action == "open_item" &&
++        ::AssocIsDangerous(resolved.Extension().c_str())) {
++      // Never launch executable content on behalf of the isolated browser;
++      // reveal it in Explorer so the user decides.
++      helper_action = "show_in_folder";
++    }
++    return SpawnUserBrokerHelper(user_token.get(), req_path, helper_action,
++                                 resolved, /*timeout_ms=*/60 * 1000)
++               ? S_OK
++               : E_FAIL;
++  }
++
++  if (*action == "open_downloads_folder") {
++    const std::string* commit_dir = state.FindString("commit_dir");
++    base::FilePath target =
++        commit_dir ? base::FilePath(base::UTF8ToWide(*commit_dir))
++                   : base::FilePath();
++    {
++      ScopedTokenImpersonation as_user(user_token.get());
++      if (target.empty() || !base::DirectoryExists(target)) {
++        target = GetUserDownloadsFolder(user_token.get());
++      }
++    }
++    return SpawnUserBrokerHelper(user_token.get(), req_path, "open_folder",
++                                 target, /*timeout_ms=*/60 * 1000)
++               ? S_OK
++               : E_FAIL;
++  }
++
++  return E_INVALIDARG;
++}
++
++bool RunBrokeredFileDialog(const base::CommandLine& cmd) {
++  ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++  if (FAILED(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
++                                           COINIT_DISABLE_OLE1DDE))) {
++    return false;
++  }
++  absl::Cleanup uninit_com = [] { ::CoUninitialize(); };
++
++  const std::string action = cmd.GetSwitchValueASCII(switches::kBrokerActionSwitch);
++  const base::FilePath target =
++      cmd.GetSwitchValuePath(switches::kBrokerTargetSwitch);
++
++  if (action == "show_in_folder") {
++    PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(target.value().c_str());
++    if (!pidl) {
++      return false;
++    }
++    const HRESULT hr = ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
++    ::ILFree(pidl);
++    return SUCCEEDED(hr);
++  }
++  if (action == "open_item" || action == "open_folder") {
++    SHELLEXECUTEINFOW sei = {};
++    sei.cbSize = sizeof(sei);
++    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
++    sei.lpVerb = action == "open_folder" ? L"explore" : nullptr;
++    sei.lpFile = target.value().c_str();
++    sei.nShow = SW_SHOWNORMAL;
++    return ::ShellExecuteExW(&sei) != FALSE;
++  }
++  if (action != "select_file") {
++    return false;
++  }
++
++  const base::FilePath req_path =
++      cmd.GetSwitchValuePath(switches::kBrokerFileDialogSwitch);
++  const std::wstring req_name = req_path.BaseName().value();
++  if (!req_name.ends_with(kBrokerReqSuffix)) {
++    return false;
++  }
++  const base::FilePath dlg_path = req_path.DirName().Append(
++      req_name.substr(0, req_name.size() - std::size(kBrokerReqSuffix) + 1) +
++      kBrokerDlgSuffix);
++  std::string raw_req;
++  if (!ReadBrokerFile(req_path, &raw_req)) {
++    return false;
++  }
++  std::optional<base::DictValue> request = ParseBrokerJson(raw_req);
++  if (!request) {
++    return false;
++  }
++
++  const int type = request->FindInt("type").value_or(0);
++  const bool pick_folder = type == 1 || type == 2 || type == 3;
++  HWND owner = nullptr;
++  if (const std::string* owner_str = request->FindString("owner")) {
++    unsigned owner_u32 = 0;
++    if (base::StringToUint(*owner_str, &owner_u32)) {
++      owner = reinterpret_cast<HWND>(base::win::Uint32ToHandle(owner_u32));
++      if (!::IsWindow(owner)) {
++        owner = nullptr;
++      }
++    }
++  }
++
++  Microsoft::WRL::ComPtr<IFileDialog> dialog;
++  Microsoft::WRL::ComPtr<IFileSaveDialog> save_dialog;
++  Microsoft::WRL::ComPtr<IFileOpenDialog> open_dialog;
++  DWORD extra_opts = FOS_FORCEFILESYSTEM;
++  if (type == 4) {
++    if (FAILED(::CoCreateInstance(CLSID_FileSaveDialog, nullptr,
++                                  CLSCTX_INPROC_SERVER,
++                                  IID_PPV_ARGS(&save_dialog)))) {
++      return false;
++    }
++    dialog = save_dialog;
++    extra_opts |= FOS_OVERWRITEPROMPT;
++  } else {
++    if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr,
++                                  CLSCTX_INPROC_SERVER,
++                                  IID_PPV_ARGS(&open_dialog)))) {
++      return false;
++    }
++    dialog = open_dialog;
++    if (pick_folder) {
++      extra_opts |= FOS_PICKFOLDERS;
++    } else if (type == 6) {
++      extra_opts |= FOS_ALLOWMULTISELECT;
++    }
++    extra_opts |= FOS_FILEMUSTEXIST;
++  }
++  DWORD opts = 0;
++  if (SUCCEEDED(dialog->GetOptions(&opts))) {
++    dialog->SetOptions(opts | extra_opts);
++  }
++  if (const std::string* title = request->FindString("title");
++      title && !title->empty()) {
++    dialog->SetTitle(base::UTF8ToWide(*title).c_str());
++  }
++
++  std::vector<std::wstring> filter_strings;
++  std::vector<COMDLG_FILTERSPEC> specs;
++  if (const base::ListValue* filters = request->FindList("filters");
++      filters && !pick_folder) {
++    filter_strings.reserve(filters->size() * 2);
++    for (const base::Value& item : *filters) {
++      const base::DictValue* fd = item.GetIfDict();
++      const std::string* d = fd ? fd->FindString("desc") : nullptr;
++      const std::string* e = fd ? fd->FindString("spec") : nullptr;
++      if (d && e && !e->empty()) {
++        filter_strings.push_back(base::UTF8ToWide(*d));
++        filter_strings.push_back(base::UTF8ToWide(*e));
++      }
++    }
++    for (size_t i = 0; i + 1 < filter_strings.size(); i += 2) {
++      specs.push_back({filter_strings[i].c_str(), filter_strings[i + 1].c_str()});
++    }
++    if (!specs.empty()) {
++      dialog->SetFileTypes(static_cast<UINT>(specs.size()), specs.data());
++      const int index = request->FindInt("file_type_index").value_or(0);
++      if (index > 0) {
++        dialog->SetFileTypeIndex(static_cast<UINT>(index));
++      }
++    }
++  }
++  if (const std::string* ext = request->FindString("default_extension");
++      save_dialog && ext && !ext->empty()) {
++    save_dialog->SetDefaultExtension(base::UTF8ToWide(*ext).c_str());
++  }
++
++  // The browser only knows its own paths (Dropbox or the PearmiumBrowser
++  // profile). Keep the suggested file name, but let Windows pick the folder
++  // from the user's own history, falling back to the user's Downloads.
++  if (const std::string* dp = request->FindString("default_path");
++      dp && !dp->empty()) {
++    const base::FilePath default_path(base::UTF8ToWide(*dp));
++    if (!pick_folder && !default_path.EndsWithSeparator()) {
++      dialog->SetFileName(default_path.BaseName().value().c_str());
++    }
++  }
++  PWSTR downloads_raw = nullptr;
++  if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr,
++                                       &downloads_raw)) &&
++      downloads_raw) {
++    Microsoft::WRL::ComPtr<IShellItem> folder_item;
++    if (SUCCEEDED(::SHCreateItemFromParsingName(downloads_raw, nullptr,
++                                                IID_PPV_ARGS(&folder_item)))) {
++      dialog->SetDefaultFolder(folder_item.Get());
++    }
++    ::CoTaskMemFree(downloads_raw);
++  }
++
++  HRESULT hr = dialog->Show(owner);
++  if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && owner) {
++    hr = dialog->Show(nullptr);
++  }
++
++  base::DictValue out;
++  base::ListValue paths;
++  if (SUCCEEDED(hr)) {
++    UINT chosen_index = 0;
++    dialog->GetFileTypeIndex(&chosen_index);
++    out.Set("filter_index", static_cast<int>(chosen_index));
++    auto append_item = [&paths](IShellItem* item) {
++      PWSTR name = nullptr;
++      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name)) && name) {
++        paths.Append(base::WideToUTF8(name));
++        ::CoTaskMemFree(name);
++      }
++    };
++    if (open_dialog && type == 6) {
++      Microsoft::WRL::ComPtr<IShellItemArray> items;
++      DWORD count = 0;
++      if (SUCCEEDED(open_dialog->GetResults(&items)) &&
++          SUCCEEDED(items->GetCount(&count))) {
++        for (DWORD i = 0; i < count; ++i) {
++          Microsoft::WRL::ComPtr<IShellItem> item;
++          if (SUCCEEDED(items->GetItemAt(i, &item))) {
++            append_item(item.Get());
++          }
++        }
++      }
++    } else {
++      Microsoft::WRL::ComPtr<IShellItem> item;
++      if (SUCCEEDED(dialog->GetResult(&item))) {
++        append_item(item.Get());
++      }
++    }
++  }
++  out.Set("ok", !paths.empty());
++  out.Set("paths", std::move(paths));
++  return WriteBrokerJson(dlg_path, out);
+ }
+ 
+ // static
+--- a/chrome/elevation_service/elevator.h
++++ b/chrome/elevation_service/elevator.h
+@@ -12,6 +12,8 @@
+ #include <cstdint>
+ #include <string>
+ 
++#include "base/command_line.h"
++
+ #include "base/gtest_prod_util.h"
+ #include "chrome/elevation_service/elevation_service_idl.h"
+ 
+@@ -52,6 +54,9 @@
+ inline constexpr char kAllowUntrustedRecoveryHashForTesting[] =
+     "elevator-allow-untrusted-recovery-hash-for-testing";
+ inline constexpr char kGrantWinStaAclSwitch[] = "grant-winsta-acl";
++inline constexpr char kBrokerFileDialogSwitch[] = "pearmium-broker-dialog";
++inline constexpr char kBrokerActionSwitch[] = "pearmium-broker-action";
++inline constexpr char kBrokerTargetSwitch[] = "pearmium-broker-target";
+ }  // namespace switches
+ 
+ // Grants the specified SID minimal interactive access to the current session's
+@@ -59,6 +64,10 @@
+ // the target interactive terminal session.
+ bool GrantWindowStationAndDesktopAccess(const std::wstring& sid_string);
+ 
++// Runs a short-lived native file dialog or shell action under the interactive
++// user's token in Session N for Pearmium Tier 2.
++bool RunBrokeredFileDialog(const base::CommandLine& command_line);
++
+ namespace internal {
+ 
+ // Deprecated flag. Do not reuse value.
+--- a/chrome/elevation_service/elevation_service.cc
++++ b/chrome/elevation_service/elevation_service.cc
+@@ -23,6 +23,10 @@
+         elevation_service::switches::kGrantWinStaAclSwitch);
+     return elevation_service::GrantWindowStationAndDesktopAccess(sid) ? 0 : 1;
+   }
++  if (cmd &&
++      cmd->HasSwitch(elevation_service::switches::kBrokerFileDialogSwitch)) {
++    return elevation_service::RunBrokeredFileDialog(*cmd) ? 0 : 1;
++  }
+ 
+   elevation_service::Delegate delegate;
+ 
+--- a/chrome/elevation_service/BUILD.gn
++++ b/chrome/elevation_service/BUILD.gn
+@@ -82,9 +82,13 @@
+   libs = [
+     "advapi32.lib",
+     "crypt32.lib",
++    "ole32.lib",
+     "rpcrt4.lib",
++    "shell32.lib",
++    "shlwapi.lib",
+     "user32.lib",
+     "userenv.lib",
++    "wtsapi32.lib",
+   ]
+ }
+ 
+--- a/chrome/browser/win/isolated_browser/BUILD.gn
++++ b/chrome/browser/win/isolated_browser/BUILD.gn
+@@ -8,6 +8,8 @@
+   sources = [
+     "isolated_browser_support.cc",
+     "isolated_browser_support.h",
++    "tier2_broker.cc",
++    "tier2_broker.h",
+   ]
+ 
+   deps = [
+--- a/chrome/browser/win/BUILD.gn
++++ b/chrome/browser/win/BUILD.gn
+@@ -116,6 +116,7 @@
+     "//chrome/browser/sessions",
+     "//chrome/browser/themes",
+     "//chrome/browser/win/conflicts:module_info",
++    "//chrome/browser/win/isolated_browser:isolated_browser_support",
+     "//chrome/chrome_elf:constants",
+     "//chrome/chrome_elf:dll_hash",
+     "//chrome/chrome_elf:third_party_shared_defines",
+--- a/chrome/browser/download/BUILD.gn
++++ b/chrome/browser/download/BUILD.gn
+@@ -355,6 +355,7 @@
+       "download_status_updater_win.cc",
+       "trusted_sources_manager_win.cc",
+     ]
++    deps += [ "//chrome/browser/win/isolated_browser:isolated_browser_support" ]
+   }
+ 
+   if (is_mac) {
+--- a/chrome/browser/win/chrome_select_file_dialog_factory.cc
++++ b/chrome/browser/win/chrome_select_file_dialog_factory.cc
+@@ -10,7 +10,10 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
+ #include "base/win/win_util.h"
++#include "chrome/browser/win/isolated_browser/tier2_broker.h"
+ #include "chrome/browser/win/util_win_service.h"
+ #include "chrome/services/util_win/public/mojom/util_win.mojom.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -134,6 +137,43 @@
+     const std::wstring& default_extension,
+     HWND owner,
+     ui::OnSelectFileExecutedCallback on_select_file_executed_callback) {
++  // Pearmium Tier 2: PearmiumBrowser cannot see the interactive user's files
++  // or shell state, so the native dialog runs as the user via
++  // elevation_service and picked files are staged through the Dropbox.
++  if (pearmium::tier2_broker::IsEnabled()) {
++    base::DictValue req;
++    req.Set("action", "select_file");
++    req.Set("type", static_cast<int>(type));
++    req.Set("title", title);
++    req.Set("default_path", base::WideToUTF8(default_path.value()));
++    req.Set("file_type_index", file_type_index);
++    req.Set("default_extension", base::WideToUTF8(default_extension));
++    req.Set("owner",
++            base::NumberToString(base::win::HandleToUint32(owner)));
++    base::ListValue filters;
++    for (const ui::FileFilterSpec& spec : filter) {
++      base::DictValue f;
++      f.Set("desc", spec.description);
++      f.Set("spec", spec.extension_spec);
++      filters.Append(std::move(f));
++    }
++    req.Set("filters", std::move(filters));
++    std::vector<base::FilePath> paths;
++    int index = 0;
++    if (std::optional<base::DictValue> res =
++            pearmium::tier2_broker::Call(req)) {
++      index = res->FindInt("filter_index").value_or(0);
++      if (const base::ListValue* list = res->FindList("paths")) {
++        for (const base::Value& v : *list) {
++          if (const std::string* p = v.GetIfString()) {
++            paths.emplace_back(base::UTF8ToWide(*p));
++          }
++        }
++      }
++    }
++    std::move(on_select_file_executed_callback).Run(paths, index);
++    return;
++  }
+   UtilWinHelper::ExecuteSelectFile(type, title, default_path, filter,
+                                    file_type_index, default_extension, owner,
+                                    std::move(on_select_file_executed_callback));
+--- a/chrome/browser/download/download_status_updater.cc
++++ b/chrome/browser/download/download_status_updater.cc
+@@ -10,6 +10,11 @@
+ 
+ #include "base/memory/ptr_util.h"
+ #include "build/build_config.h"
++#include "components/download/public/common/download_item.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/win/isolated_browser/tier2_broker.h"
++#endif
+ #include "chrome/browser/download/download_prefs.h"
+ #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
+ #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+@@ -130,6 +135,16 @@
+     if (!WasInProgressData::Get(item))
+       return;
+     WasInProgressData::Clear(item);
++#if BUILDFLAG(IS_WIN)
++    // Pearmium Tier 2: copy finished downloads out of the Dropbox into the
++    // interactive user's chosen location.
++    if (item->GetState() == download::DownloadItem::COMPLETE &&
++        pearmium::tier2_broker::IsEnabled() &&
++        pearmium::tier2_broker::GetDropboxDownloadsDir().IsParent(
++            item->GetTargetFilePath())) {
++      pearmium::tier2_broker::CommitDownloadAsync(item->GetTargetFilePath());
++    }
++#endif
+   }
+   UpdateAppIconDownloadProgress(item);
+   UpdateProfileKeepAlive(manager);
+--- a/chrome/browser/platform_util_win.cc
++++ b/chrome/browser/platform_util_win.cc
+@@ -29,6 +29,7 @@
+ #include "base/win/scoped_co_mem.h"
+ #include "chrome/browser/platform_util_internal.h"
+ #include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
++#include "chrome/browser/win/isolated_browser/tier2_broker.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "ui/base/win/shell.h"
+ #include "url/gurl.h"
+@@ -164,6 +165,10 @@
+ }  // namespace
+ 
+ void ShowItemInFolder(Profile* profile, const base::FilePath& full_path) {
++  if (pearmium::tier2_broker::IsEnabled()) {
++    pearmium::tier2_broker::ShowInFolderAsync(full_path);
++    return;
++  }
+   base::ThreadPool::CreateCOMSTATaskRunner(
+       {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
+        base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})
+@@ -190,6 +195,15 @@
+   // May result in an interactive dialog.
+   base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+                                                 base::BlockingType::MAY_BLOCK);
++  if (pearmium::tier2_broker::IsEnabled()) {
++    if (type == OPEN_FILE) {
++      pearmium::tier2_broker::OpenItemAsync(path);
++    } else {
++      pearmium::tier2_broker::OpenItemAsync(
++          pearmium::tier2_broker::GetDropboxDownloadsDir());
++    }
++    return;
++  }
+   switch (type) {
+     case OPEN_FILE:
+       ui::win::OpenFileViaShell(path);
+--- /dev/null
++++ b/chrome/browser/win/isolated_browser/tier2_broker.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
++#define CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
++
++#include <optional>
++
++#include "base/files/file_path.h"
++#include "base/values.h"
++
++namespace pearmium::tier2_broker {
++
++// True when this browser runs as the dedicated Tier 2 PearmiumBrowser identity
++// and file dialogs / shell actions must be brokered through elevation_service
++// to the interactive user.
++bool IsEnabled();
++
++// Returns the per-user Tier 2 Dropbox\<sid>\Downloads directory.
++base::FilePath GetDropboxDownloadsDir();
++
++// Sends `request` to elevation_service and returns the broker's JSON reply (an
++// empty dict for actions without a reply). Blocking; must be called on a COM
++// STA or MTA thread that allows blocking.
++std::optional<base::DictValue> Call(const base::DictValue& request);
++
++// Fire-and-forget helpers that post to a blocking COM task runner.
++void CommitDownloadAsync(const base::FilePath& dropbox_path);
++void ShowInFolderAsync(const base::FilePath& path);
++void OpenItemAsync(const base::FilePath& path);
++
++}  // namespace pearmium::tier2_broker
++
++#endif  // CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
+--- /dev/null
++++ b/chrome/browser/win/isolated_browser/tier2_broker.cc
+@@ -0,0 +1,150 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/win/isolated_browser/tier2_broker.h"
++
++#include <windows.h>
++
++#include <objbase.h>
++
++#include <string>
++#include <utility>
++
++#include "base/environment.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/logging.h"
++#include "base/rand_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/win/scoped_bstr.h"
++#include "base/win/scoped_com_initializer.h"
++#include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
++#include "chrome/elevation_service/elevation_service_idl.h"
++#include "chrome/install_static/install_util.h"
++
++namespace pearmium::tier2_broker {
++
++namespace {
++
++constexpr char kDownloadsEnv[] = "PEARMIUM_TIER2_DOWNLOADS";
++constexpr wchar_t kBrokerPrefix[] = L"pearmium-broker-v1:";
++
++base::FilePath GetBrokerDir() {
++  const base::FilePath downloads = GetDropboxDownloadsDir();
++  return downloads.empty() ? base::FilePath()
++                           : downloads.DirName().Append(L"DialogBroker");
++}
++
++void PostBrokerAction(std::string action, const base::FilePath& path) {
++  base::ThreadPool::CreateCOMSTATaskRunner(
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})
++      ->PostTask(FROM_HERE, base::BindOnce(
++                                [](std::string action, base::FilePath path) {
++                                  base::DictValue req;
++                                  req.Set("action", action);
++                                  req.Set("path",
++                                          base::WideToUTF8(path.value()));
++                                  if (!Call(req)) {
++                                    LOG(ERROR) << "Tier 2 broker: " << action
++                                               << " failed for " << path;
++                                  }
++                                },
++                                std::move(action), path));
++}
++
++}  // namespace
++
++bool IsEnabled() {
++  static const bool enabled =
++      chrome::IsRunningIsolated() && !GetDropboxDownloadsDir().empty();
++  return enabled;
++}
++
++base::FilePath GetDropboxDownloadsDir() {
++  std::string value;
++  if (!base::Environment::Create()->GetVar(kDownloadsEnv, &value) ||
++      value.empty()) {
++    return base::FilePath();
++  }
++  base::FilePath path(base::UTF8ToWide(value));
++  return path.IsAbsolute() && !path.ReferencesParent() ? path
++                                                       : base::FilePath();
++}
++
++std::optional<base::DictValue> Call(const base::DictValue& request) {
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  const base::FilePath broker_dir = GetBrokerDir();
++  if (broker_dir.empty()) {
++    return std::nullopt;
++  }
++  const std::string job_id = base::HexEncodeLower(base::RandBytesAsVector(16));
++  const std::wstring job_w = base::UTF8ToWide(job_id);
++  const base::FilePath req_path = broker_dir.Append(job_w + L".req.json");
++  const base::FilePath out_path = broker_dir.Append(job_w + L".out.json");
++
++  std::string json;
++  if (!base::JSONWriter::Write(request, &json) ||
++      !base::WriteFile(req_path, json)) {
++    return std::nullopt;
++  }
++
++  std::optional<base::win::ScopedCOMInitializer> com;
++  if (FAILED(::CoGetApartmentType(nullptr, nullptr))) {
++    com.emplace(base::win::ScopedCOMInitializer::kMTA);
++  }
++  Microsoft::WRL::ComPtr<IElevator2> elevator;
++  HRESULT hr = ::CoCreateInstance(
++      install_static::GetElevatorClsid(), nullptr, CLSCTX_LOCAL_SERVER,
++      install_static::GetElevatorIid(), IID_PPV_ARGS_Helper(&elevator));
++  if (SUCCEEDED(hr)) {
++    hr = ::CoSetProxyBlanket(
++        elevator.Get(), RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_DEFAULT,
++        COLE_DEFAULT_PRINCIPAL, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
++        RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_DYNAMIC_CLOAKING);
++  }
++  if (SUCCEEDED(hr)) {
++    hr = elevator->AcceptInvitation(
++        base::StrCat({kBrokerPrefix, job_w}).c_str());
++  }
++  base::DeleteFile(req_path);
++
++  std::optional<base::DictValue> result;
++  if (SUCCEEDED(hr)) {
++    std::string reply;
++    result.emplace();
++    if (base::ReadFileToStringWithMaxSize(out_path, &reply, 256 * 1024)) {
++      if (std::optional<base::DictValue> parsed =
++              base::JSONReader::ReadDict(reply, base::JSON_PARSE_RFC)) {
++        result = std::move(parsed);
++      }
++    }
++  } else {
++    LOG(ERROR) << "Tier 2 broker call failed: 0x" << std::hex << hr;
++  }
++  base::DeleteFile(out_path);
++  return result;
++}
++
++void CommitDownloadAsync(const base::FilePath& dropbox_path) {
++  PostBrokerAction("commit_download", dropbox_path);
++}
++
++void ShowInFolderAsync(const base::FilePath& path) {
++  PostBrokerAction("show_in_folder", path);
++}
++
++void OpenItemAsync(const base::FilePath& path) {
++  PostBrokerAction(path == GetDropboxDownloadsDir() ? "open_downloads_folder"
++                                                    : "open_item",
++                   path);
++}
++
++}  // namespace pearmium::tier2_broker
