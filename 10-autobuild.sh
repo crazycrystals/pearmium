@@ -76,9 +76,19 @@ fi
 
 # Pin both Chromium version and patch checkout to Trivalent's newest release tag (<ver>-<buildid>).
 echo "=== checking Trivalent's newest release tag ==="
-PEAR_TAGS=$(git ls-remote --tags --refs "$PEAR_TRIVALENT_URL" 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||') \
-  || pear_fail "could not list Trivalent tags"
-[ -n "$PEAR_TAGS" ] || pear_fail "Trivalent tag list came back empty"
+PEAR_TAGS=""
+for _pear_try in 1 2 3; do
+  if PEAR_TAGS=$(git ls-remote --tags --refs "$PEAR_TRIVALENT_URL" | awk '{print $2}' | sed 's|refs/tags/||') \
+     && [ -n "$PEAR_TAGS" ]; then
+    break
+  fi
+  PEAR_TAGS=""
+  if [ "$_pear_try" -lt 3 ]; then
+    echo "  Trivalent tag check failed (attempt $_pear_try/3); retrying in 10s..."
+    sleep 10
+  fi
+done
+[ -n "$PEAR_TAGS" ] || pear_fail "could not list Trivalent tags"
 
 # Sort semantically (-V) on version then buildid; strip arch suffix before deduping.
 PEAR_TAG=$(printf '%s\n' "$PEAR_TAGS" \
@@ -88,6 +98,13 @@ PEAR_TAG=$(printf '%s\n' "$PEAR_TAGS" \
   | tail -1)
 [ -n "$PEAR_TAG" ] || pear_fail "no tag matched <version>-<buildid> (did their scheme change?)"
 PEAR_NEW_VERSION="${PEAR_TAG%-*}"
+
+# Clear a recovered pre-version tag-listing failure so status doesn't stay stuck on "unknown".
+if [ -f "$PEAR_STATE/last-failure" ] \
+   && [ "$(sed -n 's/^version=//p' "$PEAR_STATE/last-failure")" = "unknown" ]; then
+  echo "clearing recovered pre-version failure from state/last-failure"
+  rm -f "$PEAR_STATE/last-failure"
+fi
 
 # Resolve canonical tag back to an actual git ref (unsuffixed, -x86_64, or -aarch64).
 PEAR_GIT_TAG="$PEAR_TAG"
