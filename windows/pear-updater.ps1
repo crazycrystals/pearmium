@@ -590,6 +590,18 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   Pear-SyncScheduledTasks
   Pear-EnsureBrowserRegistration
   Pear-EnsurePolicies
+  try {
+    $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
+    if (Test-Path -LiteralPath $launch) {
+      $protoKey = 'HKLM:\SOFTWARE\Classes\pearmium-update'
+      if (-not (Test-Path -LiteralPath "$protoKey\shell\open\command")) {
+        New-Item -Path "$protoKey\shell\open\command" -Force | Out-Null
+      }
+      Set-ItemProperty -LiteralPath $protoKey -Name '(default)' -Value 'URL:Pearmium Updater'
+      Set-ItemProperty -LiteralPath $protoKey -Name 'URL Protocol' -Value ''
+      Set-ItemProperty -LiteralPath "$protoKey\shell\open\command" -Name '(default)' -Value ('"{0}" "%1"' -f $launch)
+    }
+  } catch { Pear-Log "WARN: could not register pearmium-update in HKLM: $($_.Exception.Message)" }
   $un = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmium'
   if (Test-Path -LiteralPath $un) { Set-ItemProperty -LiteralPath $un -Name DisplayVersion -Value $version }
   return 'installed'
