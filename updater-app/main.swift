@@ -310,11 +310,12 @@ func sanitizedAppPath(_ raw: String) -> String? {
   guard raw.hasPrefix("/"), raw.hasSuffix(".app"), !raw.contains("/../"), !raw.contains("\n") else { return nil }
   var st = stat()
   guard lstat(raw, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-  let csreqPath = localDir + "/pearmium-designated.csreq"
-  guard FileManager.default.fileExists(atPath: csreqPath) else { return nil }
+  // Pin the designated requirement directly in the signed binary rather than
+  // trusting the user-writable csreq file on disk, and verify deeply.
+  let pinnedReq = "=identifier \"org.chromium.Chromium\" and certificate leaf = H\"26f714531624b1b35f859bfc19188c2ece6608c8\""
   let p = Process()
   p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-  p.arguments = ["--verify", "--strict", "-R", csreqPath, raw]
+  p.arguments = ["--verify", "--deep", "--strict", "-R", pinnedReq, raw]
   p.standardOutput = FileHandle.nullDevice
   p.standardError = FileHandle.nullDevice
   do {

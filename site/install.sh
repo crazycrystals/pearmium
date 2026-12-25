@@ -244,10 +244,13 @@ chmod 700 "$PEAR_LOCAL"
 PEAR_CSREQ="$PEAR_LOCAL/pearmium-designated.csreq"
 /usr/bin/csreq -r="$PEAR_CSREQ_EXPR" -b "$PEAR_CSREQ.tmp" \
   || die "failed to compile designated requirement"
-pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ.tmp" -t 2>/dev/null) \
+pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ.tmp" -t 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//') \
   || die "failed to inspect compiled designated requirement"
-case "$pear_req" in *"$PEAR_EXPECT_ID"*) ;; *) die "csreq mismatch (id)" ;; esac
-case "$pear_req" in *"$PEAR_EXPECT_LEAF"*) ;; *) die "csreq mismatch (leaf)" ;; esac
+pear_want_req="designated => identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+pear_want_req_alt="identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+if [ "$pear_req" != "$pear_want_req" ] && [ "$pear_req" != "$pear_want_req_alt" ]; then
+  die "csreq mismatch: $pear_req"
+fi
 mv -f "$PEAR_CSREQ.tmp" "$PEAR_CSREQ"
 chmod 600 "$PEAR_CSREQ"
 

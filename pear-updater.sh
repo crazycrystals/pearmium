@@ -736,23 +736,14 @@ if [ ! -f "$PEAR_CSREQ" ]; then
   pear_warn "cannot verify provenance - refusing (re-run 09-setup-autoupdate.sh)"
   exit 1
 fi
-pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ" -t 2>/dev/null || echo "")
-case "$pear_req" in
-  *"$PEAR_EXPECT_ID"*) ;;
-  *)
-    rm -rf "$PEAR_EXTRACT_DIR"
-    pear_warn "designated-requirement blob at $PEAR_CSREQ does not match pinned identifier - refusing"
-    exit 1
-    ;;
-esac
-case "$pear_req" in
-  *"$PEAR_EXPECT_LEAF"*) ;;
-  *)
-    rm -rf "$PEAR_EXTRACT_DIR"
-    pear_warn "designated-requirement blob at $PEAR_CSREQ does not match pinned leaf cert - refusing"
-    exit 1
-    ;;
-esac
+pear_req=$(/usr/bin/csreq -r "$PEAR_CSREQ" -t 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' || echo "")
+pear_want_req="designated => identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+pear_want_req_alt="identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+if [ "$pear_req" != "$pear_want_req" ] && [ "$pear_req" != "$pear_want_req_alt" ]; then
+  rm -rf "$PEAR_EXTRACT_DIR"
+  pear_warn "designated-requirement blob at $PEAR_CSREQ does not exactly match pinned requirement - refusing"
+  exit 1
+fi
 
 # 1. Is the signature structurally sound, all the way down? This is the check
 #    rcodesign cannot do on Linux, so it is the authoritative one.

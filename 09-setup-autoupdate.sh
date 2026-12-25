@@ -79,9 +79,12 @@ chmod 700 "$PEAR_LOCAL/pear-updater.sh" "$PEAR_LOCAL/pear-codesign.sh"
 
 say "[3/6] installing pinned designated requirement"
 [ -f "$PEAR_CSREQ_SRC" ] || die "missing $PEAR_CSREQ_SRC"
-pear_req=$(csreq -r "$PEAR_CSREQ_SRC" -t 2>/dev/null) || die "csreq cannot parse $PEAR_CSREQ_SRC"
-case "$pear_req" in *"$PEAR_EXPECT_ID"*) ;; *) die "csreq does not pin $PEAR_EXPECT_ID: $pear_req" ;; esac
-case "$pear_req" in *"$PEAR_EXPECT_LEAF"*) ;; *) die "csreq does not pin leaf $PEAR_EXPECT_LEAF: $pear_req" ;; esac
+pear_req=$(csreq -r "$PEAR_CSREQ_SRC" -t 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//') || die "csreq cannot parse $PEAR_CSREQ_SRC"
+pear_want_req="designated => identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+pear_want_req_alt="identifier \"$PEAR_EXPECT_ID\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+if [ "$pear_req" != "$pear_want_req" ] && [ "$pear_req" != "$pear_want_req_alt" ]; then
+  die "csreq does not exactly match pinned requirement: $pear_req"
+fi
 cp -f "$PEAR_CSREQ_SRC" "$PEAR_LOCAL/pearmium-designated.csreq"
 say "    $pear_req"
 
