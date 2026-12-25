@@ -3,8 +3,8 @@
 # override profiles stored under admin-only HKLM:\SOFTWARE\Pearmium\Users\<SID>.
 #
 # Usage:
-#   pear-manager.ps1                      # Launch GUI (auto-elevates via UAC)
-#   pear-manager.ps1 -ReadOnly            # Launch GUI read-only (no UAC)
+#   pear-manager.ps1                      # Launch interactive numbered menu (auto-elevates via UAC)
+#   pear-manager.ps1 -ReadOnly            # Launch interactive menu read-only (no UAC)
 #   pear-manager.ps1 -ShowStatus          # Print machine + per-user status (no UAC)
 #   pear-manager.ps1 -ShowUser <name|sid> # Print effective config for a user (no UAC)
 #   pear-manager.ps1 -ApplyForUser <name|sid> [-NoPause]
@@ -566,867 +566,533 @@ if ($ImportConfig) {
   exit 0
 }
 
-# ----------------------------------------------------------------- GUI mode
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
-$isWritable = (Pear-TestAdmin -and -not $ReadOnly)
-$script:currentTarget = '__MACHINE__'
-$script:loadingUi = $false
-$script:userEntries = @()
-
-$form = New-Object System.Windows.Forms.Form
-$form.Text = if ($isWritable) { 'Pearmium Manager' } else { 'Pearmium Manager (Read-Only)' }
-$form.Size = New-Object System.Drawing.Size(780, 620)
-$form.MinimumSize = New-Object System.Drawing.Size(740, 580)
-$form.StartPosition = 'CenterScreen'
-$form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-
-$chromeExeForIcon = Join-Path $PEAR_APP 'chrome.exe'
-if (Test-Path -LiteralPath $chromeExeForIcon) {
-  try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($chromeExeForIcon) } catch { }
+# ----------------------------------------------------------------- Menu UI
+function Pear-Pause {
+  Write-Host ''
+  Read-Host 'Press Enter to continue' | Out-Null
 }
 
-# --- Header ---
-$headerPanel = New-Object System.Windows.Forms.Panel
-$headerPanel.Dock = 'Top'
-$headerPanel.Height = 96
-$headerPanel.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 6)
-
-$lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = 'Pearmium Manager'
-$lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
-$lblTitle.AutoSize = $true
-$lblTitle.Location = New-Object System.Drawing.Point(12, 8)
-$headerPanel.Controls.Add($lblTitle)
-
-$lblBadge = New-Object System.Windows.Forms.Label
-$lblBadge.AutoSize = $true
-$lblBadge.Location = New-Object System.Drawing.Point(210, 15)
-$lblBadge.ForeColor = if ($isWritable) { [System.Drawing.Color]::DarkGreen } else { [System.Drawing.Color]::DarkOrange }
-$headerPanel.Controls.Add($lblBadge)
-
-$lblProfile = New-Object System.Windows.Forms.Label
-$lblProfile.Text = 'Editing Profile:'
-$lblProfile.AutoSize = $true
-$lblProfile.Location = New-Object System.Drawing.Point(14, 46)
-$headerPanel.Controls.Add($lblProfile)
-
-$cmbProfile = New-Object System.Windows.Forms.ComboBox
-$cmbProfile.DropDownStyle = 'DropDownList'
-$cmbProfile.Location = New-Object System.Drawing.Point(110, 42)
-$cmbProfile.Size = New-Object System.Drawing.Size(390, 25)
-$headerPanel.Controls.Add($cmbProfile)
-
-$btnAddSid = New-Object System.Windows.Forms.Button
-$btnAddSid.Text = 'Add SID...'
-$btnAddSid.Location = New-Object System.Drawing.Point(510, 41)
-$btnAddSid.Size = New-Object System.Drawing.Size(90, 26)
-$btnAddSid.Enabled = $isWritable
-$headerPanel.Controls.Add($btnAddSid)
-
-$btnApplyThisUser = New-Object System.Windows.Forms.Button
-$btnApplyThisUser.Text = 'Activate Now'
-$btnApplyThisUser.Location = New-Object System.Drawing.Point(610, 41)
-$btnApplyThisUser.Size = New-Object System.Drawing.Size(128, 26)
-$btnApplyThisUser.Enabled = $false
-$headerPanel.Controls.Add($btnApplyThisUser)
-
-$lblContext = New-Object System.Windows.Forms.Label
-$lblContext.Location = New-Object System.Drawing.Point(14, 72)
-$lblContext.Size = New-Object System.Drawing.Size(724, 18)
-$lblContext.ForeColor = [System.Drawing.Color]::DimGray
-$headerPanel.Controls.Add($lblContext)
-
-# --- Status strip & bottom buttons ---
-$statusStrip = New-Object System.Windows.Forms.StatusStrip
-$statusLabel = New-Object System.Windows.Forms.ToolStripStatusLabel
-$statusLabel.Text = 'Ready.'
-$statusLabel.Spring = $true
-$statusLabel.TextAlign = 'MiddleLeft'
-[void]$statusStrip.Items.Add($statusLabel)
-
-$bottomPanel = New-Object System.Windows.Forms.Panel
-$bottomPanel.Dock = 'Bottom'
-$bottomPanel.Height = 46
-
-$btnSave = New-Object System.Windows.Forms.Button
-$btnSave.Text = 'Save && Apply'
-$btnSave.Location = New-Object System.Drawing.Point(12, 9)
-$btnSave.Size = New-Object System.Drawing.Size(120, 28)
-$btnSave.Enabled = $isWritable
-$bottomPanel.Controls.Add($btnSave)
-
-$btnRefresh = New-Object System.Windows.Forms.Button
-$btnRefresh.Text = 'Refresh'
-$btnRefresh.Location = New-Object System.Drawing.Point(142, 9)
-$btnRefresh.Size = New-Object System.Drawing.Size(90, 28)
-$bottomPanel.Controls.Add($btnRefresh)
-
-$btnExport = New-Object System.Windows.Forms.Button
-$btnExport.Text = 'Export JSON...'
-$btnExport.Location = New-Object System.Drawing.Point(242, 9)
-$btnExport.Size = New-Object System.Drawing.Size(105, 28)
-$bottomPanel.Controls.Add($btnExport)
-
-$btnImport = New-Object System.Windows.Forms.Button
-$btnImport.Text = 'Import JSON...'
-$btnImport.Location = New-Object System.Drawing.Point(357, 9)
-$btnImport.Size = New-Object System.Drawing.Size(105, 28)
-$btnImport.Enabled = $isWritable
-$bottomPanel.Controls.Add($btnImport)
-
-$btnClose = New-Object System.Windows.Forms.Button
-$btnClose.Text = 'Close'
-$btnClose.Location = New-Object System.Drawing.Point(650, 9)
-$btnClose.Size = New-Object System.Drawing.Size(90, 28)
-$btnClose.Anchor = 'Top,Right'
-$bottomPanel.Controls.Add($btnClose)
-
-# --- Tabs ---
-$tabs = New-Object System.Windows.Forms.TabControl
-$tabs.Dock = 'Fill'
-
-# Tab 1: Extensions
-$tabExt = New-Object System.Windows.Forms.TabPage
-$tabExt.Text = 'Extensions'
-$tabExt.Padding = New-Object System.Windows.Forms.Padding(12)
-
-$lblExtMode = New-Object System.Windows.Forms.Label
-$lblExtMode.Text = 'Extension Policy Mode:'
-$lblExtMode.AutoSize = $true
-$lblExtMode.Location = New-Object System.Drawing.Point(16, 18)
-$tabExt.Controls.Add($lblExtMode)
-
-$cmbExtMode = New-Object System.Windows.Forms.ComboBox
-$cmbExtMode.DropDownStyle = 'DropDownList'
-$cmbExtMode.Location = New-Object System.Drawing.Point(175, 14)
-$cmbExtMode.Size = New-Object System.Drawing.Size(310, 25)
-$cmbExtMode.Enabled = $isWritable
-$tabExt.Controls.Add($cmbExtMode)
-
-$lblExtModeEff = New-Object System.Windows.Forms.Label
-$lblExtModeEff.Location = New-Object System.Drawing.Point(495, 18)
-$lblExtModeEff.Size = New-Object System.Drawing.Size(230, 20)
-$lblExtModeEff.ForeColor = [System.Drawing.Color]::DimGray
-$tabExt.Controls.Add($lblExtModeEff)
-
-$chkOverrideExtList = New-Object System.Windows.Forms.CheckBox
-$chkOverrideExtList.Text = 'Override Allowed Extension IDs for this user'
-$chkOverrideExtList.AutoSize = $true
-$chkOverrideExtList.Location = New-Object System.Drawing.Point(16, 52)
-$chkOverrideExtList.Enabled = $isWritable
-$tabExt.Controls.Add($chkOverrideExtList)
-
-$lblExtIds = New-Object System.Windows.Forms.Label
-$lblExtIds.Text = 'Allowed Extension IDs (32 chars a-p, used when mode is Locked):'
-$lblExtIds.AutoSize = $true
-$lblExtIds.Location = New-Object System.Drawing.Point(16, 80)
-$tabExt.Controls.Add($lblExtIds)
-
-$lstExtIds = New-Object System.Windows.Forms.ListBox
-$lstExtIds.Location = New-Object System.Drawing.Point(16, 102)
-$lstExtIds.Size = New-Object System.Drawing.Size(490, 210)
-$lstExtIds.SelectionMode = 'MultiExtended'
-$lstExtIds.Font = New-Object System.Drawing.Font('Consolas', 9.5)
-$tabExt.Controls.Add($lstExtIds)
-
-$txtAddExt = New-Object System.Windows.Forms.TextBox
-$txtAddExt.Location = New-Object System.Drawing.Point(16, 322)
-$txtAddExt.Size = New-Object System.Drawing.Size(390, 24)
-$txtAddExt.Font = New-Object System.Drawing.Font('Consolas', 9)
-$txtAddExt.Enabled = $isWritable
-$tabExt.Controls.Add($txtAddExt)
-
-$btnAddExt = New-Object System.Windows.Forms.Button
-$btnAddExt.Text = 'Add ID(s)'
-$btnAddExt.Location = New-Object System.Drawing.Point(416, 320)
-$btnAddExt.Size = New-Object System.Drawing.Size(90, 26)
-$btnAddExt.Enabled = $isWritable
-$tabExt.Controls.Add($btnAddExt)
-
-$btnRemoveExt = New-Object System.Windows.Forms.Button
-$btnRemoveExt.Text = 'Remove Selected'
-$btnRemoveExt.Location = New-Object System.Drawing.Point(522, 102)
-$btnRemoveExt.Size = New-Object System.Drawing.Size(140, 28)
-$btnRemoveExt.Enabled = $isWritable
-$tabExt.Controls.Add($btnRemoveExt)
-
-$btnClearExt = New-Object System.Windows.Forms.Button
-$btnClearExt.Text = 'Clear All'
-$btnClearExt.Location = New-Object System.Drawing.Point(522, 138)
-$btnClearExt.Size = New-Object System.Drawing.Size(140, 28)
-$btnClearExt.Enabled = $isWritable
-$tabExt.Controls.Add($btnClearExt)
-
-$lblExtHint = New-Object System.Windows.Forms.Label
-$lblExtHint.Text = 'Tip: Find an extension ID on chrome://extensions (Developer mode). You can paste multiple IDs separated by commas or spaces.'
-$lblExtHint.Location = New-Object System.Drawing.Point(16, 358)
-$lblExtHint.Size = New-Object System.Drawing.Size(700, 34)
-$lblExtHint.ForeColor = [System.Drawing.Color]::DimGray
-$tabExt.Controls.Add($lblExtHint)
-
-# Tab 2: Security & Network
-$tabSec = New-Object System.Windows.Forms.TabPage
-$tabSec.Text = 'Security && Network'
-$tabSec.Padding = New-Object System.Windows.Forms.Padding(12)
-
-$secRows = @(
-  @{ Y = 22;  Label = 'Process Isolation (Tier 1):'; Key = 'iso'; Desc = 'Runs isolated browser process with hardened mitigations (ProcessIsolationEnabled).' },
-  @{ Y = 78;  Label = 'Dedicated Identity (Tier 2):'; Key = 't2'; Desc = 'Runs browser as hidden non-admin PearmiumBrowser with locked Profiles\ ACLs.' },
-  @{ Y = 134; Label = 'Allow Unsafe CLI Flags:'; Key = 'unsafe'; Desc = 'Overrides pearmium-startup-hardening flag restrictions (AllowUnsafeFlags).' },
-  @{ Y = 190; Label = 'Proxy Mode:'; Key = 'proxy'; Desc = 'Locks direct networking or permits system proxy (HKLM ProxyMode & ProxySettings).' }
-)
-$secCombos = @{}
-$secEffLabels = @{}
-foreach ($row in $secRows) {
-  $lbl = New-Object System.Windows.Forms.Label
-  $lbl.Text = $row.Label
-  $lbl.AutoSize = $true
-  $lbl.Location = New-Object System.Drawing.Point(16, $row.Y)
-  $tabSec.Controls.Add($lbl)
-
-  $cmb = New-Object System.Windows.Forms.ComboBox
-  $cmb.DropDownStyle = 'DropDownList'
-  $cmb.Location = New-Object System.Drawing.Point(210, ($row.Y - 4))
-  $cmb.Size = New-Object System.Drawing.Size(260, 25)
-  $cmb.Enabled = $isWritable
-  $tabSec.Controls.Add($cmb)
-  $secCombos[$row.Key] = $cmb
-
-  $eff = New-Object System.Windows.Forms.Label
-  $eff.Location = New-Object System.Drawing.Point(482, $row.Y)
-  $eff.Size = New-Object System.Drawing.Size(240, 20)
-  $eff.ForeColor = [System.Drawing.Color]::DimGray
-  $tabSec.Controls.Add($eff)
-  $secEffLabels[$row.Key] = $eff
-
-  $desc = New-Object System.Windows.Forms.Label
-  $desc.Text = $row.Desc
-  $desc.Location = New-Object System.Drawing.Point(16, ($row.Y + 24))
-  $desc.Size = New-Object System.Drawing.Size(700, 18)
-  $desc.ForeColor = [System.Drawing.Color]::DimGray
-  $tabSec.Controls.Add($desc)
-}
-
-$grpLocked = New-Object System.Windows.Forms.GroupBox
-$grpLocked.Text = 'Fixed Hardening Policies (read-only)'
-$grpLocked.Location = New-Object System.Drawing.Point(16, 254)
-$grpLocked.Size = New-Object System.Drawing.Size(710, 134)
-
-$lblLocked = New-Object System.Windows.Forms.Label
-$lblLocked.Text = $PEAR_LOCKED_POLICY_NOTE
-$lblLocked.Location = New-Object System.Drawing.Point(14, 24)
-$lblLocked.Size = New-Object System.Drawing.Size(680, 102)
-$lblLocked.Font = New-Object System.Drawing.Font('Consolas', 8.75)
-$grpLocked.Controls.Add($lblLocked)
-$tabSec.Controls.Add($grpLocked)
-
-# Tab 3: Updater & System
-$tabUpd = New-Object System.Windows.Forms.TabPage
-$tabUpd.Text = 'Updater && System'
-$tabUpd.Padding = New-Object System.Windows.Forms.Padding(12)
-
-$lblBaseUrl = New-Object System.Windows.Forms.Label
-$lblBaseUrl.Text = 'Update BaseUrl (optional):'
-$lblBaseUrl.AutoSize = $true
-$lblBaseUrl.Location = New-Object System.Drawing.Point(16, 22)
-$tabUpd.Controls.Add($lblBaseUrl)
-
-$txtBaseUrl = New-Object System.Windows.Forms.TextBox
-$txtBaseUrl.Location = New-Object System.Drawing.Point(200, 18)
-$txtBaseUrl.Size = New-Object System.Drawing.Size(360, 24)
-$txtBaseUrl.Enabled = $isWritable
-$tabUpd.Controls.Add($txtBaseUrl)
-
-$lblBaseUrlHint = New-Object System.Windows.Forms.Label
-$lblBaseUrlHint.Text = 'Leave blank to use default built into pear-updater.ps1. Must match https://host[:port].'
-$lblBaseUrlHint.Location = New-Object System.Drawing.Point(16, 48)
-$lblBaseUrlHint.Size = New-Object System.Drawing.Size(680, 18)
-$lblBaseUrlHint.ForeColor = [System.Drawing.Color]::DimGray
-$tabUpd.Controls.Add($lblBaseUrlHint)
-
-$lblDowngrade = New-Object System.Windows.Forms.Label
-$lblDowngrade.Text = 'Allow Downgrade:'
-$lblDowngrade.AutoSize = $true
-$lblDowngrade.Location = New-Object System.Drawing.Point(16, 84)
-$tabUpd.Controls.Add($lblDowngrade)
-
-$cmbDowngrade = New-Object System.Windows.Forms.ComboBox
-$cmbDowngrade.DropDownStyle = 'DropDownList'
-[void]$cmbDowngrade.Items.Add('0 - Refuse downgrades (recommended)')
-[void]$cmbDowngrade.Items.Add('1 - Allow downgrades')
-$cmbDowngrade.Location = New-Object System.Drawing.Point(200, 80)
-$cmbDowngrade.Size = New-Object System.Drawing.Size(280, 25)
-$cmbDowngrade.Enabled = $isWritable
-$tabUpd.Controls.Add($cmbDowngrade)
-
-$grpDiag = New-Object System.Windows.Forms.GroupBox
-$grpDiag.Text = 'System Diagnostics'
-$grpDiag.Location = New-Object System.Drawing.Point(16, 126)
-$grpDiag.Size = New-Object System.Drawing.Size(710, 150)
-
-$txtDiag = New-Object System.Windows.Forms.TextBox
-$txtDiag.Multiline = $true
-$txtDiag.ReadOnly = $true
-$txtDiag.Location = New-Object System.Drawing.Point(14, 24)
-$txtDiag.Size = New-Object System.Drawing.Size(682, 112)
-$txtDiag.Font = New-Object System.Drawing.Font('Consolas', 9)
-$grpDiag.Controls.Add($txtDiag)
-$tabUpd.Controls.Add($grpDiag)
-
-$btnRegBrowser = New-Object System.Windows.Forms.Button
-$btnRegBrowser.Text = 'Register Default Browser'
-$btnRegBrowser.Location = New-Object System.Drawing.Point(16, 294)
-$btnRegBrowser.Size = New-Object System.Drawing.Size(175, 30)
-$btnRegBrowser.Enabled = $isWritable
-$tabUpd.Controls.Add($btnRegBrowser)
-
-$btnRepairPol = New-Object System.Windows.Forms.Button
-$btnRepairPol.Text = 'Repair HKLM Policies'
-$btnRepairPol.Location = New-Object System.Drawing.Point(204, 294)
-$btnRepairPol.Size = New-Object System.Drawing.Size(165, 30)
-$btnRepairPol.Enabled = $isWritable
-$tabUpd.Controls.Add($btnRepairPol)
-
-$btnOpenPolicy = New-Object System.Windows.Forms.Button
-$btnOpenPolicy.Text = 'Open chrome://policy'
-$btnOpenPolicy.Location = New-Object System.Drawing.Point(382, 294)
-$btnOpenPolicy.Size = New-Object System.Drawing.Size(165, 30)
-$tabUpd.Controls.Add($btnOpenPolicy)
-
-$lblUpdScope = New-Object System.Windows.Forms.Label
-$lblUpdScope.Text = 'Note: Updater settings are always machine-wide.'
-$lblUpdScope.Location = New-Object System.Drawing.Point(16, 338)
-$lblUpdScope.Size = New-Object System.Drawing.Size(600, 20)
-$lblUpdScope.ForeColor = [System.Drawing.Color]::DimGray
-$tabUpd.Controls.Add($lblUpdScope)
-
-# Tab 4: Per-User Overview
-$tabUsers = New-Object System.Windows.Forms.TabPage
-$tabUsers.Text = 'Per-User Overview'
-$tabUsers.Padding = New-Object System.Windows.Forms.Padding(12)
-
-$lvUsers = New-Object System.Windows.Forms.ListView
-$lvUsers.View = 'Details'
-$lvUsers.FullRowSelect = $true
-$lvUsers.GridLines = $true
-$lvUsers.MultiSelect = $false
-$lvUsers.Location = New-Object System.Drawing.Point(16, 16)
-$lvUsers.Size = New-Object System.Drawing.Size(710, 310)
-[void]$lvUsers.Columns.Add('Profile / User', 210)
-[void]$lvUsers.Columns.Add('Extensions', 110)
-[void]$lvUsers.Columns.Add('IDs', 45)
-[void]$lvUsers.Columns.Add('Iso (T1)', 65)
-[void]$lvUsers.Columns.Add('Tier 2', 65)
-[void]$lvUsers.Columns.Add('Flags', 60)
-[void]$lvUsers.Columns.Add('Proxy', 65)
-[void]$lvUsers.Columns.Add('Overrides', 75)
-$tabUsers.Controls.Add($lvUsers)
-
-$btnEditSelected = New-Object System.Windows.Forms.Button
-$btnEditSelected.Text = 'Edit Selected'
-$btnEditSelected.Location = New-Object System.Drawing.Point(16, 338)
-$btnEditSelected.Size = New-Object System.Drawing.Size(115, 28)
-$tabUsers.Controls.Add($btnEditSelected)
-
-$btnActivateSelected = New-Object System.Windows.Forms.Button
-$btnActivateSelected.Text = 'Activate Selected Now'
-$btnActivateSelected.Location = New-Object System.Drawing.Point(142, 338)
-$btnActivateSelected.Size = New-Object System.Drawing.Size(165, 28)
-$btnActivateSelected.Enabled = $isWritable
-$tabUsers.Controls.Add($btnActivateSelected)
-
-$btnCopyToUser = New-Object System.Windows.Forms.Button
-$btnCopyToUser.Text = 'Copy To User...'
-$btnCopyToUser.Location = New-Object System.Drawing.Point(318, 338)
-$btnCopyToUser.Size = New-Object System.Drawing.Size(125, 28)
-$btnCopyToUser.Enabled = $isWritable
-$tabUsers.Controls.Add($btnCopyToUser)
-
-$btnResetUser = New-Object System.Windows.Forms.Button
-$btnResetUser.Text = 'Reset User Overrides'
-$btnResetUser.Location = New-Object System.Drawing.Point(454, 338)
-$btnResetUser.Size = New-Object System.Drawing.Size(150, 28)
-$btnResetUser.Enabled = $isWritable
-$tabUsers.Controls.Add($btnResetUser)
-
-[void]$tabs.TabPages.Add($tabExt)
-[void]$tabs.TabPages.Add($tabSec)
-[void]$tabs.TabPages.Add($tabUpd)
-[void]$tabs.TabPages.Add($tabUsers)
-
-$form.Controls.Add($tabs)
-$form.Controls.Add($bottomPanel)
-$form.Controls.Add($headerPanel)
-$form.Controls.Add($statusStrip)
-
-# --- UI data helpers ---
-function Populate-ComboChoices([bool]$includeInherit) {
-  $cmbExtMode.Items.Clear()
-  if ($includeInherit) { [void]$cmbExtMode.Items.Add('Inherit Machine Default') }
-  [void]$cmbExtMode.Items.Add('Locked (Allowlist only)')
-  [void]$cmbExtMode.Items.Add('Unlocked (Allow all extensions)')
-
-  foreach ($def in @(
-      @{ K = 'iso';    A = 'On (1 - Enabled)'; B = 'Off (0 - Disabled)' },
-      @{ K = 't2';     A = 'On (1 - Enabled)'; B = 'Off (0 - Disabled)' },
-      @{ K = 'unsafe'; A = 'Denied (0 - Hardened)'; B = 'Allowed (1 - Unsafe flags permitted)' },
-      @{ K = 'proxy';  A = 'Direct (locked)'; B = 'System' })) {
-    $c = $secCombos[$def.K]
-    $c.Items.Clear()
-    if ($includeInherit) { [void]$c.Items.Add('Inherit Machine Default') }
-    [void]$c.Items.Add($def.A)
-    [void]$c.Items.Add($def.B)
-  }
-}
-
-function Refresh-ExtListEnabled {
-  $isMachine = ($script:currentTarget -eq '__MACHINE__')
-  $canEdit = $isWritable -and ($isMachine -or $chkOverrideExtList.Checked)
-  $lstExtIds.Enabled = $true
-  $txtAddExt.Enabled = $canEdit
-  $btnAddExt.Enabled = $canEdit
-  $btnRemoveExt.Enabled = $canEdit
-  $btnClearExt.Enabled = $canEdit
-}
-
-function Refresh-ProfileDropdown([string]$selectKey) {
-  $script:loadingUi = $true
-  try {
-    $script:userEntries = @(Pear-GetKnownUsers)
-    $cmbProfile.Items.Clear()
-    [void]$cmbProfile.Items.Add('[Machine Default]')
-    $selIdx = 0
-    $i = 1
-    foreach ($u in $script:userEntries) {
-      $suffix = if ($u.HasOverrides) { ' *' } else { '' }
-      [void]$cmbProfile.Items.Add($u.Display + $suffix)
-      if ($selectKey -eq $u.Sid) { $selIdx = $i }
-      $i++
-    }
-    $cmbProfile.SelectedIndex = $selIdx
-  } finally {
-    $script:loadingUi = $false
-  }
-}
-
-function Refresh-OverviewAndDiag {
-  $m = Pear-GetMachineConfig
+function Pear-Header([string]$subtitle, [bool]$isWritable) {
+  try { Clear-Host } catch { }
   $d = Pear-GetSystemDiagnostics
-  $lblBadge.Text = if ($isWritable) {
-    "Admin  |  Pearmium $($d['Version'])  |  Service: $($d['ElevationService'])"
-  } else {
-    "Read-Only  |  Pearmium $($d['Version'])  |  Service: $($d['ElevationService'])"
-  }
-  $txtDiag.Text = @(
-    "Installed version     : $($d['Version'])",
-    "Architecture (Cpu)    : $($d['Cpu'])",
-    "ShellRegVersion       : $($d['ShellRegVersion'])",
-    "Elevation service     : $($d['ElevationService'])",
-    "DedicatedIdentitySid  : $($d['DedicatedIdentitySid'])",
-    "Policy registry path  : $PEAR_POLICY",
-    "Per-user store path   : $PEAR_USERS_REG"
-  ) -join [Environment]::NewLine
-
-  $lvUsers.Items.Clear()
-  $mi = New-Object System.Windows.Forms.ListViewItem('[Machine Default]')
-  $mi.Tag = '__MACHINE__'
-  [void]$mi.SubItems.Add($m['ExtensionPolicyMode'])
-  [void]$mi.SubItems.Add([string]@($m['AllowedExtensions']).Count)
-  [void]$mi.SubItems.Add($(if ($m['ProcessIsolationEnabled'] -eq 1) { 'On' } else { 'Off' }))
-  [void]$mi.SubItems.Add($(if ($m['DedicatedIdentityEnabled'] -eq 1) { 'On' } else { 'Off' }))
-  [void]$mi.SubItems.Add($(if ($m['AllowUnsafeFlags'] -eq 1) { 'Allow' } else { 'Deny' }))
-  [void]$mi.SubItems.Add($m['ProxyMode'])
-  [void]$mi.SubItems.Add('default')
-  [void]$lvUsers.Items.Add($mi)
-
-  foreach ($u in $script:userEntries) {
-    $ov = Pear-GetUserOverrides $u.Sid
-    $eff = Pear-GetEffectiveConfig $u.Sid
-    $li = New-Object System.Windows.Forms.ListViewItem($u.Display)
-    $li.Tag = $u.Sid
-    [void]$li.SubItems.Add($eff['ExtensionPolicyMode'])
-    [void]$li.SubItems.Add([string]@($eff['AllowedExtensions']).Count)
-    [void]$li.SubItems.Add($(if ($eff['ProcessIsolationEnabled'] -eq 1) { 'On' } else { 'Off' }))
-    [void]$li.SubItems.Add($(if ($eff['DedicatedIdentityEnabled'] -eq 1) { 'On' } else { 'Off' }))
-    [void]$li.SubItems.Add($(if ($eff['AllowUnsafeFlags'] -eq 1) { 'Allow' } else { 'Deny' }))
-    [void]$li.SubItems.Add($eff['ProxyMode'])
-    [void]$li.SubItems.Add([string]$ov.Count)
-    [void]$lvUsers.Items.Add($li)
+  $modeTag = if ($isWritable) { 'ADMIN' } else { 'READ-ONLY' }
+  Write-Host '============================================================'
+  Write-Host ("  Pearmium Manager  |  {0} ({1})  |  {2}" -f $d['Version'], $d['Cpu'], $modeTag)
+  Write-Host ("  Service: {0}  |  Tier 2 SID: {1}" -f $d['ElevationService'], $d['DedicatedIdentitySid'])
+  Write-Host '============================================================'
+  if ($subtitle) {
+    Write-Host "  $subtitle"
+    Write-Host '------------------------------------------------------------'
   }
 }
 
-function Load-TargetIntoUi([string]$targetKey) {
-  $script:loadingUi = $true
-  try {
-    $script:currentTarget = $targetKey
+function Pear-ReadMenuChoice([string]$prompt = 'Select an option') {
+  return (Read-Host $prompt).Trim()
+}
+
+function Pear-FormatBoolLabel([int]$v, [string]$onText, [string]$offText) {
+  if ($v -eq 1) { return "1 ($onText)" }
+  return "0 ($offText)"
+}
+
+function Pear-FormatIds([string[]]$ids) {
+  if (@($ids).Count -eq 0) { return '(none)' }
+  if (@($ids).Count -le 2) { return ($ids -join ', ') }
+  return ("{0} IDs ({1}, ...)" -f @($ids).Count, $ids[0])
+}
+
+function Pear-EditExtensionIdList([string[]]$currentIds, [string]$label) {
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($id in @($currentIds)) { [void]$list.Add($id) }
+  while ($true) {
+    Pear-Header "Allowed Extension IDs - $label" $true
+    if ($list.Count -eq 0) {
+      Write-Host '  (none)'
+    } else {
+      for ($i = 0; $i -lt $list.Count; $i++) {
+        Write-Host ("  {0}. {1}" -f ($i + 1), $list[$i])
+      }
+    }
+    Write-Host ''
+    Write-Host '  A. Add extension ID(s) (32 chars a-p, comma/space separated)'
+    Write-Host '  R. Remove by number'
+    Write-Host '  C. Clear all IDs'
+    Write-Host '  S. Save and go back'
+    Write-Host '  0. Cancel (discard changes)'
+    Write-Host ''
+    $choice = (Pear-ReadMenuChoice).ToUpperInvariant()
+    switch ($choice) {
+      'A' {
+        $raw = Read-Host 'Enter extension ID(s)'
+        if ($raw) {
+          try {
+            $newIds = @(Pear-NormalizeExtensionIds @($raw))
+            foreach ($nid in $newIds) {
+              if (-not $list.Contains($nid)) { [void]$list.Add($nid) }
+            }
+          } catch {
+            Write-Host "ERROR: $($_.Exception.Message)"
+            Pear-Pause
+          }
+        }
+      }
+      'R' {
+        if ($list.Count -eq 0) { continue }
+        $idxRaw = Read-Host 'Enter number to remove'
+        $idx = 0
+        if ([int]::TryParse($idxRaw, [ref]$idx) -and $idx -ge 1 -and $idx -le $list.Count) {
+          $list.RemoveAt($idx - 1)
+        } else {
+          Write-Host 'Invalid number.'
+          Pear-Pause
+        }
+      }
+      'C' {
+        $confirm = (Read-Host 'Clear all allowed extension IDs? (y/N)').Trim().ToLowerInvariant()
+        if ($confirm -eq 'y' -or $confirm -eq 'yes') { $list.Clear() }
+      }
+      'S' {
+        return [pscustomobject]@{ Changed = $true; Ids = @($list.ToArray()) }
+      }
+      '0' {
+        return [pscustomobject]@{ Changed = $false; Ids = @($currentIds) }
+      }
+    }
+  }
+}
+
+function Pear-MenuMachineDefault([bool]$isWritable) {
+  while ($true) {
     $m = Pear-GetMachineConfig
-    $isMachine = ($targetKey -eq '__MACHINE__')
-    Populate-ComboChoices (-not $isMachine)
+    Pear-Header 'Machine Default (HKLM:\SOFTWARE\Pearmium + Policies\Chromium)' $isWritable
+    Write-Host ("  1. Extension Policy Mode       : {0}" -f $m['ExtensionPolicyMode'])
+    Write-Host ("  2. Allowed Extension IDs       : {0}" -f (Pear-FormatIds @($m['AllowedExtensions'])))
+    Write-Host ("  3. Process Isolation (Tier 1)  : {0}" -f (Pear-FormatBoolLabel $m['ProcessIsolationEnabled'] 'On' 'Off'))
+    Write-Host ("  4. Dedicated Identity (Tier 2) : {0}" -f (Pear-FormatBoolLabel $m['DedicatedIdentityEnabled'] 'On' 'Off'))
+    Write-Host ("  5. Allow Unsafe CLI Flags      : {0}" -f (Pear-FormatBoolLabel $m['AllowUnsafeFlags'] 'Allowed' 'Denied'))
+    Write-Host ("  6. Proxy Mode                  : {0}" -f $m['ProxyMode'])
+    Write-Host ("  7. Allow Downgrade             : {0}" -f (Pear-FormatBoolLabel $m['AllowDowngrade'] 'Allow' 'Refuse'))
+    Write-Host ("  8. Update BaseUrl              : {0}" -f $(if ($m['BaseUrl']) { $m['BaseUrl'] } else { '(default)' }))
+    Write-Host '  0. Back'
+    Write-Host ''
+    $c = Pear-ReadMenuChoice
+    if ($c -eq '0' -or $c -eq '') { return }
+    if (-not $isWritable) {
+      Write-Host 'Read-only mode: run Pearmium Manager as Administrator to edit settings.'
+      Pear-Pause
+      continue
+    }
+    try {
+      switch ($c) {
+        '1' {
+          $m['ExtensionPolicyMode'] = if ($m['ExtensionPolicyMode'] -eq 'locked') { 'unlocked' } else { 'locked' }
+          Pear-ApplyMachineConfig $m -InvokeTier2Helper
+          Write-Host "Extension Policy Mode set to: $($m['ExtensionPolicyMode'])"
+          Pear-Pause
+        }
+        '2' {
+          $res = Pear-EditExtensionIdList @($m['AllowedExtensions']) 'Machine Default'
+          if ($res.Changed) {
+            $m['AllowedExtensions'] = @($res.Ids)
+            Pear-ApplyMachineConfig $m -InvokeTier2Helper
+            Write-Host "Saved $($res.Ids.Count) allowed extension ID(s)."
+            Pear-Pause
+          }
+        }
+        '3' {
+          $m['ProcessIsolationEnabled'] = if ($m['ProcessIsolationEnabled'] -eq 1) { 0 } else { 1 }
+          Pear-ApplyMachineConfig $m -InvokeTier2Helper
+          Write-Host "Process Isolation (Tier 1) set to: $($m['ProcessIsolationEnabled'])"
+          Pear-Pause
+        }
+        '4' {
+          $nextT2 = if ($m['DedicatedIdentityEnabled'] -eq 1) { 0 } else { 1 }
+          $label = if ($nextT2 -eq 1) { 'ENABLE Tier 2 Dedicated Identity (provisions PearmiumBrowser)?' } else { 'DISABLE Tier 2 Dedicated Identity?' }
+          $ans = (Read-Host "$label (y/N)").Trim().ToLowerInvariant()
+          if ($ans -eq 'y' -or $ans -eq 'yes') {
+            $m['DedicatedIdentityEnabled'] = $nextT2
+            Pear-ApplyMachineConfig $m -InvokeTier2Helper
+            Write-Host "Dedicated Identity (Tier 2) set to: $nextT2"
+            Pear-Pause
+          }
+        }
+        '5' {
+          $m['AllowUnsafeFlags'] = if ($m['AllowUnsafeFlags'] -eq 1) { 0 } else { 1 }
+          Pear-ApplyMachineConfig $m -InvokeTier2Helper
+          Write-Host "Allow Unsafe CLI Flags set to: $($m['AllowUnsafeFlags'])"
+          Pear-Pause
+        }
+        '6' {
+          $m['ProxyMode'] = if ($m['ProxyMode'] -eq 'direct') { 'system' } else { 'direct' }
+          Pear-ApplyMachineConfig $m -InvokeTier2Helper
+          Write-Host "Proxy Mode set to: $($m['ProxyMode'])"
+          Pear-Pause
+        }
+        '7' {
+          $m['AllowDowngrade'] = if ($m['AllowDowngrade'] -eq 1) { 0 } else { 1 }
+          Pear-ApplyMachineConfig $m -InvokeTier2Helper
+          Write-Host "Allow Downgrade set to: $($m['AllowDowngrade'])"
+          Pear-Pause
+        }
+        '8' {
+          $val = (Read-Host 'Enter BaseUrl (https://host[:port]), or blank for default').Trim()
+          if (-not (Pear-IsValidBaseUrl $val)) {
+            Write-Host 'Invalid BaseUrl. Must match https://host[:port].'
+          } else {
+            $m['BaseUrl'] = $val
+            Pear-ApplyMachineConfig $m -InvokeTier2Helper
+            Write-Host "BaseUrl set to: $(if ($val) { $val } else { '(default)' })"
+          }
+          Pear-Pause
+        }
+        default {
+          Write-Host 'Invalid choice.'
+          Pear-Pause
+        }
+      }
+    } catch {
+      Write-Host "ERROR: $($_.Exception.Message)"
+      Pear-Pause
+    }
+  }
+}
 
-    $txtBaseUrl.Text = $m['BaseUrl']
-    $txtBaseUrl.Enabled = ($isWritable -and $isMachine)
-    $cmbDowngrade.SelectedIndex = if ($m['AllowDowngrade'] -eq 1) { 1 } else { 0 }
-    $cmbDowngrade.Enabled = ($isWritable -and $isMachine)
-    $btnApplyThisUser.Enabled = ($isWritable -and -not $isMachine)
+function Pear-PromptUserOverrideChoice([string]$title, [string]$opt1Text, $opt1Val, [string]$opt2Text, $opt2Val) {
+  Write-Host ''
+  Write-Host "  $title"
+  Write-Host '    1. Inherit Machine Default'
+  Write-Host "    2. $opt1Text"
+  Write-Host "    3. $opt2Text"
+  Write-Host '    0. Cancel'
+  $sel = Pear-ReadMenuChoice
+  switch ($sel) {
+    '1' { return [pscustomobject]@{ Action = 'inherit'; Value = $null } }
+    '2' { return [pscustomobject]@{ Action = 'set'; Value = $opt1Val } }
+    '3' { return [pscustomobject]@{ Action = 'set'; Value = $opt2Val } }
+    default { return [pscustomobject]@{ Action = 'cancel'; Value = $null } }
+  }
+}
 
-    if ($isMachine) {
-      $lblContext.Text = 'Editing Machine Default (writes directly to HKLM:\SOFTWARE\Pearmium and HKLM:\SOFTWARE\Policies\Chromium).'
-      $chkOverrideExtList.Visible = $false
-      $cmbExtMode.SelectedIndex = if ($m['ExtensionPolicyMode'] -eq 'unlocked') { 1 } else { 0 }
-      $lblExtModeEff.Text = ''
-      $lstExtIds.Items.Clear()
-      foreach ($id in @($m['AllowedExtensions'])) { [void]$lstExtIds.Items.Add($id) }
+function Pear-MenuEditUser([string]$sid, [string]$name, [bool]$isWritable) {
+  while ($true) {
+    $ov = Pear-GetUserOverrides $sid
+    $eff = Pear-GetEffectiveConfig $sid
+    $src = { param($k) if ($ov.Contains($k)) { '[override]' } else { '[inherit]' } }
+    Pear-Header "User Profile: $name ($sid)" $isWritable
+    Write-Host ("  1. Extension Policy Mode       : {0,-10} {1}" -f $eff['ExtensionPolicyMode'], (& $src 'ExtensionPolicyMode'))
+    Write-Host ("  2. Allowed Extension IDs       : {0,-10} {1}" -f (Pear-FormatIds @($eff['AllowedExtensions'])), (& $src 'AllowedExtensions'))
+    Write-Host ("  3. Process Isolation (Tier 1)  : {0,-10} {1}" -f (Pear-FormatBoolLabel $eff['ProcessIsolationEnabled'] 'On' 'Off'), (& $src 'ProcessIsolationEnabled'))
+    Write-Host ("  4. Dedicated Identity (Tier 2) : {0,-10} {1}" -f (Pear-FormatBoolLabel $eff['DedicatedIdentityEnabled'] 'On' 'Off'), (& $src 'DedicatedIdentityEnabled'))
+    Write-Host ("  5. Allow Unsafe CLI Flags      : {0,-10} {1}" -f (Pear-FormatBoolLabel $eff['AllowUnsafeFlags'] 'Allow' 'Deny'), (& $src 'AllowUnsafeFlags'))
+    Write-Host ("  6. Proxy Mode                  : {0,-10} {1}" -f $eff['ProxyMode'], (& $src 'ProxyMode'))
+    Write-Host '  --------------------------------------------------------'
+    Write-Host '  7. Activate this user config now (apply to HKLM policies)'
+    Write-Host '  8. Copy Machine Default or another user into this user'
+    Write-Host '  9. Reset all overrides (inherit all from Machine Default)'
+    Write-Host '  0. Back'
+    Write-Host ''
+    $c = Pear-ReadMenuChoice
+    if ($c -eq '0' -or $c -eq '') { return }
+    if (-not $isWritable) {
+      Write-Host 'Read-only mode: run Pearmium Manager as Administrator to edit user settings.'
+      Pear-Pause
+      continue
+    }
+    try {
+      switch ($c) {
+        '1' {
+          $r = Pear-PromptUserOverrideChoice 'Extension Policy Mode' 'Locked (Allowlist only)' 'locked' 'Unlocked (Allow all extensions)' 'unlocked'
+          if ($r.Action -eq 'inherit') { $ov.Remove('ExtensionPolicyMode') }
+          elseif ($r.Action -eq 'set') { $ov['ExtensionPolicyMode'] = [string]$r.Value }
+          if ($r.Action -ne 'cancel') { Pear-SaveUserOverrides $sid $ov }
+        }
+        '2' {
+          Write-Host ''
+          Write-Host '  1. Inherit Allowed Extension IDs from Machine Default'
+          Write-Host '  2. Override Allowed Extension IDs for this user'
+          Write-Host '  0. Cancel'
+          $sel = Pear-ReadMenuChoice
+          if ($sel -eq '1') {
+            $ov.Remove('AllowedExtensions')
+            Pear-SaveUserOverrides $sid $ov
+          } elseif ($sel -eq '2') {
+            $startIds = if ($ov.Contains('AllowedExtensions')) { @($ov['AllowedExtensions']) } else { @($eff['AllowedExtensions']) }
+            $res = Pear-EditExtensionIdList $startIds $name
+            if ($res.Changed) {
+              $ov['AllowedExtensions'] = @($res.Ids)
+              Pear-SaveUserOverrides $sid $ov
+            }
+          }
+        }
+        '3' {
+          $r = Pear-PromptUserOverrideChoice 'Process Isolation (Tier 1)' 'On (1 - Enabled)' 1 'Off (0 - Disabled)' 0
+          if ($r.Action -eq 'inherit') { $ov.Remove('ProcessIsolationEnabled') }
+          elseif ($r.Action -eq 'set') { $ov['ProcessIsolationEnabled'] = [int]$r.Value }
+          if ($r.Action -ne 'cancel') { Pear-SaveUserOverrides $sid $ov }
+        }
+        '4' {
+          $r = Pear-PromptUserOverrideChoice 'Dedicated Identity (Tier 2)' 'On (1 - Enabled)' 1 'Off (0 - Disabled)' 0
+          if ($r.Action -eq 'inherit') { $ov.Remove('DedicatedIdentityEnabled') }
+          elseif ($r.Action -eq 'set') { $ov['DedicatedIdentityEnabled'] = [int]$r.Value }
+          if ($r.Action -ne 'cancel') { Pear-SaveUserOverrides $sid $ov }
+        }
+        '5' {
+          $r = Pear-PromptUserOverrideChoice 'Allow Unsafe CLI Flags' 'Denied (0 - Hardened)' 0 'Allowed (1 - Permitted)' 1
+          if ($r.Action -eq 'inherit') { $ov.Remove('AllowUnsafeFlags') }
+          elseif ($r.Action -eq 'set') { $ov['AllowUnsafeFlags'] = [int]$r.Value }
+          if ($r.Action -ne 'cancel') { Pear-SaveUserOverrides $sid $ov }
+        }
+        '6' {
+          $r = Pear-PromptUserOverrideChoice 'Proxy Mode' 'Direct (locked)' 'direct' 'System' 'system'
+          if ($r.Action -eq 'inherit') { $ov.Remove('ProxyMode') }
+          elseif ($r.Action -eq 'set') { $ov['ProxyMode'] = [string]$r.Value }
+          if ($r.Action -ne 'cancel') { Pear-SaveUserOverrides $sid $ov }
+        }
+        '7' {
+          Pear-ApplyMachineConfig $eff -InvokeTier2Helper
+          Write-Host "Activated effective config for $name ($sid) into HKLM policies."
+          Write-Host 'Restart Pearmium (or reload chrome://policy) for changes to take effect.'
+          Pear-Pause
+        }
+        '8' {
+          $srcName = (Read-Host 'Enter source username, SID, or "machine"').Trim()
+          if ($srcName) {
+            if ($srcName.ToLowerInvariant() -eq 'machine') {
+              $m = Pear-GetMachineConfig
+              $copyOv = [ordered]@{
+                ExtensionPolicyMode = $m['ExtensionPolicyMode']
+                AllowedExtensions = @($m['AllowedExtensions'])
+                ProcessIsolationEnabled = $m['ProcessIsolationEnabled']
+                DedicatedIdentityEnabled = $m['DedicatedIdentityEnabled']
+                AllowUnsafeFlags = $m['AllowUnsafeFlags']
+                ProxyMode = $m['ProxyMode']
+              }
+              Pear-SaveUserOverrides $sid $copyOv
+              Write-Host "Copied Machine Default overrides into $name."
+            } else {
+              $srcUser = Pear-ResolveUserTarget $srcName
+              Pear-SaveUserOverrides $sid (Pear-GetUserOverrides $srcUser.Sid)
+              Write-Host "Copied overrides from $($srcUser.Name) into $name."
+            }
+            Pear-Pause
+          }
+        }
+        '9' {
+          $ans = (Read-Host "Reset all overrides for $name? (y/N)").Trim().ToLowerInvariant()
+          if ($ans -eq 'y' -or $ans -eq 'yes') {
+            Pear-SaveUserOverrides $sid ([ordered]@{})
+            Write-Host "Reset $name to inherit all Machine Default settings."
+            Pear-Pause
+          }
+        }
+        default {
+          Write-Host 'Invalid choice.'
+          Pear-Pause
+        }
+      }
+    } catch {
+      Write-Host "ERROR: $($_.Exception.Message)"
+      Pear-Pause
+    }
+  }
+}
 
-      $secCombos['iso'].SelectedIndex = if ($m['ProcessIsolationEnabled'] -eq 1) { 0 } else { 1 }
-      $secCombos['t2'].SelectedIndex = if ($m['DedicatedIdentityEnabled'] -eq 1) { 0 } else { 1 }
-      $secCombos['unsafe'].SelectedIndex = if ($m['AllowUnsafeFlags'] -eq 1) { 1 } else { 0 }
-      $secCombos['proxy'].SelectedIndex = if ($m['ProxyMode'] -eq 'system') { 1 } else { 0 }
-      foreach ($k in $secEffLabels.Keys) { $secEffLabels[$k].Text = '' }
+function Pear-MenuUsers([bool]$isWritable, [switch]$ActivateOnly) {
+  while ($true) {
+    $users = @(Pear-GetKnownUsers)
+    $title = if ($ActivateOnly) { 'Activate a User Profile Now (writes to HKLM policies)' } else { 'Per-User Profiles (stored in HKLM:\SOFTWARE\Pearmium\Users\<SID>)' }
+    Pear-Header $title $isWritable
+    if ($users.Count -eq 0) {
+      Write-Host '  (no local user accounts found)'
     } else {
-      $ov = Pear-GetUserOverrides $targetKey
-      $lblContext.Text = "Stored in admin-only HKLM:\SOFTWARE\Pearmium\Users\$targetKey. Click 'Activate Now' to apply to HKLM policies."
-      $chkOverrideExtList.Visible = $true
-      $chkOverrideExtList.Enabled = $isWritable
-      $chkOverrideExtList.Checked = $ov.Contains('AllowedExtensions')
-
-      if ($ov.Contains('ExtensionPolicyMode')) {
-        $cmbExtMode.SelectedIndex = if ($ov['ExtensionPolicyMode'] -eq 'unlocked') { 2 } else { 1 }
+      for ($i = 0; $i -lt $users.Count; $i++) {
+        $u = $users[$i]
+        $ov = Pear-GetUserOverrides $u.Sid
+        $eff = Pear-GetEffectiveConfig $u.Sid
+        $tag = if ($ov.Count -gt 0) { "$($ov.Count) override(s)" } else { 'inherits all' }
+        Write-Host ("  {0}. {1} [{2}]  ext={3}, iso={4}, t2={5}, flags={6}, proxy={7}" -f `
+          ($i + 1), $u.Name, $tag, $eff['ExtensionPolicyMode'], $eff['ProcessIsolationEnabled'], `
+          $eff['DedicatedIdentityEnabled'], $eff['AllowUnsafeFlags'], $eff['ProxyMode'])
+      }
+    }
+    Write-Host ''
+    Write-Host '  A. Add / look up user by name or SID'
+    Write-Host '  0. Back'
+    Write-Host ''
+    $c = Pear-ReadMenuChoice
+    if ($c -eq '0' -or $c -eq '') { return }
+    if ($c.ToUpperInvariant() -eq 'A') {
+      $inp = (Read-Host 'Enter Windows username (e.g. bob) or SID (S-1-5-21-...)').Trim()
+      if (-not $inp) { continue }
+      try {
+        $resolved = Pear-ResolveUserTarget $inp
+        if ($ActivateOnly) {
+          if (-not $isWritable) { throw 'Read-only mode: Administrator rights required.' }
+          Pear-ApplyMachineConfig (Pear-GetEffectiveConfig $resolved.Sid) -InvokeTier2Helper
+          Write-Host "Activated effective config for $($resolved.Name) ($($resolved.Sid))."
+          Pear-Pause
+        } else {
+          if ($isWritable -and -not (Test-Path -LiteralPath (Join-Path $PEAR_USERS_REG $resolved.Sid))) {
+            New-Item -Path (Join-Path $PEAR_USERS_REG $resolved.Sid) -Force | Out-Null
+          }
+          Pear-MenuEditUser $resolved.Sid $resolved.Name $isWritable
+        }
+      } catch {
+        Write-Host "ERROR: $($_.Exception.Message)"
+        Pear-Pause
+      }
+      continue
+    }
+    $idx = 0
+    if ([int]::TryParse($c, [ref]$idx) -and $idx -ge 1 -and $idx -le $users.Count) {
+      $picked = $users[$idx - 1]
+      if ($ActivateOnly) {
+        if (-not $isWritable) {
+          Write-Host 'Read-only mode: Administrator rights required.'
+          Pear-Pause
+          continue
+        }
+        try {
+          Pear-ApplyMachineConfig (Pear-GetEffectiveConfig $picked.Sid) -InvokeTier2Helper
+          Write-Host "Activated effective config for $($picked.Name) ($($picked.Sid))."
+          Write-Host 'Restart Pearmium (or reload chrome://policy) for changes to take effect.'
+        } catch {
+          Write-Host "ERROR: $($_.Exception.Message)"
+        }
+        Pear-Pause
       } else {
-        $cmbExtMode.SelectedIndex = 0
+        Pear-MenuEditUser $picked.Sid $picked.Name $isWritable
       }
-      $lblExtModeEff.Text = "(Effective: $($m['ExtensionPolicyMode']))"
-      if ($ov.Contains('ExtensionPolicyMode')) { $lblExtModeEff.Text = "(Override: $($ov['ExtensionPolicyMode']))" }
-
-      $lstExtIds.Items.Clear()
-      $listToShow = if ($ov.Contains('AllowedExtensions')) { @($ov['AllowedExtensions']) } else { @($m['AllowedExtensions']) }
-      foreach ($id in $listToShow) { [void]$lstExtIds.Items.Add($id) }
-
-      $secCombos['iso'].SelectedIndex = if (-not $ov.Contains('ProcessIsolationEnabled')) { 0 } elseif ($ov['ProcessIsolationEnabled'] -eq 1) { 1 } else { 2 }
-      $secCombos['t2'].SelectedIndex = if (-not $ov.Contains('DedicatedIdentityEnabled')) { 0 } elseif ($ov['DedicatedIdentityEnabled'] -eq 1) { 1 } else { 2 }
-      $secCombos['unsafe'].SelectedIndex = if (-not $ov.Contains('AllowUnsafeFlags')) { 0 } elseif ($ov['AllowUnsafeFlags'] -eq 1) { 2 } else { 1 }
-      $secCombos['proxy'].SelectedIndex = if (-not $ov.Contains('ProxyMode')) { 0 } elseif ($ov['ProxyMode'] -eq 'system') { 2 } else { 1 }
-
-      $secEffLabels['iso'].Text = if ($ov.Contains('ProcessIsolationEnabled')) { '(Override)' } else { "(Machine: $($m['ProcessIsolationEnabled']))" }
-      $secEffLabels['t2'].Text = if ($ov.Contains('DedicatedIdentityEnabled')) { '(Override)' } else { "(Machine: $($m['DedicatedIdentityEnabled']))" }
-      $secEffLabels['unsafe'].Text = if ($ov.Contains('AllowUnsafeFlags')) { '(Override)' } else { "(Machine: $($m['AllowUnsafeFlags']))" }
-      $secEffLabels['proxy'].Text = if ($ov.Contains('ProxyMode')) { '(Override)' } else { "(Machine: $($m['ProxyMode']))" }
+    } else {
+      Write-Host 'Invalid choice.'
+      Pear-Pause
     }
-    Refresh-ExtListEnabled
-    Refresh-OverviewAndDiag
-  } finally {
-    $script:loadingUi = $false
   }
 }
 
-function Prompt-InputBox([string]$title, [string]$prompt, [string]$default = '') {
-  $dlg = New-Object System.Windows.Forms.Form
-  $dlg.Text = $title
-  $dlg.Size = New-Object System.Drawing.Size(440, 155)
-  $dlg.StartPosition = 'CenterParent'
-  $dlg.FormBorderStyle = 'FixedDialog'
-  $dlg.MaximizeBox = $false
-  $dlg.MinimizeBox = $false
-
-  $lbl = New-Object System.Windows.Forms.Label
-  $lbl.Text = $prompt
-  $lbl.Location = New-Object System.Drawing.Point(14, 14)
-  $lbl.Size = New-Object System.Drawing.Size(396, 22)
-  $dlg.Controls.Add($lbl)
-
-  $tb = New-Object System.Windows.Forms.TextBox
-  $tb.Text = $default
-  $tb.Location = New-Object System.Drawing.Point(14, 42)
-  $tb.Size = New-Object System.Drawing.Size(396, 24)
-  $dlg.Controls.Add($tb)
-
-  $ok = New-Object System.Windows.Forms.Button
-  $ok.Text = 'OK'
-  $ok.DialogResult = 'OK'
-  $ok.Location = New-Object System.Drawing.Point(248, 78)
-  $ok.Size = New-Object System.Drawing.Size(76, 26)
-  $dlg.Controls.Add($ok)
-  $dlg.AcceptButton = $ok
-
-  $cancel = New-Object System.Windows.Forms.Button
-  $cancel.Text = 'Cancel'
-  $cancel.DialogResult = 'Cancel'
-  $cancel.Location = New-Object System.Drawing.Point(334, 78)
-  $cancel.Size = New-Object System.Drawing.Size(76, 26)
-  $dlg.Controls.Add($cancel)
-  $dlg.CancelButton = $cancel
-
-  if ($dlg.ShowDialog($form) -eq 'OK') { return $tb.Text.Trim() }
-  return $null
+function Pear-MenuMaintenance([bool]$isWritable) {
+  while ($true) {
+    Pear-Header 'Updater & System Maintenance' $isWritable
+    Write-Host '  1. Register Default Browser (HKLM shell integration)'
+    Write-Host '  2. Repair HKLM Hardening Policies (EnsurePolicies)'
+    Write-Host '  3. Open chrome://policy in Pearmium'
+    Write-Host '  4. Show fixed hardening policies (read-only)'
+    Write-Host '  0. Back'
+    Write-Host ''
+    $c = Pear-ReadMenuChoice
+    switch ($c) {
+      '1' {
+        if (-not $isWritable) { Write-Host 'Read-only mode.'; Pear-Pause; continue }
+        $inst = Pear-GetInstallScript
+        if (-not $inst) { Write-Host 'install.ps1 not found.'; Pear-Pause; continue }
+        & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -RegisterBrowser -NoPause
+        Pear-Pause
+      }
+      '2' {
+        if (-not $isWritable) { Write-Host 'Read-only mode.'; Pear-Pause; continue }
+        $inst = Pear-GetInstallScript
+        if (-not $inst) { Write-Host 'install.ps1 not found.'; Pear-Pause; continue }
+        & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -EnsurePolicies -NoPause
+        Pear-Pause
+      }
+      '3' {
+        $exe = Join-Path $PEAR_APP 'chrome.exe'
+        if (Test-Path -LiteralPath $exe) {
+          Start-Process -FilePath $exe -ArgumentList 'chrome://policy'
+          Write-Host 'Opened chrome://policy.'
+        } else {
+          Write-Host "chrome.exe not found at $exe."
+        }
+        Pear-Pause
+      }
+      '4' {
+        Write-Host ''
+        Write-Host $PEAR_LOCKED_POLICY_NOTE
+        Pear-Pause
+      }
+      '0' { return }
+      ''  { return }
+      default {
+        Write-Host 'Invalid choice.'
+        Pear-Pause
+      }
+    }
+  }
 }
 
-# --- Events ---
-$cmbProfile.Add_SelectedIndexChanged({
-  if ($script:loadingUi) { return }
-  if ($cmbProfile.SelectedIndex -le 0) {
-    Load-TargetIntoUi '__MACHINE__'
-  } else {
-    $u = $script:userEntries[$cmbProfile.SelectedIndex - 1]
-    Load-TargetIntoUi $u.Sid
-  }
-})
-
-$chkOverrideExtList.Add_CheckedChanged({
-  if ($script:loadingUi) { return }
-  Refresh-ExtListEnabled
-})
-
-$btnAddExt.Add_Click({
-  try {
-    $raw = $txtAddExt.Text.Trim()
-    if (-not $raw) { return }
-    $ids = @(Pear-NormalizeExtensionIds @($raw))
-    $added = 0
-    foreach ($id in $ids) {
-      if (-not $lstExtIds.Items.Contains($id)) {
-        [void]$lstExtIds.Items.Add($id)
-        $added++
+function Pear-MenuExportImport([bool]$isWritable) {
+  while ($true) {
+    Pear-Header 'Export / Import Configuration (JSON)' $isWritable
+    Write-Host '  1. Export configuration to JSON file'
+    Write-Host '  2. Import configuration from JSON file'
+    Write-Host '  0. Back'
+    Write-Host ''
+    $c = Pear-ReadMenuChoice
+    switch ($c) {
+      '1' {
+        $path = (Read-Host 'Enter destination JSON path (e.g. C:\pearmium-config.json)').Trim()
+        if ($path) {
+          try {
+            Pear-ExportAllConfig $path
+            Write-Host "Exported configuration to $path"
+          } catch {
+            Write-Host "ERROR: $($_.Exception.Message)"
+          }
+          Pear-Pause
+        }
+      }
+      '2' {
+        if (-not $isWritable) { Write-Host 'Read-only mode.'; Pear-Pause; continue }
+        $path = (Read-Host 'Enter source JSON path').Trim()
+        if ($path) {
+          try {
+            Pear-ImportAllConfig $path
+            Write-Host "Imported configuration from $path"
+          } catch {
+            Write-Host "ERROR: $($_.Exception.Message)"
+          }
+          Pear-Pause
+        }
+      }
+      '0' { return }
+      ''  { return }
+      default {
+        Write-Host 'Invalid choice.'
+        Pear-Pause
       }
     }
-    $txtAddExt.Text = ''
-    $statusLabel.Text = "Added $added extension ID(s). Click Save & Apply to commit."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Invalid Extension ID', 'OK', 'Warning') | Out-Null
   }
-})
+}
 
-$btnRemoveExt.Add_Click({
-  $sel = @($lstExtIds.SelectedItems)
-  foreach ($item in $sel) { $lstExtIds.Items.Remove($item) }
-  $statusLabel.Text = "Removed $($sel.Count) extension ID(s). Click Save & Apply to commit."
-})
+try { $Host.UI.RawUI.WindowTitle = 'Pearmium Manager' } catch { }
+$isWritable = ((Pear-TestAdmin) -and (-not $ReadOnly))
 
-$btnClearExt.Add_Click({
-  $lstExtIds.Items.Clear()
-  $statusLabel.Text = 'Cleared extension ID list. Click Save & Apply to commit.'
-})
-
-$btnAddSid.Add_Click({
-  $inp = Prompt-InputBox 'Add User or SID' 'Enter a Windows username (e.g. bob) or SID (S-1-5-21-...):'
-  if (-not $inp) { return }
-  try {
-    $resolved = Pear-ResolveUserTarget $inp
-    Pear-SaveUserOverrides $resolved.Sid (Pear-GetUserOverrides $resolved.Sid)
-    if (-not (Test-Path -LiteralPath (Join-Path $PEAR_USERS_REG $resolved.Sid))) {
-      New-Item -Path (Join-Path $PEAR_USERS_REG $resolved.Sid) -Force | Out-Null
+while ($true) {
+  Pear-Header 'Main Menu - Type a number and press Enter' $isWritable
+  Write-Host '  1. View current status (machine + all users)'
+  Write-Host '  2. Edit Machine Default settings'
+  Write-Host '  3. Manage per-user settings (Bob, Alice, etc.)'
+  Write-Host '  4. Activate a user profile now (apply to HKLM)'
+  Write-Host '  5. Updater & system maintenance'
+  Write-Host '  6. Export / Import configuration (JSON)'
+  Write-Host '  0. Exit'
+  Write-Host ''
+  $choice = Pear-ReadMenuChoice
+  switch ($choice) {
+    '1' {
+      Pear-Header 'Current Status' $isWritable
+      Pear-PrintStatus
+      Pear-Pause
     }
-    Refresh-ProfileDropdown $resolved.Sid
-    Load-TargetIntoUi $resolved.Sid
-    $statusLabel.Text = "Selected user $($resolved.Name) ($($resolved.Sid))."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'User Lookup Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnSave.Add_Click({
-  try {
-    $ids = @()
-    foreach ($item in $lstExtIds.Items) { $ids += [string]$item }
-    $ids = @(Pear-NormalizeExtensionIds $ids)
-
-    if ($script:currentTarget -eq '__MACHINE__') {
-      $cfg = [ordered]@{
-        ExtensionPolicyMode = if ($cmbExtMode.SelectedIndex -eq 1) { 'unlocked' } else { 'locked' }
-        AllowedExtensions = $ids
-        ProcessIsolationEnabled = if ($secCombos['iso'].SelectedIndex -eq 0) { 1 } else { 0 }
-        DedicatedIdentityEnabled = if ($secCombos['t2'].SelectedIndex -eq 0) { 1 } else { 0 }
-        AllowUnsafeFlags = if ($secCombos['unsafe'].SelectedIndex -eq 1) { 1 } else { 0 }
-        ProxyMode = if ($secCombos['proxy'].SelectedIndex -eq 1) { 'system' } else { 'direct' }
-        AllowDowngrade = if ($cmbDowngrade.SelectedIndex -eq 1) { 1 } else { 0 }
-        BaseUrl = $txtBaseUrl.Text.Trim()
-      }
-      Pear-ApplyMachineConfig $cfg -InvokeTier2Helper
-      $statusLabel.Text = 'Saved Machine Default and updated HKLM:\SOFTWARE\Policies\Chromium. Restart Pearmium or reload chrome://policy.'
-    } else {
-      $ov = [ordered]@{}
-      if ($cmbExtMode.SelectedIndex -eq 1) { $ov['ExtensionPolicyMode'] = 'locked' }
-      elseif ($cmbExtMode.SelectedIndex -eq 2) { $ov['ExtensionPolicyMode'] = 'unlocked' }
-
-      if ($chkOverrideExtList.Checked) { $ov['AllowedExtensions'] = $ids }
-
-      if ($secCombos['iso'].SelectedIndex -eq 1) { $ov['ProcessIsolationEnabled'] = 1 }
-      elseif ($secCombos['iso'].SelectedIndex -eq 2) { $ov['ProcessIsolationEnabled'] = 0 }
-
-      if ($secCombos['t2'].SelectedIndex -eq 1) { $ov['DedicatedIdentityEnabled'] = 1 }
-      elseif ($secCombos['t2'].SelectedIndex -eq 2) { $ov['DedicatedIdentityEnabled'] = 0 }
-
-      if ($secCombos['unsafe'].SelectedIndex -eq 1) { $ov['AllowUnsafeFlags'] = 0 }
-      elseif ($secCombos['unsafe'].SelectedIndex -eq 2) { $ov['AllowUnsafeFlags'] = 1 }
-
-      if ($secCombos['proxy'].SelectedIndex -eq 1) { $ov['ProxyMode'] = 'direct' }
-      elseif ($secCombos['proxy'].SelectedIndex -eq 2) { $ov['ProxyMode'] = 'system' }
-
-      Pear-SaveUserOverrides $script:currentTarget $ov
-      $statusLabel.Text = "Saved $($ov.Count) override(s) for $script:currentTarget."
-    }
-    Refresh-ProfileDropdown $script:currentTarget
-    Load-TargetIntoUi $script:currentTarget
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Save Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnApplyThisUser.Add_Click({
-  if ($script:currentTarget -eq '__MACHINE__') { return }
-  try {
-    $eff = Pear-GetEffectiveConfig $script:currentTarget
-    Pear-ApplyMachineConfig $eff -InvokeTier2Helper
-    Refresh-OverviewAndDiag
-    $statusLabel.Text = "Activated effective config for $script:currentTarget into HKLM policies."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Activation Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnRefresh.Add_Click({
-  Refresh-ProfileDropdown $script:currentTarget
-  Load-TargetIntoUi $script:currentTarget
-  $statusLabel.Text = 'Refreshed from registry.'
-})
-
-$btnExport.Add_Click({
-  $sfd = New-Object System.Windows.Forms.SaveFileDialog
-  $sfd.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
-  $sfd.FileName = 'pearmium-config.json'
-  if ($sfd.ShowDialog($form) -eq 'OK') {
-    try {
-      Pear-ExportAllConfig $sfd.FileName
-      $statusLabel.Text = "Exported configuration to $($sfd.FileName)."
-    } catch {
-      [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Export Failed', 'OK', 'Error') | Out-Null
+    '2' { Pear-MenuMachineDefault $isWritable }
+    '3' { Pear-MenuUsers $isWritable }
+    '4' { Pear-MenuUsers $isWritable -ActivateOnly }
+    '5' { Pear-MenuMaintenance $isWritable }
+    '6' { Pear-MenuExportImport $isWritable }
+    '0' { exit 0 }
+    default {
+      Write-Host 'Invalid choice. Enter 0-6.'
+      Pear-Pause
     }
   }
-})
-
-$btnImport.Add_Click({
-  $ofd = New-Object System.Windows.Forms.OpenFileDialog
-  $ofd.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
-  if ($ofd.ShowDialog($form) -eq 'OK') {
-    try {
-      Pear-ImportAllConfig $ofd.FileName
-      Refresh-ProfileDropdown '__MACHINE__'
-      Load-TargetIntoUi '__MACHINE__'
-      $statusLabel.Text = "Imported configuration from $($ofd.FileName)."
-    } catch {
-      [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Import Failed', 'OK', 'Error') | Out-Null
-    }
-  }
-})
-
-$btnRegBrowser.Add_Click({
-  try {
-    $inst = Pear-GetInstallScript
-    if (-not $inst) { throw 'install.ps1 not found.' }
-    & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -RegisterBrowser -NoPause | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "install.ps1 -RegisterBrowser exited $LASTEXITCODE." }
-    Refresh-OverviewAndDiag
-    $statusLabel.Text = 'Registered Pearmium with Windows Default Apps.'
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Register Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnRepairPol.Add_Click({
-  try {
-    $inst = Pear-GetInstallScript
-    if (-not $inst) { throw 'install.ps1 not found.' }
-    & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst -EnsurePolicies -NoPause | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "install.ps1 -EnsurePolicies exited $LASTEXITCODE." }
-    Refresh-OverviewAndDiag
-    $statusLabel.Text = 'Repaired HKLM hardening policies.'
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Repair Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnOpenPolicy.Add_Click({
-  $exe = Join-Path $PEAR_APP 'chrome.exe'
-  if (Test-Path -LiteralPath $exe) {
-    Start-Process -FilePath $exe -ArgumentList 'chrome://policy'
-  } else {
-    [System.Windows.Forms.MessageBox]::Show("chrome.exe not found at $exe.", 'Not Installed', 'OK', 'Warning') | Out-Null
-  }
-})
-
-$btnEditSelected.Add_Click({
-  if ($lvUsers.SelectedItems.Count -eq 0) { return }
-  $key = [string]$lvUsers.SelectedItems[0].Tag
-  Refresh-ProfileDropdown $key
-  Load-TargetIntoUi $key
-  $tabs.SelectedTab = $tabExt
-})
-
-$btnActivateSelected.Add_Click({
-  if ($lvUsers.SelectedItems.Count -eq 0) { return }
-  $key = [string]$lvUsers.SelectedItems[0].Tag
-  if ($key -eq '__MACHINE__') {
-    $statusLabel.Text = 'Machine Default is already the base configuration.'
-    return
-  }
-  try {
-    $eff = Pear-GetEffectiveConfig $key
-    Pear-ApplyMachineConfig $eff -InvokeTier2Helper
-    Refresh-OverviewAndDiag
-    $statusLabel.Text = "Activated effective config for $key into HKLM policies."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Activation Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnCopyToUser.Add_Click({
-  if ($lvUsers.SelectedItems.Count -eq 0) { return }
-  $srcKey = [string]$lvUsers.SelectedItems[0].Tag
-  $inp = Prompt-InputBox 'Copy Config To User' 'Enter destination username or SID:'
-  if (-not $inp) { return }
-  try {
-    $dst = Pear-ResolveUserTarget $inp
-    if ($srcKey -eq '__MACHINE__') {
-      $m = Pear-GetMachineConfig
-      $ov = [ordered]@{
-        ExtensionPolicyMode = $m['ExtensionPolicyMode']
-        AllowedExtensions = @($m['AllowedExtensions'])
-        ProcessIsolationEnabled = $m['ProcessIsolationEnabled']
-        DedicatedIdentityEnabled = $m['DedicatedIdentityEnabled']
-        AllowUnsafeFlags = $m['AllowUnsafeFlags']
-        ProxyMode = $m['ProxyMode']
-      }
-    } else {
-      $ov = Pear-GetUserOverrides $srcKey
-    }
-    Pear-SaveUserOverrides $dst.Sid $ov
-    Refresh-ProfileDropdown $dst.Sid
-    Load-TargetIntoUi $dst.Sid
-    $statusLabel.Text = "Copied configuration to $($dst.Name) ($($dst.Sid))."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Copy Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnResetUser.Add_Click({
-  if ($lvUsers.SelectedItems.Count -eq 0) { return }
-  $key = [string]$lvUsers.SelectedItems[0].Tag
-  if ($key -eq '__MACHINE__') { return }
-  $ans = [System.Windows.Forms.MessageBox]::Show("Remove all overrides for $key so it inherits Machine Default?", 'Reset User Overrides', 'YesNo', 'Question')
-  if ($ans -ne 'Yes') { return }
-  try {
-    Pear-SaveUserOverrides $key ([ordered]@{})
-    Refresh-ProfileDropdown $key
-    Load-TargetIntoUi $key
-    $statusLabel.Text = "Reset $key to inherit all Machine Default settings."
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Reset Failed', 'OK', 'Error') | Out-Null
-  }
-})
-
-$btnClose.Add_Click({ $form.Close() })
-
-Refresh-ProfileDropdown '__MACHINE__'
-Load-TargetIntoUi '__MACHINE__'
-[void]$form.ShowDialog()
+}
