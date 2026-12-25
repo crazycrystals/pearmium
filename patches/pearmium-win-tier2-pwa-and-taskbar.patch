@@ -24,7 +24,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    ]
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -8,9 +8,13 @@
+@@ -8,9 +10,13 @@
  #include <dpapi.h>
  #include <ntsecapi.h>
  #include <oleauto.h>
@@ -38,7 +38,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
  #include <algorithm>
  #include <array>
-@@ -301,13 +301,24 @@
+@@ -301,13 +307,24 @@
  BuildIsolationSecurityDescriptor(const base::win::Sid& user_sid,
                                   std::wstring_view cond_expr,
                                   DWORD uncond_user_access,
@@ -64,7 +64,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    base::win::SecurityDescriptor sd;
    sd.set_dacl(*dacl);
    sd.set_dacl_protected(true);
-@@ -325,6 +329,7 @@
+@@ -325,6 +342,7 @@
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
@@ -72,7 +72,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  };
  
  bool IsDedicatedIdentityEnabled() {
-@@ -537,7 +542,8 @@
+@@ -537,7 +555,8 @@
                              const std::wstring& browser_sid_str,
                              std::wstring* out_user_data_dir,
                              std::wstring* out_downloads_dir,
@@ -82,7 +82,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    base::FilePath program_data;
    if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
      return false;
-@@ -578,19 +584,27 @@
+@@ -578,19 +597,27 @@
  
    const base::FilePath dropbox_root = pear_root.Append(L"Dropbox");
    const base::FilePath caller_dropbox = dropbox_root.Append(caller_sid_str);
@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +901,392 @@
+@@ -887,6 +914,426 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -232,6 +232,20 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +    return false;
 +  }
 +  base::win::ScopedHandle src_handle(raw_src);
++  BY_HANDLE_FILE_INFORMATION src_info = {};
++  constexpr uint64_t kMaxPwaIconBytes = 4ull * 1024 * 1024;
++  if (!::GetFileInformationByHandle(src_handle.get(), &src_info) ||
++      (src_info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      src_info.nNumberOfLinks != 1) {
++    return false;
++  }
++  const uint64_t src_size =
++      (static_cast<uint64_t>(src_info.nFileSizeHigh) << 32) |
++      src_info.nFileSizeLow;
++  if (src_size == 0 || src_size > kMaxPwaIconBytes) {
++    return false;
++  }
 +  HANDLE raw_dst = ::CreateFileW(
 +      dst_ico.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
 +      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -240,6 +254,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  }
 +  base::win::ScopedHandle dst_handle(raw_dst);
 +  char buf[32768];
++  uint64_t total_copied = 0;
 +  for (;;) {
 +    DWORD nread = 0;
 +    if (!::ReadFile(src_handle.get(), buf, sizeof(buf), &nread, nullptr)) {
@@ -247,6 +262,12 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +    }
 +    if (nread == 0) {
 +      break;
++    }
++    total_copied += nread;
++    if (total_copied > kMaxPwaIconBytes) {
++      dst_handle.Close();
++      ::DeleteFileW(dst_ico.value().c_str());
++      return false;
 +    }
 +    DWORD nwritten = 0;
 +    if (!::WriteFile(dst_handle.get(), buf, nread, &nwritten, nullptr) ||
@@ -456,13 +477,26 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +                                 base::FileEnumerator::FILES, L"*.json");
 +  for (base::FilePath desc_path = json_enum.Next(); !desc_path.empty();
 +       desc_path = json_enum.Next()) {
-+    const DWORD attrs = ::GetFileAttributesW(desc_path.value().c_str());
-+    if (attrs == INVALID_FILE_ATTRIBUTES ||
-+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    HANDLE raw_desc = ::CreateFileW(
++        desc_path.value().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
++        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (raw_desc == INVALID_HANDLE_VALUE) {
 +      continue;
 +    }
-+    std::string text;
-+    if (!base::ReadFileToStringWithMaxSize(desc_path, &text, 16384)) {
++    base::win::ScopedHandle desc_handle(raw_desc);
++    BY_HANDLE_FILE_INFORMATION desc_info = {};
++    if (!::GetFileInformationByHandle(desc_handle.get(), &desc_info) ||
++        (desc_info.dwFileAttributes &
++         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++        desc_info.nNumberOfLinks != 1 || desc_info.nFileSizeHigh != 0 ||
++        desc_info.nFileSizeLow == 0 || desc_info.nFileSizeLow > 16384) {
++      continue;
++    }
++    std::string text(desc_info.nFileSizeLow, '\0');
++    DWORD desc_read = 0;
++    if (!::ReadFile(desc_handle.get(), text.data(), desc_info.nFileSizeLow,
++                    &desc_read, nullptr) ||
++        desc_read != desc_info.nFileSizeLow) {
 +      continue;
 +    }
 +    std::optional<base::DictValue> dict =
@@ -504,7 +538,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
      const base::win::AccessToken& impersonation_token) {
    if (!EnsureTcbPrivilegeEnabled()) {
-@@ -900,6 +1269,7 @@
+@@ -900,6 +1347,7 @@
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
@@ -512,7 +546,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
    if (tier2_enabled) {
      // Fail closed if Tier 2 is enabled: never silently downgrade to Tier 1.
-@@ -963,13 +1333,16 @@
+@@ -963,13 +1411,16 @@
  
      if (!EnsureTier2Directories(*caller_sid_str, *browser_sid_str,
                                  &tier2_user_data_dir, &tier2_downloads_dir,
@@ -530,7 +564,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    } else {
      primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
      if (!primary) {
-@@ -1020,12 +1390,14 @@
+@@ -1020,12 +1471,14 @@
      return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
    }
  
@@ -546,7 +580,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +          tier2_enabled ? &caller_user_sid : nullptr);
    if (!process_sd) {
      PLOG(ERROR) << "Cannot build isolated process security descriptor.";
-@@ -1051,6 +1424,7 @@
+@@ -1051,6 +1504,7 @@
        .tier2_user_data_dir = std::move(tier2_user_data_dir),
        .tier2_downloads_dir = std::move(tier2_downloads_dir),
        .tier2_uploads_dir = std::move(tier2_uploads_dir),
@@ -554,7 +588,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    };
  }
  
-@@ -1404,6 +1778,8 @@
+@@ -1404,6 +1858,8 @@
                             iso_ctx->tier2_downloads_dir);
      extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
                             iso_ctx->tier2_uploads_dir);
@@ -565,7 +599,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
          iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -5,8 +5,14 @@
+@@ -5,8 +461,14 @@
  #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
  
  #include "base/command_line.h"
@@ -580,7 +614,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/win/windows_version.h"
 +#include "chrome/browser/web_applications/web_app_provider.h"
 +#include "chrome/browser/web_applications/web_app_registrar.h"
-@@ -74,6 +80,86 @@
+@@ -74,6 +536,86 @@
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(
                  profile->GetPath());
@@ -667,7 +701,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    // Apps set their relaunch details based on app's details.
    if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -86,29 +162,6 @@
+@@ -86,29 +628,6 @@
        ui::win::SetAppIdForWindow(app_id, hwnd_);
        web_app::UpdateRelaunchDetailsForApp(profile, extension, hwnd_);
        return;
@@ -699,7 +733,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
 --- a/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
 +++ b/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
-@@ -20,7 +20,11 @@
+@@ -20,7 +539,11 @@
  #include "base/containers/span.h"
  #include "base/files/file_enumerator.h"
  #include "base/files/file_path.h"
@@ -711,7 +745,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
  #include "base/i18n/file_util_icu.h"
-@@ -172,6 +176,54 @@
+@@ -172,6 +695,54 @@
    std::wstring win_app_id(shell_integration::win::GetAppUserModelIdForApp(
        base::UTF8ToWide(app_name), shortcut_info.profile_path));
  

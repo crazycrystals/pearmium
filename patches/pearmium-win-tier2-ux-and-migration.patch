@@ -54,7 +54,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    CSecurityDesc sd;
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -24,9 +24,13 @@
+@@ -24,9 +47,13 @@
  #include "base/command_line.h"
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
@@ -68,7 +68,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "base/logging.h"
  #include "base/no_destructor.h"
  #include "base/numerics/byte_conversions.h"
-@@ -36,6 +40,7 @@
+@@ -36,6 +63,7 @@
  #include "base/rand_util.h"
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
@@ -76,7 +76,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "base/strings/sys_string_conversions.h"
  #include "base/strings/utf_string_conversions.h"
  #include "base/synchronization/lock.h"
-@@ -316,6 +321,7 @@
+@@ -316,6 +344,7 @@
    base::win::SecurityDescriptor::SelfRelative process_sd;
    base::win::SecurityDescriptor::SelfRelative thread_sd;
    bool is_tier2 = false;
@@ -84,7 +84,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
-@@ -588,6 +594,402 @@
+@@ -588,6 +617,483 @@
    return true;
  }
  
@@ -303,11 +303,91 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +  return !had_non_trivial_error;
 +}
 +
++bool ReadRegularSingleLinkFile(const base::FilePath& path,
++                               size_t max_bytes,
++                               std::string* out) {
++  HANDLE raw = ::CreateFileW(path.value().c_str(), GENERIC_READ,
++                             FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++  if (raw == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle h(raw);
++  BY_HANDLE_FILE_INFORMATION info = {};
++  if (!::GetFileInformationByHandle(h.get(), &info) ||
++      (info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      info.nNumberOfLinks != 1) {
++    return false;
++  }
++  const uint64_t size =
++      (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
++  if (size > max_bytes) {
++    return false;
++  }
++  std::string buf(static_cast<size_t>(size), '\0');
++  size_t off = 0;
++  while (off < buf.size()) {
++    DWORD got = 0;
++    const DWORD chunk = static_cast<DWORD>(
++        std::min<size_t>(buf.size() - off, 1024 * 1024));
++    if (!::ReadFile(h.get(), buf.data() + off, chunk, &got, nullptr) ||
++        got == 0) {
++      return false;
++    }
++    off += got;
++  }
++  *out = std::move(buf);
++  return true;
++}
++
++bool WriteRegularSingleLinkFile(const base::FilePath& path,
++                                std::string_view data) {
++  const DWORD existing = ::GetFileAttributesW(path.value().c_str());
++  if (existing != INVALID_FILE_ATTRIBUTES &&
++      (existing & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) !=
++          0) {
++    return false;
++  }
++  HANDLE raw = ::CreateFileW(path.value().c_str(), GENERIC_WRITE, 0, nullptr,
++                             OPEN_ALWAYS,
++                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
++                             nullptr);
++  if (raw == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  base::win::ScopedHandle h(raw);
++  BY_HANDLE_FILE_INFORMATION info = {};
++  if (!::GetFileInformationByHandle(h.get(), &info) ||
++      (info.dwFileAttributes &
++       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      info.nNumberOfLinks != 1) {
++    return false;
++  }
++  if (!::SetFilePointerEx(h.get(), LARGE_INTEGER{}, nullptr, FILE_BEGIN) ||
++      !::SetEndOfFile(h.get())) {
++    return false;
++  }
++  size_t off = 0;
++  while (off < data.size()) {
++    DWORD written = 0;
++    const DWORD chunk = static_cast<DWORD>(
++        std::min<size_t>(data.size() - off, 1024 * 1024));
++    if (!::WriteFile(h.get(), data.data() + off, chunk, &written, nullptr) ||
++        written != chunk) {
++      return false;
++    }
++    off += written;
++  }
++  return true;
++}
++
 +bool RewrapAppBoundKeyForTier2(const base::FilePath& local_state_path,
 +                               HANDLE caller_token,
 +                               HANDLE browser_token) {
 +  std::string json_text;
-+  if (!base::ReadFileToString(local_state_path, &json_text)) {
++  if (!ReadRegularSingleLinkFile(local_state_path, 16 * 1024 * 1024,
++                                 &json_text)) {
 +    return false;
 +  }
 +  std::optional<base::DictValue> dict =
@@ -416,12 +496,13 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +  if (!base::JSONWriter::Write(*dict, &out_json)) {
 +    return false;
 +  }
-+  return base::WriteFile(local_state_path, out_json);
++  return WriteRegularSingleLinkFile(local_state_path, out_json);
 +}
 +
 +bool LocalStateHasAppBoundKey(const base::FilePath& local_state_path) {
 +  std::string json_text;
-+  if (!base::ReadFileToString(local_state_path, &json_text)) {
++  if (!ReadRegularSingleLinkFile(local_state_path, 16 * 1024 * 1024,
++                                 &json_text)) {
 +    return false;
 +  }
 +  std::optional<base::DictValue> dict =
@@ -459,14 +540,14 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +  if (!RejectReparsePoint(src_user_data_dir) ||
 +      !base::PathExists(src_local_state)) {
 +    // Nothing to migrate from Tier 1.
-+    base::WriteFile(marker, "none\n");
++    WriteRegularSingleLinkFile(marker, "none\n");
 +    return;
 +  }
 +
 +  const base::FilePath dst_local_state =
 +      dst_user_data_dir.Append(L"Local State");
 +  if (LocalStateHasAppBoundKey(dst_local_state)) {
-+    base::WriteFile(marker, "already-initialized\n");
++    WriteRegularSingleLinkFile(marker, "already-initialized\n");
 +    return;
 +  }
 +
@@ -479,7 +560,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +    LOG(ERROR) << "Tier 2 migration: failed to re-wrap APPB key; will retry.";
 +    return;
 +  }
-+  base::WriteFile(marker, "migrated\n");
++  WriteRegularSingleLinkFile(marker, "migrated\n");
 +  LOG(INFO) << "Tier 2 migration: migrated profile from " << src_user_data_dir
 +            << " to " << dst_user_data_dir;
 +}
@@ -487,7 +568,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
      const base::win::AccessToken& impersonation_token) {
    if (!EnsureTcbPrivilegeEnabled()) {
-@@ -596,6 +998,7 @@
+@@ -596,6 +1102,7 @@
    }
  
    const bool tier2_enabled = IsDedicatedIdentityEnabled();
@@ -495,7 +576,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    std::optional<base::win::AccessToken> primary;
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
-@@ -666,6 +1069,10 @@
+@@ -666,6 +1173,10 @@
                                  &tier2_uploads_dir)) {
        return base::unexpected(Elevator::kErrorTier2DirectorySetupFailed);
      }
@@ -506,7 +587,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    } else {
      primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
      if (!primary) {
-@@ -743,6 +1150,7 @@
+@@ -743,6 +1254,7 @@
        .process_sd = std::move(*process_sd),
        .thread_sd = std::move(*thread_sd),
        .is_tier2 = tier2_enabled,
@@ -514,7 +595,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
        .tier2_user_data_dir = std::move(tier2_user_data_dir),
        .tier2_downloads_dir = std::move(tier2_downloads_dir),
        .tier2_uploads_dir = std::move(tier2_uploads_dir),
-@@ -1099,6 +1507,9 @@
+@@ -1099,6 +1611,9 @@
                             iso_ctx->tier2_downloads_dir);
      extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
                             iso_ctx->tier2_uploads_dir);
@@ -526,7 +607,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
 --- a/chrome/installer/util/shell_util.cc
 +++ b/chrome/installer/util/shell_util.cc
-@@ -42,6 +42,7 @@
+@@ -42,6 +557,7 @@
  #include "base/strings/utf_string_conversions.h"
  #include "base/synchronization/atomic_flag.h"
  #include "base/values.h"
@@ -534,7 +615,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "base/win/default_apps_util.h"
  #include "base/win/registry.h"
  #include "base/win/scoped_co_mem.h"
-@@ -1848,6 +1849,22 @@
+@@ -1848,6 +2364,22 @@
  
  ShellUtil::DefaultState ShellUtil::GetChromeDefaultStateFromPath(
      const base::FilePath& chrome_exe) {
@@ -559,7 +640,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    // since the user may have changed their shell settings to cause HTML files
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -6,8 +6,11 @@
+@@ -6,8 +538,11 @@
  
  #include "base/command_line.h"
  #include "base/functional/bind.h"
@@ -571,7 +652,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/profiles/profile_manager.h"
-@@ -86,6 +89,29 @@
+@@ -86,6 +621,29 @@
      }
    }
  
