@@ -32,7 +32,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
      "//third_party/snappy",
 --- a/third_party/leveldatabase/env_chromium.h
 +++ b/third_party/leveldatabase/env_chromium.h
-@@ -111,6 +111,12 @@
+@@ -111,6 +113,12 @@
  LEVELDB_EXPORT std::string GetCorruptionMessage(const leveldb::Status& status);
  LEVELDB_EXPORT bool IndicatesDiskFull(const leveldb::Status& status);
  
@@ -47,7 +47,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
      const std::string& original_name);
 --- a/third_party/leveldatabase/env_chromium.cc
 +++ b/third_party/leveldatabase/env_chromium.cc
-@@ -15,6 +15,7 @@
+@@ -15,6 +23,7 @@
  #include "base/check_op.h"
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
@@ -55,7 +55,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "base/files/file_error_or.h"
  #include "base/files/file_util.h"
  #include "base/format_macros.h"
-@@ -24,6 +25,8 @@
+@@ -24,6 +33,8 @@
  #include "base/notimplemented.h"
  #include "base/notreached.h"
  #include "base/process/process_metrics.h"
@@ -64,7 +64,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
  #include "base/strings/string_util.h"
-@@ -59,6 +62,9 @@
+@@ -59,6 +70,9 @@
  namespace leveldb_env {
  namespace {
  
@@ -74,7 +74,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +134,659 @@
+@@ -128,6 +142,659 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -734,7 +734,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  class ChromiumSequentialFile : public leveldb::SequentialFile {
   public:
    ChromiumSequentialFile(const std::string& fname, base::File f)
-@@ -494,6 +1063,9 @@
+@@ -494,6 +1161,9 @@
    // is that databases opens take longer as the open is blocked on compaction.
    reuse_logs = !base::SysInfo::IsLowEndDeviceOrPartialLowEndModeEnabled();
  #endif
@@ -744,7 +744,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    // By default use a single shared block cache to conserve memory. The owner of
    // this object can create their own, or set to NULL to have leveldb create a
    // new db-specific block cache.
-@@ -662,6 +1234,19 @@
+@@ -662,6 +1332,19 @@
    return patterns[code - 1];
  }
  
@@ -764,7 +764,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  bool IndicatesDiskFull(const leveldb::Status& status) {
    if (status.ok())
      return false;
-@@ -861,7 +1446,19 @@
+@@ -861,7 +1544,19 @@
      *size = 0;
      s = MakeIOError(fname, "Could not determine file size.", kGetFileSize);
    } else {
@@ -785,7 +785,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return s;
  }
-@@ -960,6 +1557,22 @@
+@@ -960,6 +1655,23 @@
                         path, base::File::FLAG_OPEN | base::File::FLAG_READ),
                     MakeIOError, fname, "Unable to create sequential file",
                     kNewSequentialFile);
@@ -798,6 +798,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    }
 +    *result = new EncryptedSeqSequentialFile(fname, std::move(open_result), key,
 +                                             is_seq2);
++    PearCleanseBytes(key, kPearKeySize);
 +    return Status::OK();
 +  }
 +  if (PearFileHasMagic(&open_result, kPearBlkMagic)) {
@@ -808,7 +809,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumSequentialFile(fname, std::move(open_result));
    return Status::OK();
  }
-@@ -975,6 +1586,16 @@
+@@ -975,6 +1687,17 @@
                       return MakeIOError(fname, FileErrorString(error),
                                          kNewRandomAccessFile, error);
                     });
@@ -820,12 +821,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    }
 +    *result = new EncryptedBlockRandomAccessFile(std::move(file_path),
 +                                                 std::move(file), key);
++    PearCleanseBytes(key, kPearKeySize);
 +    return Status::OK();
 +  }
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1617,17 @@
+@@ -996,6 +1719,18 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
@@ -838,12 +840,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +      *result = new EncryptedSeqWritableFile(
 +          fname, std::move(open_result.value()), key, /*write_header=*/true);
 +    }
++    PearCleanseBytes(key, kPearKeySize);
 +    return Status::OK();
 +  }
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1637,29 @@
+@@ -1005,6 +1740,32 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
@@ -860,14 +863,17 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    if (len == 0) {
 +      *result = new EncryptedSeqWritableFile(fname, std::move(rw_file), key,
 +                                             /*write_header=*/true);
++      PearCleanseBytes(key, kPearKeySize);
 +      return Status::OK();
 +    }
 +    const bool is_seq2 = PearFileHasMagic(&rw_file, kPearSeq2Magic);
 +    if (is_seq2 || PearFileHasMagic(&rw_file, kPearSeqMagic)) {
 +      *result = new EncryptedSeqWritableFile(fname, std::move(rw_file), key,
 +                                             /*write_header=*/false, is_seq2);
++      PearCleanseBytes(key, kPearKeySize);
 +      return Status::OK();
 +    }
++    PearCleanseBytes(key, kPearKeySize);
 +    rw_file.Close();
 +  }
    ASSIGN_OR_RETURN(base::File open_result,
@@ -875,7 +881,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
                                                     base::File::FLAG_APPEND),
 --- a/components/services/storage/public/mojom/storage_service.mojom
 +++ b/components/services/storage/public/mojom/storage_service.mojom
-@@ -26,6 +26,9 @@
+@@ -26,6 +787,9 @@
    // minimize chance of data loss.
    EnableAggressiveDomStorageFlushing();
  
@@ -887,7 +893,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    // Failing to call this will result in the service attempting to perform
 --- a/components/services/storage/storage_service_impl.h
 +++ b/components/services/storage/storage_service_impl.h
-@@ -43,6 +43,7 @@
+@@ -43,6 +807,7 @@
  
    // mojom::StorageService implementation:
    void EnableAggressiveDomStorageFlushing() override;
@@ -895,7 +901,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #if !BUILDFLAG(IS_ANDROID)
    void SetDataDirectory(
        const base::FilePath& path,
-@@ -74,6 +75,13 @@
+@@ -74,6 +839,13 @@
        mojo::PendingReceiver<mojom::Directory> receiver);
  #endif
  
@@ -911,7 +917,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
 --- a/components/services/storage/storage_service_impl.cc
 +++ b/components/services/storage/storage_service_impl.cc
-@@ -82,6 +82,29 @@
+@@ -82,6 +854,29 @@
    StorageAreaImpl::EnableAggressiveCommitDelay();
  }
  
@@ -941,7 +947,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #if !BUILDFLAG(IS_ANDROID)
  void StorageServiceImpl::SetDataDirectory(
      const base::FilePath& path,
-@@ -111,6 +134,15 @@
+@@ -111,6 +906,15 @@
  void StorageServiceImpl::BindLocalStorageControl(
      const std::optional<base::FilePath>& path,
      mojo::PendingReceiver<mojom::LocalStorageControl> receiver) {
@@ -957,7 +963,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (path.has_value()) {
      if (!path->IsAbsolute()) {
        // Refuse to bind LocalStorage for relative paths.
-@@ -140,6 +172,15 @@
+@@ -140,6 +944,15 @@
      const std::optional<base::FilePath>& path,
      bool clear_on_open,
      mojo::PendingReceiver<mojom::SessionStorageControl> receiver) {
@@ -975,7 +981,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
        // Refuse to bind SessionStorage for relative paths.
 --- a/content/public/browser/storage_partition.h
 +++ b/content/public/browser/storage_partition.h
-@@ -367,6 +367,9 @@
+@@ -367,6 +1180,9 @@
  
    // The value pointed to by |settings| should remain valid until the
    // the function is called again with a new value or a nullptr.
@@ -987,7 +993,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -201,6 +201,11 @@
+@@ -201,6 +1017,11 @@
  // If true, Storage Service instances will always be started in-process.
  bool g_force_in_process_storage_service = false;
  
@@ -999,7 +1005,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemoteStorage() {
    // NOTE: This use of sequence-local storage is only to ensure that the Remote
    // only lives as long as the UI-thread sequence, since the UI-thread sequence
-@@ -280,6 +285,9 @@
+@@ -280,6 +1101,9 @@
              switches::kEnableAggressiveDOMStorageFlushing)) {
        remote->EnableAggressiveDomStorageFlushing();
      }
@@ -1009,7 +1015,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return remote;
  }
-@@ -3692,6 +3700,20 @@
+@@ -3692,6 +4516,20 @@
                GetNetworkContext(), CreateURLLoaderFactoryParams());
  }
  
@@ -1032,7 +1038,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    g_test_quota_settings = settings;
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -124,7 +124,12 @@
+@@ -124,7 +962,12 @@
  #include "components/metrics_services_manager/metrics_services_manager.h"
  #include "components/metrics_services_manager/metrics_services_manager_client.h"
  #include "components/network_time/network_time_tracker.h"
@@ -1045,7 +1051,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "components/permissions/permissions_client.h"
  #include "components/policy/core/common/policy_service.h"
  #include "components/prefs/json_pref_store.h"
-@@ -1392,6 +1396,9 @@
+@@ -1392,6 +2235,9 @@
                                  false);
    registry->RegisterBooleanPref(prefs::kDevToolsRemoteDebuggingAllowed, true);
    registry->RegisterBooleanPref(prefs::kDevToolsRemoteDebuggingEnabled, false);
@@ -1055,7 +1061,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
  #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
    os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
-@@ -1727,6 +1734,51 @@
+@@ -1727,6 +2573,51 @@
           scoped_refptr<os_crypt_async::Encryptor> encryptor) {
          base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
                                  base::TimeTicks::Now() - start_time);
