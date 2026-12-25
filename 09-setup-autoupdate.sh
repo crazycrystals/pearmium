@@ -43,15 +43,29 @@ esac
 PEAR_BASEURL="${PEAR_ENV_BASEURL:-$(pear_conf_get PEAR_BASEURL)}"
 PEAR_BASEURL="${PEAR_BASEURL:-https://$PEAR_DOMAIN}"
 PEAR_BASEURL="${PEAR_BASEURL%/}"
+case "$PEAR_BASEURL" in
+  https://*[!A-Za-z0-9._:/-]*)
+    die "PEAR_BASEURL contains disallowed characters: $PEAR_BASEURL"
+    ;;
+  https://*) ;;
+  *)
+    die "PEAR_BASEURL must use https:// (got '$PEAR_BASEURL')"
+    ;;
+esac
 PEAR_IDENTITY="${PEAR_IDENTITY:-$(pear_conf_get PEAR_IDENTITY)}"
+case "$PEAR_IDENTITY" in
+  *"'"*|*'"'*|*'$'*|*'`'*|*'\'*)
+    die "PEAR_IDENTITY contains disallowed shell metacharacters"
+    ;;
+esac
 say "endpoint: $PEAR_BASEURL (arch: $PEAR_ARCH)"
 
 say "[1/6] checking the endpoint serves what the updater needs"
 # The updater's own transport, tested the way it uses it. -f turns an HTTP error
 # into a failure, and there is no -k: an unverifiable certificate fails here
 # rather than on the first unattended run. Expect 200 200 404 206.
-pear_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$@" || echo 000; }
-pear_manifest=$(curl -fsS --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
+pear_code() { curl -s --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}' --max-time 30 "$@" || echo 000; }
+pear_manifest=$(curl -fsS --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
   || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json (DNS, TLS or server problem)"
 pear_artifact=$(PEAR_JSON="$pear_manifest" /usr/bin/osascript -l JavaScript - <<'PEARJXA'
 ObjC.import("Foundation");
@@ -169,9 +183,15 @@ PEAREOF
 chmod 700 "$PEAR_LAUNCHER"
 
 if [ "$pear_helper_ok" = 1 ]; then PEAR_PROGRAM="$PEAR_HELPER_EXE"; else PEAR_PROGRAM="$PEAR_LAUNCHER"; fi
-sed -e "s|PEAR_PROGRAM_PATH|$PEAR_PROGRAM|g" \
-    -e "s|PEAR_LOG_PATH|$PEAR_LOCAL/launchd.log|g" \
-    "$PEAR_SCRIPTS/com.pear.chromium.updater.plist" > "$PEAR_PLIST"
+python3 - "$PEAR_SCRIPTS/com.pear.chromium.updater.plist" "$PEAR_PLIST" "$PEAR_PROGRAM" "$PEAR_LOCAL/launchd.log" <<'PYEOF'
+import sys
+from xml.sax.saxutils import escape
+src, dst, prog, log = sys.argv[1:5]
+data = open(src, "r", encoding="utf-8").read()
+data = data.replace("PEAR_PROGRAM_PATH", escape(prog)).replace("PEAR_LOG_PATH", escape(log))
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(data)
+PYEOF
 if [ "$pear_helper_ok" = 1 ]; then
   # Tells Background Items which app this agent belongs to. Rejected earlier when
   # the only candidate was the browser's org.chromium.Chromium, which the stale
