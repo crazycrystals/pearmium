@@ -544,9 +544,16 @@ if ($ExportConfig) {
 
 $needsAdmin = (-not $ReadOnly)
 if ($needsAdmin -and -not (Pear-TestAdmin)) {
-  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
-  if ($ApplyForUser) { $a += @('-ApplyForUser', ('"{0}"' -f $ApplyForUser)) }
-  if ($ImportConfig) { $a += @('-ImportConfig', ('"{0}"' -f $ImportConfig)) }
+  $quoteArg = {
+    param([string]$v)
+    if ($v -match '[\r\n\0]') { throw 'Invalid control character in argument.' }
+    $esc = [regex]::Replace($v, '(\\*)"', '$1$1\"')
+    $esc = [regex]::Replace($esc, '(\\*)$', '$1$1')
+    return '"' + $esc + '"'
+  }
+  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quoteArg $PSCommandPath))
+  if ($ApplyForUser) { $a += @('-ApplyForUser', (& $quoteArg $ApplyForUser)) }
+  if ($ImportConfig) { $a += @('-ImportConfig', (& $quoteArg $ImportConfig)) }
   if ($NoPause) { $a += '-NoPause' }
   try {
     Start-Process -FilePath $PEAR_PS -Verb RunAs -ArgumentList $a
