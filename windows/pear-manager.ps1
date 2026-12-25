@@ -998,8 +998,14 @@ function Pear-MenuMaintenance([bool]$isWritable) {
       '3' {
         $exe = Join-Path $PEAR_APP 'chrome.exe'
         if (Test-Path -LiteralPath $exe) {
-          Start-Process -FilePath $exe -ArgumentList 'chrome://policy'
-          Write-Host 'Opened chrome://policy.'
+          if (Pear-TestAdmin) {
+            # Pearmium refuses to run elevated; drop to standard user token via runas /trustlevel.
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\runas.exe') `
+              -ArgumentList ('/trustlevel:0x20000 "\"{0}\" chrome://policy"' -f $exe) -WindowStyle Hidden
+          } else {
+            Start-Process -FilePath $exe -ArgumentList 'chrome://policy'
+          }
+          Write-Host 'Opened chrome://policy (non-elevated).'
         } else {
           Write-Host "chrome.exe not found at $exe."
         }
