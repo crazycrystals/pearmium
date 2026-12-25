@@ -62,7 +62,15 @@ $PEAR_URL_SCHEMES = @('http', 'https', 'irc', 'mailto', 'mms', 'news', 'nntp', '
 $PEAR_POLICY_SUBKEYS = @(
   'ExtensionInstallBlocklist', 'ExtensionInstallAllowlist',
   'ExtensionInstallForcelist', 'ExtensionInstallSources',
-  'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList'
+  'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList',
+  'URLBlocklist'
+)
+$PEAR_URL_BLOCKLIST = @(
+  'file:///C:/ProgramData/Pearmium/Profiles*',
+  'file://*/ProgramData/Pearmium/Profiles*',
+  'file://*/PROGRA~3/Pearmium/Profiles*',
+  'file:///C:/ProgramData/Pearmium/BrokerState*',
+  'file://*/ProgramData/Pearmium/BrokerState*'
 )
 $PEAR_POLICY_VALUES = @(
   'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',
@@ -178,6 +186,7 @@ function Pear-ApplyPolicies([string]$mode, [string[]]$allowedIds, [object]$unsaf
     Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @('*')
   }
   Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallAllowlist' $allowedIds
+  Pear-WriteStringListKey $PEAR_POLICY 'URLBlocklist' $PEAR_URL_BLOCKLIST
   $json = Pear-BuildExtensionSettingsJson $mode $allowedIds
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ExtensionSettings' -Value $json
 }

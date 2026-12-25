@@ -518,7 +518,8 @@ function Pear-EnsurePolicies {
             ((& $getVal 'SOFTWARE\Policies\Chromium' 'NativeMessagingUserLevelHosts') -eq 0) -and
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings')) -and
             ((& $getVal 'SOFTWARE\Policies\Chromium' 'ProxyMode') -eq [string]$wantProxy) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxySettings'))
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxySettings')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '1'))
     } finally {
       $hklm.Close()
     }

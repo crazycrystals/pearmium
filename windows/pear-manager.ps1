@@ -42,8 +42,16 @@ $PEAR_LOCKED_POLICY_NOTE = @(
   '  BrowserLegacyExtensionPointsBlocked = 1',
   '  DynamicCodeSettings = 1',
   '  RemoteDebuggingAllowed = 0',
-  '  NativeMessagingUserLevelHosts = 0'
+  '  NativeMessagingUserLevelHosts = 0',
+  '  URLBlocklist = file://*/ProgramData/Pearmium/{Profiles,BrokerState}*'
 ) -join [Environment]::NewLine
+$PEAR_URL_BLOCKLIST = @(
+  'file:///C:/ProgramData/Pearmium/Profiles*',
+  'file://*/ProgramData/Pearmium/Profiles*',
+  'file://*/PROGRA~3/Pearmium/Profiles*',
+  'file:///C:/ProgramData/Pearmium/BrokerState*',
+  'file://*/ProgramData/Pearmium/BrokerState*'
+)
 
 $PEAR_BUILTIN_EXCLUDED_USERS = @(
   'Administrator',
@@ -339,6 +347,7 @@ function Pear-ApplyMachineConfig([System.Collections.IDictionary]$cfg, [switch]$
     Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallBlocklist' @('*')
   }
   Pear-WriteStringListKey $PEAR_POLICY 'ExtensionInstallAllowlist' $ids
+  Pear-WriteStringListKey $PEAR_POLICY 'URLBlocklist' $PEAR_URL_BLOCKLIST
   Set-ItemProperty -LiteralPath $PEAR_POLICY -Name 'ExtensionSettings' -Value (Pear-BuildExtensionSettingsJson $mode $ids)
 
   if ($t2 -ne $prevT2 -or ($t2 -eq 1 -and -not $prevT2Sid)) {
