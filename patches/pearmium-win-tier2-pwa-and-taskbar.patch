@@ -565,7 +565,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
          iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -5,8 +5,12 @@
+@@ -5,8 +5,14 @@
  #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
  
  #include "base/command_line.h"
@@ -578,7 +578,9 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/strings/utf_string_conversions.h"
  #include "base/win/access_token.h"
  #include "base/win/windows_version.h"
-@@ -74,6 +78,78 @@
++#include "chrome/browser/web_applications/web_app_provider.h"
++#include "chrome/browser/web_applications/web_app_registrar.h"
+@@ -74,6 +80,86 @@
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(
                  profile->GetPath());
@@ -646,8 +648,16 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +               profile_dir, L"\" --app-id=", base::UTF8ToWide(pwa_id)});
 +          const std::wstring tier2_app_id =
 +              base::StrCat({L"Pearmium.App.", base::UTF8ToWide(pwa_id)});
++          std::wstring display_name;
++          if (auto* provider = web_app::WebAppProvider::GetForWebApps(profile)) {
++            display_name = base::UTF8ToWide(
++                provider->registrar_unsafe().GetAppShortName(pwa_id));
++          }
++          if (display_name.empty()) {
++            display_name = base::UTF16ToWide(view_->GetWindowTitle());
++          }
 +          ui::win::SetAppDetailsForWindow(tier2_app_id, icon_path, 0,
-+                                          relaunch_cmd, std::wstring(), hwnd_);
++                                          relaunch_cmd, display_name, hwnd_);
 +          return;
 +        }
 +      }
