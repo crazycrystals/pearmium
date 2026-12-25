@@ -44,6 +44,7 @@ $PEAR_UNINST = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Pearmi
 $PEAR_PS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $PEAR_LNK = @((Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Pearmium.lnk'),
               (Join-Path $env:PUBLIC 'Desktop\Pearmium.lnk'))
+$PEAR_MANAGER_LNK = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Pearmium Manager.lnk'
 # SYSTEM and Administrators full; Authenticated Users read + execute, which lets
 # the notifier START the updater for Restart & Update. What it runs is fixed.
 $PEAR_TASK_SDDL = 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)'
@@ -860,6 +861,7 @@ if ($Uninstall) {
   Pear-UnregisterBrowser
   Pear-RemoveManagedPolicies
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
+  Remove-Item -LiteralPath $PEAR_MANAGER_LNK -Force -ErrorAction SilentlyContinue
   foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
   foreach ($d in $PEAR_INSTALL) {
     if (-not (Test-Path -LiteralPath $d)) { continue }
@@ -934,7 +936,7 @@ try {
   Write-Host "Installing the Pearmium updater ($Cpu)..."
 
   New-Item -ItemType Directory -Path $PEAR_UPD -Force | Out-Null
-  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'pear-launch.exe') {
+  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'pear-manager.ps1', 'install.ps1', 'pear-launch.exe') {
     $src = Join-Path $PSScriptRoot $f
     $dst = Join-Path $PEAR_UPD $f
     if (-not (Test-Path -LiteralPath $src)) {
@@ -1046,6 +1048,16 @@ try {
       $s.Description = 'Pearmium'
       $s.Save()
       try { Pear-SetShortcutAppId $l $PEAR_BROWSER_AUMID } catch { }
+    }
+    $mgrScript = Join-Path $PEAR_UPD 'pear-manager.ps1'
+    if (Test-Path -LiteralPath $mgrScript) {
+      $ms = $sh.CreateShortcut($PEAR_MANAGER_LNK)
+      $ms.TargetPath = $PEAR_PS
+      $ms.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $mgrScript)
+      $ms.WorkingDirectory = $PEAR_UPD
+      $ms.IconLocation = "$chromeExe,0"
+      $ms.Description = 'Pearmium Manager'
+      $ms.Save()
     }
     if (-not (Test-Path -LiteralPath $PEAR_UNINST)) { New-Item -Path $PEAR_UNINST -Force | Out-Null }
     $v = (Get-Item -LiteralPath (Join-Path $PEAR_APP 'chrome.exe')).VersionInfo.FileVersion

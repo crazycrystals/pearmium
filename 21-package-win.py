@@ -35,7 +35,7 @@ REQUIRED = ("chrome.exe", "chrome.dll", "chrome_elf.dll", "elevation_service.exe
 # Shipped with the browser. pear-updater.ps1 copies updater/ into
 # Program Files\Pearmium\Updater after an install, so the updater updates itself
 # through the same verified path as the browser.
-UPDATER_FILES = ("pear-updater.ps1", "pear-notify.ps1", "install.ps1")
+UPDATER_FILES = ("pear-updater.ps1", "pear-notify.ps1", "install.ps1", "pear-manager.ps1")
 LAUNCH_EXE = "pear-launch.exe"
 INSTALL_CMD = "Install Pearmium.cmd"
 CPUS = ("x64", "arm64")
