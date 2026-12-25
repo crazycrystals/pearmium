@@ -67,7 +67,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,8 +2071,980 @@
+@@ -2063,8 +2071,1047 @@
    return S_OK;
  }
  
@@ -616,6 +616,36 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  return result;
 +}
 +
++void WriteBrokerDiag(const base::FilePath& pear_root,
++                     const std::string& step,
++                     DWORD err) {
++  const base::FilePath dir = pear_root.Append(L"BrokerState");
++  if (!CreateAndSecureDirectory(
++          dir, L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")) {
++    return;
++  }
++  const std::string line = base::StrCat(
++      {step, " err=", base::NumberToString(err), "\r\n"});
++  WriteNewBrokerFile(dir.Append(L"last-error.txt"), line);
++}
++
++bool IsAllowedSettingsUri(std::string_view uri) {
++  constexpr std::string_view kPrefix = "ms-settings:defaultapps";
++  if (!uri.starts_with(kPrefix) || uri.size() > 256) {
++    return false;
++  }
++  for (char ch : uri) {
++    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
++                    (ch >= '0' && ch <= '9') || ch == ':' || ch == '.' ||
++                    ch == '_' || ch == '?' || ch == '&' || ch == '=' ||
++                    ch == '%' || ch == '+' || ch == '-';
++    if (!ok) {
++      return false;
++    }
++  }
++  return true;
++}
++
 +bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
 +  return parent.IsParent(path) && !path.ReferencesParent();
 +}
@@ -653,11 +683,20 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  {
 +    ScopedClientImpersonation impersonate;
 +    if (!impersonate.is_valid()) {
++      WriteBrokerDiag(pear_root, "impersonate", ::GetLastError());
 +      return E_ACCESSDENIED;
 +    }
 +    const base::Process calling_proc = GetCallingProcess();
-+    if (!calling_proc.IsValid() || !IsTrustedChromeCaller(calling_proc) ||
-+        !GetCallerTier2BrokerInfo(calling_proc, &caller_sid, &session_id)) {
++    if (!calling_proc.IsValid()) {
++      WriteBrokerDiag(pear_root, "calling_proc", ::GetLastError());
++      return E_ACCESSDENIED;
++    }
++    if (!IsTrustedChromeCaller(calling_proc)) {
++      WriteBrokerDiag(pear_root, "untrusted_caller", ::GetLastError());
++      return E_ACCESSDENIED;
++    }
++    if (!GetCallerTier2BrokerInfo(calling_proc, &caller_sid, &session_id)) {
++      WriteBrokerDiag(pear_root, "caller_info", ::GetLastError());
 +      return E_ACCESSDENIED;
 +    }
 +    broker_dir = pear_root.Append(L"Dropbox")
@@ -666,6 +705,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    req_path = broker_dir.Append(job_id + kBrokerReqSuffix);
 +    // Read the request with the browser's own rights.
 +    if (!ReadBrokerFile(req_path, &raw_req)) {
++      WriteBrokerDiag(pear_root, "read_req", ::GetLastError());
 +      return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 +    }
 +  }
@@ -684,6 +724,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +
 +  base::win::ScopedHandle user_token;
 +  if (!OpenInteractiveUserToken(session_id, caller_sid, &user_token)) {
++    WriteBrokerDiag(pear_root, "open_user_token", ::GetLastError());
 +    return E_ACCESSDENIED;
 +  }
 +  const base::FilePath out_path = broker_dir.Append(job_id + kBrokerOutSuffix);
@@ -834,6 +875,19 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +               : E_FAIL;
 +  }
 +
++  if (*action == "open_settings") {
++    const std::string* uri = request->FindString("uri");
++    if (!uri || !IsAllowedSettingsUri(*uri)) {
++      WriteBrokerDiag(pear_root, "bad_settings_uri", ERROR_INVALID_PARAMETER);
++      return E_INVALIDARG;
++    }
++    return SpawnUserBrokerHelper(user_token.get(), req_path, "open_settings",
++                                 base::FilePath(base::UTF8ToWide(*uri)),
++                                 /*timeout_ms=*/60 * 1000)
++               ? S_OK
++               : E_FAIL;
++  }
++
 +  if (*action == "open_downloads_folder") {
 +    const std::string* commit_dir = state.FindString("commit_dir");
 +    base::FilePath target =
@@ -874,6 +928,19 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    const HRESULT hr = ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
 +    ::ILFree(pidl);
 +    return SUCCEEDED(hr);
++  }
++  if (action == "open_settings") {
++    const std::string uri_utf8 = base::WideToUTF8(target.value());
++    if (!IsAllowedSettingsUri(uri_utf8)) {
++      return false;
++    }
++    SHELLEXECUTEINFOW sei = {};
++    sei.cbSize = sizeof(sei);
++    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
++    sei.lpVerb = L"open";
++    sei.lpFile = target.value().c_str();
++    sei.nShow = SW_SHOWNORMAL;
++    return ::ShellExecuteExW(&sei) != FALSE;
 +  }
 +  if (action == "open_item" || action == "open_folder") {
 +    SHELLEXECUTEINFOW sei = {};
@@ -1268,7 +1335,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
        ui::win::OpenFileViaShell(path);
 --- /dev/null
 +++ b/chrome/browser/win/isolated_browser/tier2_broker.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1277,6 +1344,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#define CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
 +
 +#include <optional>
++#include <string>
 +
 +#include "base/files/file_path.h"
 +#include "base/values.h"
@@ -1300,13 +1368,14 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +void CommitDownloadAsync(const base::FilePath& dropbox_path);
 +void ShowInFolderAsync(const base::FilePath& path);
 +void OpenItemAsync(const base::FilePath& path);
++void OpenSettingsAsync(std::string uri);
 +
 +}  // namespace pearmium::tier2_broker
 +
 +#endif  // CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
 --- /dev/null
 +++ b/chrome/browser/win/isolated_browser/tier2_broker.cc
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,171 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1407,7 +1476,9 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  }
 +
 +  std::optional<base::win::ScopedCOMInitializer> com;
-+  if (FAILED(::CoGetApartmentType(nullptr, nullptr))) {
++  APTTYPE apt_type = APTTYPE_CURRENT;
++  APTTYPEQUALIFIER apt_qualifier = APTTYPEQUALIFIER_NONE;
++  if (FAILED(::CoGetApartmentType(&apt_type, &apt_qualifier))) {
 +    com.emplace(base::win::ScopedCOMInitializer::kMTA);
 +  }
 +  Microsoft::WRL::ComPtr<IElevator2> elevator;
@@ -1457,4 +1528,43 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +                   path);
 +}
 +
++void OpenSettingsAsync(std::string uri) {
++  base::ThreadPool::CreateCOMSTATaskRunner(
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})
++      ->PostTask(FROM_HERE, base::BindOnce(
++                                [](std::string uri) {
++                                  base::DictValue req;
++                                  req.Set("action", "open_settings");
++                                  req.Set("uri", uri);
++                                  if (!Call(req)) {
++                                    LOG(ERROR)
++                                        << "Tier 2 broker: open_settings "
++                                        << "failed for " << uri;
++                                  }
++                                },
++                                std::move(uri)));
++}
++
 +}  // namespace pearmium::tier2_broker
+--- a/chrome/browser/shell_integration_win.cc
++++ b/chrome/browser/shell_integration_win.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/shell_integration_win.h"
++#include "chrome/browser/win/isolated_browser/tier2_broker.h"
+ 
+ #include <objbase.h>
+ 
+@@ -876,6 +877,10 @@
+   static constexpr std::wstring_view kSchemes[] = {L"http", L"https"};
+   OpenSystemSettingsHelper::Begin(kSchemes, std::move(on_finished_callback));
+ 
++  if (pearmium::tier2_broker::IsEnabled()) {
++    pearmium::tier2_broker::OpenSettingsAsync("ms-settings:defaultapps");
++    return;
++  }
+   ShellUtil::ShowMakeChromeDefaultSystemUI(chrome_exe);
+ }
+ 
