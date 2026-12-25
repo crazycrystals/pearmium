@@ -587,13 +587,13 @@ index f228a8d..6062fa6 100644
 +  absl::Cleanup close_winsta = [&winsta] { ::CloseWindowStation(winsta); };
 +
 +  // Least-privilege WinSta0 access: omit WRITE_DAC, WRITE_OWNER, DELETE,
-+  // WINSTA_EXITWINDOWS, WINSTA_CREATEDESKTOP, and inherit-only GENERIC_ALL.
-+  // WINSTA_WRITEATTRIBUTES + inherit-only R/W/X are required by user32.dll
-+  // DllMain across users on Windows 11.
++  // WINSTA_CREATEDESKTOP, and inherit-only GENERIC_ALL. Keep
++  // WINSTA_WRITEATTRIBUTES, WINSTA_EXITWINDOWS (0x0040), and inherit-only
++  // R/W/X: bisecting on Windows 11 25H2 showed SHELL32.dll DllMain fails with
++  // ERROR_DLL_INIT_FAILED (1114) across users without WINSTA_EXITWINDOWS.
 +  constexpr DWORD kWinStaRights =
 +      (WINSTA_ALL_ACCESS | READ_CONTROL) &
-+      ~(WRITE_DAC | WRITE_OWNER | DELETE | WINSTA_EXITWINDOWS |
-+        WINSTA_CREATEDESKTOP);
++      ~(WRITE_DAC | WRITE_OWNER | DELETE | WINSTA_CREATEDESKTOP);
 +  std::optional<base::win::SecurityDescriptor> winsta_sd =
 +      base::win::SecurityDescriptor::FromHandle(
 +          winsta, base::win::SecurityObjectType::kWindowStation,
