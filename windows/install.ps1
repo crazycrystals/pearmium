@@ -66,11 +66,10 @@ $PEAR_POLICY_SUBKEYS = @(
   'URLBlocklist'
 )
 $PEAR_URL_BLOCKLIST = @(
-  'file:///C:/ProgramData/Pearmium/Profiles*',
-  'file://*/ProgramData/Pearmium/Profiles*',
-  'file://*/PROGRA~3/Pearmium/Profiles*',
-  'file:///C:/ProgramData/Pearmium/BrokerState*',
-  'file://*/ProgramData/Pearmium/BrokerState*'
+  'file:///C:/ProgramData/Pearmium/Profiles',
+  'file:///C:/PROGRA~3/Pearmium/Profiles',
+  'file:///C:/ProgramData/Pearmium/BrokerState',
+  'file:///C:/PROGRA~3/Pearmium/BrokerState'
 )
 $PEAR_POLICY_VALUES = @(
   'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',

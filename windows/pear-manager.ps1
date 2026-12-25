@@ -43,14 +43,13 @@ $PEAR_LOCKED_POLICY_NOTE = @(
   '  DynamicCodeSettings = 1',
   '  RemoteDebuggingAllowed = 0',
   '  NativeMessagingUserLevelHosts = 0',
-  '  URLBlocklist = file://*/ProgramData/Pearmium/{Profiles,BrokerState}*'
+  '  URLBlocklist = file:///C:/ProgramData/Pearmium/{Profiles,BrokerState}'
 ) -join [Environment]::NewLine
 $PEAR_URL_BLOCKLIST = @(
-  'file:///C:/ProgramData/Pearmium/Profiles*',
-  'file://*/ProgramData/Pearmium/Profiles*',
-  'file://*/PROGRA~3/Pearmium/Profiles*',
-  'file:///C:/ProgramData/Pearmium/BrokerState*',
-  'file://*/ProgramData/Pearmium/BrokerState*'
+  'file:///C:/ProgramData/Pearmium/Profiles',
+  'file:///C:/PROGRA~3/Pearmium/Profiles',
+  'file:///C:/ProgramData/Pearmium/BrokerState',
+  'file:///C:/PROGRA~3/Pearmium/BrokerState'
 )
 
 $PEAR_BUILTIN_EXCLUDED_USERS = @(
