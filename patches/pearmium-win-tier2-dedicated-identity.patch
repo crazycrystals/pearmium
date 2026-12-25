@@ -526,7 +526,7 @@ index f228a8d..6062fa6 100644
    }
  
    // Attach an inheritable isolation claim and locked DefaultDacl BEFORE
-@@ -382,6 +771,10 @@ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
+@@ -382,6 +766,10 @@ base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
        .primary_token = std::move(*primary),
        .process_sd = std::move(*process_sd),
        .thread_sd = std::move(*thread_sd),
@@ -537,7 +537,7 @@ index f228a8d..6062fa6 100644
    };
  }
  
-@@ -725,8 +1118,22 @@ HRESULT Elevator::RunIsolatedChrome(DWORD flags,
+@@ -725,8 +1113,22 @@ HRESULT Elevator::RunIsolatedChrome(DWORD flags,
      ::DestroyEnvironmentBlock(env);
    };
  
@@ -561,7 +561,7 @@ index f228a8d..6062fa6 100644
    if (!sanitized_env) {
      return kErrorCouldNotObtainUserEnvironment;
    }
-@@ -894,4 +1301,97 @@ std::string Elevator::PopFromStringFront(std::string& str) {
+@@ -894,4 +1296,94 @@ std::string Elevator::PopFromStringFront(std::string& str) {
    return value;
  }
  
@@ -586,13 +586,11 @@ index f228a8d..6062fa6 100644
 +  }
 +  absl::Cleanup close_winsta = [&winsta] { ::CloseWindowStation(winsta); };
 +
-+  // Windows 11 25H2 requires full WinSta0 rights (WINSTA_ALL_ACCESS |
-+  // STANDARD_RIGHTS_REQUIRED = 0x000F037F): omitting WINSTA_EXITWINDOWS
-+  // breaks SHELL32.dll DllMain (ERROR_DLL_INIT_FAILED = 1114), and omitting
-+  // the remaining rights causes chrome.dll to hit a breakpoint (0x80000003)
-+  // on full launch. Keep inherit-only R/W/X (not GENERIC_ALL) and narrowed
-+  // WinSta0\Default rights below.
-+  constexpr DWORD kWinStaRights = WINSTA_ALL_ACCESS | STANDARD_RIGHTS_REQUIRED;
++  // Windows 11 25H2 requires full WinSta0 specific rights (WINSTA_ALL_ACCESS)
++  // plus READ_CONTROL, while explicitly omitting WRITE_DAC, WRITE_OWNER, and
++  // DELETE (from STANDARD_RIGHTS_REQUIRED) so a compromised PearmiumBrowser
++  // cannot alter or take ownership of the interactive session's WinSta0 DACL.
++  constexpr DWORD kWinStaRights = WINSTA_ALL_ACCESS | READ_CONTROL;
 +  std::optional<base::win::SecurityDescriptor> winsta_sd =
 +      base::win::SecurityDescriptor::FromHandle(
 +          winsta, base::win::SecurityObjectType::kWindowStation,
