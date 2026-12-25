@@ -1306,7 +1306,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#endif  // CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
 --- /dev/null
 +++ b/chrome/browser/win/isolated_browser/tier2_broker.cc
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,151 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1330,6 +1330,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#include "base/strings/strcat.h"
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/utf_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
 +#include "base/task/thread_pool.h"
 +#include "base/threading/scoped_blocking_call.h"
 +#include "base/win/scoped_bstr.h"
@@ -1378,12 +1379,12 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +}
 +
 +base::FilePath GetDropboxDownloadsDir() {
-+  std::string value;
-+  if (!base::Environment::Create()->GetVar(kDownloadsEnv, &value) ||
-+      value.empty()) {
++  std::optional<std::string> value =
++      base::Environment::Create()->GetVar(kDownloadsEnv);
++  if (!value || value->empty()) {
 +    return base::FilePath();
 +  }
-+  base::FilePath path(base::UTF8ToWide(value));
++  base::FilePath path(base::UTF8ToWide(*value));
 +  return path.IsAbsolute() && !path.ReferencesParent() ? path
 +                                                       : base::FilePath();
 +}
