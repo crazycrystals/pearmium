@@ -270,6 +270,10 @@ function Pear-InstallUi([string]$uiToken) {
   $want = Pear-Get 'ui-token'
   if (-not $want -or $uiToken -ne $want) { return }
   Pear-Set 'ui-token' ''
+  Pear-RunInstallUi
+}
+
+function Pear-RunInstallUi {
   $s = Pear-ReadState
   $staged = [string](Pear-S $s 'staged')
   if ((Pear-S $s 'state') -ne 'update-ready' -or -not $staged) { return }
@@ -371,6 +375,8 @@ if ($Action -match '^pearmium-update:restart\?n=([0-9a-f]{32})/?$') {
   Pear-Restart $Matches[1]
 } elseif ($Action -match '^install-ui:([0-9a-f]{32})$') {
   Pear-InstallUi $Matches[1]
+} elseif ($Action -eq 'relaunch') {
+  Pear-RunInstallUi
 } elseif ($Action -eq 'check') {
   Pear-Check
 }

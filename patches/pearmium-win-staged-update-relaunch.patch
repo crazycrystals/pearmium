@@ -1,0 +1,182 @@
+Pearmium: "Relaunch to update" for a staged Windows update (Windows counterpart
+to pearmium-staged-update-relaunch-mac.patch).
+
+OURS. Reads C:\ProgramData\Pearmium\state.json (SYSTEM-owned, BU read-only):
+- In GetInstalledVersionSynchronous() (get_installed_version_win.cc), when
+  state == "update-ready" and `staged` is a valid four-part version newer than
+  the installed version, reports `staged` so Chromium's 3-dot menu chip and
+  chrome://settings/help "Relaunch" button light up naturally.
+- In RelaunchChromeBrowserImpl() (upgrade_util_win.cc), when running in the
+  unisolated stub process and a newer update is staged, launches
+  C:\Program Files\Pearmium\Updater\pear-notify.ps1 -Action relaunch to wait
+  for Pearmium to exit, trigger \Pearmium\Pearmium Updater, stream
+  updater.log, and reopen Pearmium with --restore-last-session.
+
+diff --git a/chrome/browser/upgrade_detector/get_installed_version_win.cc b/chrome/browser/upgrade_detector/get_installed_version_win.cc
+--- a/chrome/browser/upgrade_detector/get_installed_version_win.cc
++++ b/chrome/browser/upgrade_detector/get_installed_version_win.cc
+@@ -4,20 +4,59 @@
+ 
+ #include "chrome/browser/upgrade_detector/get_installed_version.h"
+ 
++#include <optional>
++#include <string>
+ #include <utility>
+ 
++#include "base/base_paths_win.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/json/json_reader.h"
+ #include "base/location.h"
++#include "base/path_service.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
++#include "base/version.h"
+ #include "chrome/installer/util/install_util.h"
+ 
+ namespace {
+ 
++std::optional<base::Version> GetPearmiumStagedUpdateVersion() {
++  base::FilePath program_data;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
++    return std::nullopt;
++  }
++  const base::FilePath state_path =
++      program_data.Append(L"Pearmium").Append(L"state.json");
++  std::string raw;
++  if (!base::ReadFileToStringWithMaxSize(state_path, &raw, 16384)) {
++    return std::nullopt;
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
++  if (!dict) {
++    return std::nullopt;
++  }
++  const std::string* state = dict->FindString("state");
++  const std::string* staged = dict->FindString("staged");
++  if (!state || *state != "update-ready" || !staged || staged->empty()) {
++    return std::nullopt;
++  }
++  base::Version version(*staged);
++  if (!version.IsValid() || version.components().size() != 4) {
++    return std::nullopt;
++  }
++  return version;
++}
++
+ InstalledAndCriticalVersion GetInstalledVersionSynchronous() {
+   base::Version installed_version =
+       InstallUtil::GetChromeVersion(!InstallUtil::IsPerUserInstall());
++  if (std::optional<base::Version> staged = GetPearmiumStagedUpdateVersion();
++      staged && (!installed_version.IsValid() || *staged > installed_version)) {
++    installed_version = std::move(*staged);
++  }
+   if (installed_version.IsValid()) {
+     base::Version critical_version = InstallUtil::GetCriticalUpdateVersion();
+     if (critical_version.IsValid()) {
+diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first_run/upgrade_util_win.cc
+--- a/chrome/browser/first_run/upgrade_util_win.cc
++++ b/chrome/browser/first_run/upgrade_util_win.cc
+@@ -18,12 +18,14 @@
+ #include <string>
+ 
+ #include "base/base_paths.h"
++#include "base/base_paths_win.h"
+ #include "base/check.h"
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
++#include "base/json/json_reader.h"
+ #include "base/logging.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/path_service.h"
+@@ -39,6 +41,8 @@
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/values.h"
++#include "base/version.h"
++#include "base/version_info/version_info.h"
+ #include "base/win/registry.h"
+ #include "base/win/scoped_bstr.h"
+ #include "base/win/scoped_variant.h"
+@@ -403,6 +407,56 @@
+   return false;
+ }
+ 
++bool RelaunchViaPearmiumUpdater(const base::FilePath& chrome_exe) {
++  base::FilePath program_data;
++  if (!base::PathService::Get(base::DIR_COMMON_APP_DATA, &program_data)) {
++    return false;
++  }
++  const base::FilePath state_path =
++      program_data.Append(L"Pearmium").Append(L"state.json");
++  std::string raw;
++  if (!base::ReadFileToStringWithMaxSize(state_path, &raw, 16384)) {
++    return false;
++  }
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
++  if (!dict) {
++    return false;
++  }
++  const std::string* state = dict->FindString("state");
++  const std::string* staged_str = dict->FindString("staged");
++  if (!state || *state != "update-ready" || !staged_str ||
++      staged_str->empty()) {
++    return false;
++  }
++  base::Version staged(*staged_str);
++  if (!staged.IsValid() || staged.components().size() != 4 ||
++      staged <= version_info::GetVersion()) {
++    return false;
++  }
++
++  const base::FilePath updater_dir =
++      chrome_exe.DirName().DirName().Append(L"Updater");
++  const base::FilePath notify_script = updater_dir.Append(L"pear-notify.ps1");
++  if (!base::PathExists(notify_script)) {
++    return false;
++  }
++  base::FilePath sys_dir;
++  if (!base::PathService::Get(base::DIR_SYSTEM, &sys_dir)) {
++    return false;
++  }
++  const base::FilePath powershell =
++      sys_dir.Append(L"WindowsPowerShell\\v1.0\\powershell.exe");
++  base::CommandLine cmd(powershell);
++  cmd.AppendArg("-NoProfile");
++  cmd.AppendArg("-ExecutionPolicy");
++  cmd.AppendArg("Bypass");
++  cmd.AppendArg("-File");
++  cmd.AppendArgPath(notify_script);
++  cmd.AppendArg("-Action");
++  cmd.AppendArg("relaunch");
++  base::LaunchOptions options;
++  // Keep cwd out of Application\ so pear-updater.ps1 can rename it.
++  options.current_directory = updater_dir;
++  options.grant_foreground_privilege = true;
++  options.force_breakaway_from_job_ = true;
++  return base::LaunchProcess(cmd, options).IsValid();
++}
++
+ }  // namespace
+ 
+ namespace upgrade_util {
+@@ -421,6 +475,14 @@
+   if (!base::PathService::Get(base::FILE_EXE, &chrome_exe)) {
+     NOTREACHED();
+   }
++
++  // Pearmium: when a newer update is verified and staged, hand the relaunch
++  // over to pear-notify.ps1 -Action relaunch so it installs while we are down
++  // and reopens Pearmium with --restore-last-session.
++  if (RelaunchViaPearmiumUpdater(chrome_exe)) {
++    return true;
++  }
+ 
+   // Explicitly make sure to relaunch chrome.exe rather than old_chrome.exe.
+   // This can happen when old_chrome.exe is launched by a user.
