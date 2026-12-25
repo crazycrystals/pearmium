@@ -787,8 +787,8 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +          out_paths.Append(base::WideToUTF8(staged.value()));
 +          break;
 +        }
-+        if (type == 1 || type == 3) {
-+          // Folder picks (e.g. the download location setting) cannot be
++        if (type == 1) {
++          // SELECT_FOLDER picks (e.g. the download location setting) cannot be
 +          // written by PearmiumBrowser; remember the folder for commits and
 +          // hand the browser its writable Dropbox folder instead.
 +          state.Set("commit_dir", base::WideToUTF8(user_path.value()));
@@ -801,15 +801,16 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +          continue;
 +        }
 +        const base::FilePath staged = item_dir.Append(user_path.BaseName());
++        const bool is_folder_read = (type == 2 || type == 3);
 +        const bool copied =
-+            type == 2 ? CopyTreeAsUser(user_path, staged, 0, &files_left,
-+                                       &budget)
-+                      : (--files_left >= 0 &&
-+                         CopyFileAsUser(user_path, staged, &budget));
++            is_folder_read
++                ? CopyTreeAsUser(user_path, staged, 0, &files_left, &budget)
++                : (--files_left >= 0 &&
++                   CopyFileAsUser(user_path, staged, &budget));
 +        if (copied) {
 +          out_paths.Append(base::WideToUTF8(staged.value()));
 +        }
-+        if (type == 2) {
++        if (is_folder_read) {
 +          break;
 +        }
 +      }
