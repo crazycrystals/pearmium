@@ -153,6 +153,12 @@ function Pear-SecureDataDir {
       Set-Acl -LiteralPath $child.FullName -AclObject $boxAcl
       continue
     }
+    if ($child.Name -eq 'BrokerState') {
+      $bsAcl = New-Object System.Security.AccessControl.DirectorySecurity
+      $bsAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+      Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
+      continue
+    }
     & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
     & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
@@ -303,6 +309,25 @@ function Pear-SyncElevationService([string]$version) {
   if (-not (Test-Path -LiteralPath $appidKey)) { New-Item -Path $appidKey -Force | Out-Null }
   Set-ItemProperty -LiteralPath $appidKey -Name 'LocalService' -Value $PEAR_ELEV_SVC
   Remove-ItemProperty -LiteralPath $appidKey -Name 'ServiceParameters' -ErrorAction SilentlyContinue
+  # Tier 2: PearmiumBrowser logs on with LOGON32_LOGON_BATCH (lacks S-1-5-4 IU),
+  # so DCOM DefaultLaunchPermission denies local activation with 0x80070005.
+  # Grant local Launch/Activation and Access only to BA, IU, SY, and the
+  # configured DedicatedIdentitySid.
+  $t2Enabled = Pear-RegValue 'DedicatedIdentityEnabled' '0'
+  $t2Sid = Pear-RegValue 'DedicatedIdentitySid' ''
+  if ("$t2Enabled" -eq '1' -and $t2Sid -match '^S-1-5-21-[0-9-]+$') {
+    $launchSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLCSWRP;;;BA)(A;;CCDCLCSWRP;;;IU)(A;;CCDCLCSWRP;;;SY)(A;;CCDCLCSWRP;;;$t2Sid)")
+    $launchBytes = New-Object byte[] $launchSd.BinaryLength
+    $launchSd.GetBinaryForm($launchBytes, 0)
+    Set-ItemProperty -LiteralPath $appidKey -Name 'LaunchPermission' -Value $launchBytes -Type Binary
+    $accessSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLC;;;BA)(A;;CCDCLC;;;IU)(A;;CCDCLC;;;SY)(A;;CCDCLC;;;$t2Sid)")
+    $accessBytes = New-Object byte[] $accessSd.BinaryLength
+    $accessSd.GetBinaryForm($accessBytes, 0)
+    Set-ItemProperty -LiteralPath $appidKey -Name 'AccessPermission' -Value $accessBytes -Type Binary
+  } else {
+    Remove-ItemProperty -LiteralPath $appidKey -Name 'LaunchPermission' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath $appidKey -Name 'AccessPermission' -ErrorAction SilentlyContinue
+  }
 
   foreach ($root in 'HKLM:\SOFTWARE\Classes\Interface', 'HKLM:\SOFTWARE\Classes\WOW6432Node\Interface') {
     $ifaceKey = Join-Path $root $PEAR_ELEV_IID

@@ -374,6 +374,19 @@ function Pear-EnableDedicatedIdentity {
   if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
   Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentityEnabled' -Value 1 -Type DWord
   Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentitySid' -Value $sidStr
+
+  # Grant DCOM local Launch/Activation and Access on ChromiumElevationService
+  # AppID for the dedicated batch-logon account (lacks S-1-5-4 INTERACTIVE).
+  $appidKey = "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID"
+  if (-not (Test-Path -LiteralPath $appidKey)) { New-Item -Path $appidKey -Force | Out-Null }
+  $launchSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLCSWRP;;;BA)(A;;CCDCLCSWRP;;;IU)(A;;CCDCLCSWRP;;;SY)(A;;CCDCLCSWRP;;;$sidStr)")
+  $launchBytes = New-Object byte[] $launchSd.BinaryLength
+  $launchSd.GetBinaryForm($launchBytes, 0)
+  Set-ItemProperty -LiteralPath $appidKey -Name 'LaunchPermission' -Value $launchBytes -Type Binary
+  $accessSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLC;;;BA)(A;;CCDCLC;;;IU)(A;;CCDCLC;;;SY)(A;;CCDCLC;;;$sidStr)")
+  $accessBytes = New-Object byte[] $accessSd.BinaryLength
+  $accessSd.GetBinaryForm($accessBytes, 0)
+  Set-ItemProperty -LiteralPath $appidKey -Name 'AccessPermission' -Value $accessBytes -Type Binary
 }
 
 function Pear-DisableDedicatedIdentity {
