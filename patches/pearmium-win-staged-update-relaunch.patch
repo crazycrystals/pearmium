@@ -15,7 +15,7 @@ OURS. Reads C:\ProgramData\Pearmium\state.json (SYSTEM-owned, BU read-only):
 diff --git a/chrome/browser/upgrade_detector/get_installed_version_win.cc b/chrome/browser/upgrade_detector/get_installed_version_win.cc
 --- a/chrome/browser/upgrade_detector/get_installed_version_win.cc
 +++ b/chrome/browser/upgrade_detector/get_installed_version_win.cc
-@@ -4,20 +4,59 @@
+@@ -4,20 +4,60 @@
  
  #include "chrome/browser/upgrade_detector/get_installed_version.h"
  
@@ -103,7 +103,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  #include "base/win/registry.h"
  #include "base/win/scoped_bstr.h"
  #include "base/win/scoped_variant.h"
-@@ -403,6 +407,56 @@
+@@ -403,6 +407,62 @@
    return false;
  }
  
@@ -166,7 +166,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  }  // namespace
  
  namespace upgrade_util {
-@@ -421,6 +475,14 @@
+@@ -421,6 +481,13 @@
    if (!base::PathService::Get(base::FILE_EXE, &chrome_exe)) {
      NOTREACHED();
    }
