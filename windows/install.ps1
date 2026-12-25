@@ -1016,6 +1016,17 @@ try {
   $upd = Join-Path $PEAR_UPD 'pear-updater.ps1'
   $ntf = Join-Path $PEAR_UPD 'pear-notify.ps1'
   $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
+  # Register pearmium-update: in HKLM (admin-only) so user malware cannot
+  # silently swap the notification activation handler via HKCU creation.
+  if (Test-Path -LiteralPath $launch) {
+    $protoKey = 'HKLM:\SOFTWARE\Classes\pearmium-update'
+    if (-not (Test-Path -LiteralPath "$protoKey\shell\open\command")) {
+      New-Item -Path "$protoKey\shell\open\command" -Force | Out-Null
+    }
+    Set-ItemProperty -LiteralPath $protoKey -Name '(default)' -Value 'URL:Pearmium Updater'
+    Set-ItemProperty -LiteralPath $protoKey -Name 'URL Protocol' -Value ''
+    Set-ItemProperty -LiteralPath "$protoKey\shell\open\command" -Name '(default)' -Value ('"{0}" "%1"' -f $launch)
+  }
   # No <Duration> under <Repetition>: repeat indefinitely.
   # Scheduled tasks use GUI-subsystem pear-launch.exe so background checks never flash a PowerShell console.
   $xu = Pear-TaskXml 'Keeps Pearmium up to date. Every update is verified against the Pearmium signing key before it is installed.' `

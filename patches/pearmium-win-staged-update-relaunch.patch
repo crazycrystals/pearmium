@@ -103,7 +103,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  #include "base/win/registry.h"
  #include "base/win/scoped_bstr.h"
  #include "base/win/scoped_variant.h"
-@@ -403,6 +407,62 @@
+@@ -403,6 +407,85 @@
    return false;
  }
  
@@ -137,8 +137,31 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
 +
 +  const base::FilePath updater_dir =
 +      chrome_exe.DirName().DirName().Append(L"Updater");
++  base::FilePath program_files;
++  if (!base::PathService::Get(base::DIR_PROGRAM_FILES, &program_files)) {
++    return false;
++  }
++  const base::FilePath expected_updater_dir =
++      program_files.Append(L"Pearmium").Append(L"Updater");
++  const base::FilePath abs_updater = base::MakeAbsoluteFilePath(updater_dir);
++  const base::FilePath abs_expected =
++      base::MakeAbsoluteFilePath(expected_updater_dir);
++  if (abs_updater.empty() || abs_expected.empty() ||
++      !base::FilePath::CompareEqualIgnoreCase(abs_updater.value(),
++                                              abs_expected.value())) {
++    return false;
++  }
++  const DWORD dir_attrs = ::GetFileAttributesW(updater_dir.value().c_str());
++  if (dir_attrs == INVALID_FILE_ATTRIBUTES ||
++      (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++      (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
++    return false;
++  }
 +  const base::FilePath notify_script = updater_dir.Append(L"pear-notify.ps1");
-+  if (!base::PathExists(notify_script)) {
++  const DWORD script_attrs = ::GetFileAttributesW(notify_script.value().c_str());
++  if (script_attrs == INVALID_FILE_ATTRIBUTES ||
++      (script_attrs & (FILE_ATTRIBUTE_REPARSE_POINT |
++                       FILE_ATTRIBUTE_DIRECTORY)) != 0) {
 +    return false;
 +  }
 +  base::FilePath sys_dir;

@@ -66,20 +66,19 @@ function Pear-Register {
   }
   if (Test-Path -LiteralPath $icon) { Set-ItemProperty -LiteralPath $k -Name IconUri -Value $icon }
 
-  # pearmium-update: is what a notification button activates. Any web page can
-  # open a protocol URL too, so the restart action demands a one-time nonce that
-  # only a notification we posted carries.
-  $c = 'HKCU:\Software\Classes\pearmium-update'
-  if (-not (Test-Path -LiteralPath "$c\shell\open\command")) { New-Item -Path "$c\shell\open\command" -Force | Out-Null }
-  Set-ItemProperty -LiteralPath $c -Name '(default)' -Value 'URL:Pearmium Updater'
-  Set-ItemProperty -LiteralPath $c -Name 'URL Protocol' -Value ''
-  $launch = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-launch.exe'
-  if (Test-Path -LiteralPath $launch) {
-    $cmd = '"{0}" "%1"' -f $launch
-    Set-ItemProperty -LiteralPath "$c\shell\open\command" -Name '(default)' -Value $cmd
-  } else {
-    Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'Pearmium\notifier.log') -Encoding ASCII `
-      -Value ('{0} WARN: pear-launch.exe missing; skipping pearmium-update protocol registration' -f (Get-Date -Format o)) -ErrorAction SilentlyContinue
+  # pearmium-update: is registered in HKLM by install.ps1 so standard-user
+  # malware cannot replace the machine protocol handler. Warn if an unexpected
+  # HKCU override shadows it.
+  $hkcuProto = 'HKCU:\Software\Classes\pearmium-update'
+  if (Test-Path -LiteralPath $hkcuProto) {
+    $launch = Join-Path $env:ProgramFiles 'Pearmium\Updater\pear-launch.exe'
+    $wantCmd = '"{0}" "%1"' -f $launch
+    $gotCmd = ''
+    try { $gotCmd = [string](Get-ItemProperty -LiteralPath "$hkcuProto\shell\open\command" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
+    if ($gotCmd -ne $wantCmd) {
+      Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'Pearmium\notifier.log') -Encoding ASCII `
+        -Value ('{0} WARN: unexpected HKCU pearmium-update override detected: {1}' -f (Get-Date -Format o), $gotCmd) -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -120,12 +119,14 @@ function Pear-Due([string]$marker, [string]$key, [int]$every) {
   # $every = 0 means once per key, ever.
   $m = Pear-Get $marker
   $parts = $m.Split("`t")
+  $now = Pear-Epoch
   if ($parts.Count -eq 2 -and $parts[0] -eq $key) {
     if ($every -eq 0) { return $false }
     $at = 0L
-    if ([int64]::TryParse($parts[1], [ref]$at) -and (Pear-Epoch) - $at -lt $every) { return $false }
+    # Clamp tampered future timestamps so HKCU poisoning cannot silence toasts.
+    if ([int64]::TryParse($parts[1], [ref]$at) -and $at -le $now -and ($now - $at) -lt $every) { return $false }
   }
-  Pear-Set $marker ("{0}`t{1}" -f $key, (Pear-Epoch))
+  Pear-Set $marker ("{0}`t{1}" -f $key, $now)
   return $true
 }
 

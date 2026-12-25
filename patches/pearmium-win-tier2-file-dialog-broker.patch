@@ -75,7 +75,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,8 +2079,1088 @@
+@@ -2063,9 +2079,1118 @@
    return S_OK;
  }
  
@@ -528,22 +528,36 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  if (!::GetFileInformationByHandle(dst.get(), &info) ||
 +      (info.dwFileAttributes &
 +       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
++      info.nNumberOfLinks != 1 ||
 +      !CopyHandleToHandle(src.get(), dst.get(), /*budget=*/nullptr)) {
 +    return false;
 +  }
-+  dst.Close();
 +  {
++    // Write Mark-of-the-Web while `dst` is still open exclusively (no write
++    // sharing) and without following reparse points.
 +    const base::FilePath ads_path(final_dest.value() + L":Zone.Identifier");
-+    HANDLE raw = ::CreateFileW(ads_path.value().c_str(), GENERIC_WRITE, 0,
-+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-+                               nullptr);
-+    if (raw != INVALID_HANDLE_VALUE) {
-+      base::win::ScopedHandle ads(raw);
-+      DWORD written = 0;
-+      ::WriteFile(ads.get(), motw.data(), static_cast<DWORD>(motw.size()),
-+                  &written, nullptr);
++    HANDLE raw = ::CreateFileW(
++        ads_path.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
++    if (raw == INVALID_HANDLE_VALUE) {
++      dst.Close();
++      ::DeleteFileW(final_dest.value().c_str());
++      return false;
++    }
++    base::win::ScopedHandle ads(raw);
++    DWORD written = 0;
++    const bool motw_ok =
++        ::WriteFile(ads.get(), motw.data(), static_cast<DWORD>(motw.size()),
++                    &written, nullptr) &&
++        written == motw.size();
++    if (!motw_ok) {
++      ads.Close();
++      dst.Close();
++      ::DeleteFileW(final_dest.value().c_str());
++      return false;
 +    }
 +  }
++  dst.Close();
 +  *out_final = final_dest;
 +  return true;
 +}
@@ -654,7 +668,23 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  return true;
 +}
 +
-+bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
++bool IsAllowedOpenExtension(const base::FilePath& path) {
++  const std::string ext = base::ToLowerASCII(base::WideToUTF8(path.Extension()));
++  static constexpr auto kSafeExtensions = std::to_array<std::string_view>({
++      // Images (excluding .svg which can carry script).
++      ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff",
++      ".avif",
++      // Video.
++      ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi",
++      // Audio.
++      ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac",
++      // Passive documents / plain text.
++      ".pdf", ".txt", ".csv", ".tsv", ".json", ".log", ".md",
++  });
++  return std::ranges::find(kSafeExtensions, ext) != kSafeExtensions.end();
++}
++
+ bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
 +  return parent.IsParent(path) && !path.ReferencesParent();
 +}
 +
@@ -725,10 +755,10 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  const std::wstring broker_private_sddl = base::StrCat(
 +      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;",
 +       caller_sid, L")"});
-+  if (!CreateAndSecureDirectory(broker_private_dir, broker_private_sddl) ||
-+      !RejectReparsePoint(caller_dropbox) || !RejectReparsePoint(broker_dir) ||
++  if (!RejectReparsePoint(caller_dropbox) || !RejectReparsePoint(broker_dir) ||
 +      !RejectReparsePoint(broker_private_dir) ||
-+      !RejectReparsePoint(downloads_dir) || !RejectReparsePoint(uploads_dir)) {
++      !RejectReparsePoint(downloads_dir) || !RejectReparsePoint(uploads_dir) ||
++      !CreateAndSecureDirectory(broker_private_dir, broker_private_sddl)) {
 +    return E_ACCESSDENIED;
 +  }
 +  std::optional<base::DictValue> request = ParseBrokerJson(raw_req);
@@ -912,9 +942,9 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      if (attrs == INVALID_FILE_ATTRIBUTES ||
 +          (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
 +              0 ||
-+          ::AssocIsDangerous(resolved.Extension().c_str())) {
-+        // Never launch directories, reparse points, or executable content on
-+        // behalf of the isolated browser; reveal in Explorer instead.
++          !IsAllowedOpenExtension(resolved)) {
++        // Never launch directories, reparse points, or non-allowlisted file
++        // types on behalf of the isolated browser; reveal in Explorer instead.
 +        helper_action = "show_in_folder";
 +      }
 +    }
@@ -1366,7 +1396,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
    base::ThreadPool::CreateCOMSTATaskRunner(
        {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})
-@@ -190,7 +1367,15 @@
+@@ -190,6 +1367,15 @@
    // May result in an interactive dialog.
    base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
                                                  base::BlockingType::MAY_BLOCK);
@@ -1384,7 +1414,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
        ui::win::OpenFileViaShell(path);
 --- /dev/null
 +++ b/chrome/browser/win/isolated_browser/tier2_broker.h
-@@ -0 +1,37 @@
+@@ -0,0 +1,37 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
