@@ -617,6 +617,58 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
 }
 
 # ------------------------------------------------------------------ main
+function Pear-EnsureDefenderCfa([string]$version) {
+  if ((Pear-RegValue 'DisableDefenderCfa' 0) -eq 1) { return }
+  if (-not (Get-Command -Name 'Get-MpPreference' -ErrorAction SilentlyContinue)) { return }
+  try {
+    $mp = Get-MpPreference -ErrorAction Stop
+    $folders = @()
+    if ($mp.ControlledFolderAccessProtectedFolders) {
+      $folders = @($mp.ControlledFolderAccessProtectedFolders)
+    }
+    $targetFolder = $PEAR_DATA.TrimEnd('\')
+    if (-not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
+      Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
+      Pear-Log "Defender CFA: protected $targetFolder"
+    }
+
+    $wantApps = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($cand in @(
+      (Join-Path $PEAR_APP 'chrome.exe'),
+      (Join-Path $PEAR_APP 'chrome_proxy.exe'),
+      (Join-Path $PEAR_UPD 'pear-launch.exe')
+    )) {
+      if (Test-Path -LiteralPath $cand) { $wantApps.Add($cand) }
+    }
+    if ($version) {
+      $verDir = Join-Path $PEAR_APP $version
+      foreach ($name in @('elevation_service.exe', 'chrome_pwa_launcher.exe', 'notification_helper.exe')) {
+        $cand = Join-Path $verDir $name
+        if (Test-Path -LiteralPath $cand) { $wantApps.Add($cand) }
+      }
+    }
+
+    $existing = @()
+    if ($mp.ControlledFolderAccessAllowedApplications) {
+      $existing = @($mp.ControlledFolderAccessAllowedApplications)
+    }
+    $appPrefix = $PEAR_APP.TrimEnd('\') + '\'
+    foreach ($entry in $existing) {
+      $e = [string]$entry
+      if ($e.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and -not ($wantApps | Where-Object { $_ -ieq $e })) {
+        try { Remove-MpPreference -ControlledFolderAccessAllowedApplications $e -ErrorAction Stop } catch { }
+      }
+    }
+    foreach ($w in $wantApps) {
+      if (-not ($existing | Where-Object { ([string]$_) -ieq $w })) {
+        Add-MpPreference -ControlledFolderAccessAllowedApplications $w -ErrorAction Stop
+      }
+    }
+  } catch {
+    Pear-Log "Defender CFA skipped: $(Pear-Explain $_)"
+  }
+}
+
 # Lock down ProgramData first, then use an exclusive lock file inside it
 # (avoids unprivileged Global\ mutex squatting DoS).
 Pear-SecureDataDir
@@ -643,6 +695,7 @@ try {
     Pear-SyncScheduledTasks
     Pear-EnsureBrowserRegistration
     Pear-EnsurePolicies
+    Pear-EnsureDefenderCfa $installed
   }
 
   $staged = $null
@@ -801,6 +854,7 @@ try {
   $state['state'] = 'installed'
   $state['failure'] = $null
   Pear-WriteState $state
+  Pear-EnsureDefenderCfa $want
   Pear-KickNotifier
   Pear-Log "INSTALLED $want (was $installed)"
   exit 0

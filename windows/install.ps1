@@ -901,6 +901,27 @@ if ($Uninstall) {
   Pear-RemoveElevationServiceAndCom
   Pear-UnregisterBrowser
   Pear-RemoveManagedPolicies
+  if (Get-Command -Name 'Get-MpPreference' -ErrorAction SilentlyContinue) {
+    try {
+      $mp = Get-MpPreference -ErrorAction Stop
+      $targetFolder = $PEAR_DATA.TrimEnd('\')
+      if ($mp.ControlledFolderAccessProtectedFolders) {
+        foreach ($f in @($mp.ControlledFolderAccessProtectedFolders)) {
+          if (([string]$f).TrimEnd('\') -ieq $targetFolder) {
+            try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+          }
+        }
+      }
+      if ($mp.ControlledFolderAccessAllowedApplications) {
+        $pearPrefix = $PEAR_INSTALL.TrimEnd('\') + '\'
+        foreach ($a in @($mp.ControlledFolderAccessAllowedApplications)) {
+          if (([string]$a).StartsWith($pearPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            try { Remove-MpPreference -ControlledFolderAccessAllowedApplications $a -ErrorAction Stop } catch { }
+          }
+        }
+      }
+    } catch { }
+  }
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
   Remove-Item -LiteralPath $PEAR_MANAGER_LNK -Force -ErrorAction SilentlyContinue
   foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
