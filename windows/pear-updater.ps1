@@ -626,20 +626,34 @@ function Pear-EnsureDefenderCfa([string]$version) {
     if ($mp.ControlledFolderAccessProtectedFolders) {
       $folders = @($mp.ControlledFolderAccessProtectedFolders)
     }
-    # Do not put $PEAR_DATA root in CFA: pear-updater.ps1 runs via powershell.exe
-    # (which must NOT be whitelisted globally in CFA) and writes state/log/stage there.
-    # Instead protect the sensitive browser-data subtrees directly.
+    # Defender CFA checks the calling image path (not the user SID), so protecting
+    # C:\ProgramData\Pearmium (or Profiles/Dropbox/BrokerState while pear-updater.ps1
+    # calls Set-Acl via powershell.exe) blocks even NT AUTHORITY\SYSTEM updates.
+    # Always keep Pearmium's own binaries in CFA AllowedApplications, and only add
+    # folder entries when HKLM EnableDefenderCfa=1 is explicitly opted into (or
+    # after the updater moves off powershell.exe).
+    $enableCfaFolders = ((Pear-RegValue 'EnableDefenderCfa' 0) -eq 1)
     $rootNorm = $PEAR_DATA.TrimEnd('\')
-    foreach ($f in $folders) {
-      if (([string]$f).TrimEnd('\') -ieq $rootNorm) {
-        try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+    $rootPrefix = $rootNorm + '\'
+    if (-not $enableCfaFolders) {
+      foreach ($f in $folders) {
+        $fn = ([string]$f).TrimEnd('\')
+        if ($fn -ieq $rootNorm -or $fn.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+        }
       }
-    }
-    foreach ($sub in @('Profiles', 'Dropbox', 'BrokerState')) {
-      $targetFolder = Join-Path $PEAR_DATA $sub
-      if ((Test-Path -LiteralPath $targetFolder) -and -not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
-        Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
-        Pear-Log "Defender CFA: protected $targetFolder"
+    } else {
+      foreach ($f in $folders) {
+        if (([string]$f).TrimEnd('\') -ieq $rootNorm) {
+          try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+        }
+      }
+      foreach ($sub in @('Profiles', 'Dropbox', 'BrokerState')) {
+        $targetFolder = Join-Path $PEAR_DATA $sub
+        if ((Test-Path -LiteralPath $targetFolder) -and -not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
+          Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
+          Pear-Log "Defender CFA: protected $targetFolder"
+        }
       }
     }
 
