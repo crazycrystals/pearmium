@@ -904,10 +904,12 @@ if ($Uninstall) {
   if (Get-Command -Name 'Get-MpPreference' -ErrorAction SilentlyContinue) {
     try {
       $mp = Get-MpPreference -ErrorAction Stop
-      $targetFolder = $PEAR_DATA.TrimEnd('\')
+      $rootNorm = $PEAR_DATA.TrimEnd('\')
+      $rootPrefix = $rootNorm + '\'
       if ($mp.ControlledFolderAccessProtectedFolders) {
         foreach ($f in @($mp.ControlledFolderAccessProtectedFolders)) {
-          if (([string]$f).TrimEnd('\') -ieq $targetFolder) {
+          $fn = ([string]$f).TrimEnd('\')
+          if ($fn -ieq $rootNorm -or $fn.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
           }
         }

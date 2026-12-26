@@ -626,10 +626,21 @@ function Pear-EnsureDefenderCfa([string]$version) {
     if ($mp.ControlledFolderAccessProtectedFolders) {
       $folders = @($mp.ControlledFolderAccessProtectedFolders)
     }
-    $targetFolder = $PEAR_DATA.TrimEnd('\')
-    if (-not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
-      Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
-      Pear-Log "Defender CFA: protected $targetFolder"
+    # Do not put $PEAR_DATA root in CFA: pear-updater.ps1 runs via powershell.exe
+    # (which must NOT be whitelisted globally in CFA) and writes state/log/stage there.
+    # Instead protect the sensitive browser-data subtrees directly.
+    $rootNorm = $PEAR_DATA.TrimEnd('\')
+    foreach ($f in $folders) {
+      if (([string]$f).TrimEnd('\') -ieq $rootNorm) {
+        try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+      }
+    }
+    foreach ($sub in @('Profiles', 'Dropbox', 'BrokerState')) {
+      $targetFolder = Join-Path $PEAR_DATA $sub
+      if ((Test-Path -LiteralPath $targetFolder) -and -not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
+        Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
+        Pear-Log "Defender CFA: protected $targetFolder"
+      }
     }
 
     $wantApps = New-Object 'System.Collections.Generic.List[string]'
