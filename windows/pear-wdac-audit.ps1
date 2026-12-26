@@ -88,7 +88,8 @@ if ($Apply) {
     $denyRule = New-CIPolicyRule -FilePathRule $PEAR_DROPBOX -Deny
 
     $extraXml = Join-Path $workDir 'extra.xml'
-    New-CIPolicy -FilePath $extraXml -Rules @($pubRule, $denyRule) -MultiplePolicyFormat -UserPEs | Out-Null
+    $rules = @($pubRule) + @($denyRule)
+    New-CIPolicy -FilePath $extraXml -Rules $rules -MultiplePolicyFormat -UserPEs | Out-Null
     Merge-CIPolicy -PolicyPaths @($xmlPath, $extraXml) -OutputFilePath $xmlPath | Out-Null
 
     # Assign a dedicated Base PolicyId so it stays isolated from Windows policies.
