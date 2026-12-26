@@ -85,9 +85,24 @@ def pe_has_signature(p):
         ["osslsigncode", "verify", "-in", p],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    if res.returncode != 0:
-        raise SystemExit("FATAL: existing Authenticode signature invalid on %s:\n%s" % (p, res.stdout))
-    return True
+    if res.returncode == 0:
+        return True
+    # Fedora's TLS CA bundle lacks Microsoft Root Certificate Authority 2010, so
+    # accept valid Microsoft PEs only when the signed message digest matches and
+    # the sole error is "unable to get local issuer certificate" for that root.
+    out = res.stdout
+    m_cur = re.search(r"Current message digest\s*:\s*([0-9A-Fa-f]+)", out)
+    m_calc = re.search(r"Calculated message digest\s*:\s*([0-9A-Fa-f]+)", out)
+    ms_chain_only = (
+        m_cur and m_calc and m_cur.group(1).upper() == m_calc.group(1).upper()
+        and "Subject: CN=Microsoft Corporation," in out
+        and "Issuer : CN=Microsoft Root Certificate Authority 2010," in out
+        and "unable to get local issuer certificate" in out
+        and "message digest mismatch" not in out.lower()
+    )
+    if ms_chain_only:
+        return True
+    raise SystemExit("FATAL: existing Authenticode signature invalid on %s:\n%s" % (p, out))
 
 
 def load_signer():
