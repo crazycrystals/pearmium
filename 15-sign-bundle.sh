@@ -97,6 +97,26 @@ for pear_e in app-entitlements.plist helper-renderer-entitlements.plist \
   [ -f "$PEAR_ENT/$pear_e" ] || pear_fail "missing $PEAR_ENT/$pear_e (run 07-package.sh's entitlement collection first)"
 done
 
+# Fail closed if dangerous Hardened Runtime weakenings ever appear in upstream plists.
+python3 - "$PEAR_ENT" <<'PYEOF' || pear_fail "forbidden entitlement found in source plists"
+import os, plistlib, sys
+src = sys.argv[1]
+forbidden = {
+    "com.apple.security.get-task-allow",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.disable-executable-page-protection",
+    "com.apple.security.cs.disable-library-validation",
+}
+for name in ("app-entitlements.plist", "helper-renderer-entitlements.plist", "helper-gpu-entitlements.plist"):
+    with open(os.path.join(src, name), "rb") as fh:
+        d = plistlib.load(fh)
+    bad = sorted(k for k in forbidden if d.get(k))
+    if bad:
+        print(f"ERROR: {name} enables forbidden entitlement(s): {', '.join(bad)}", file=sys.stderr)
+        sys.exit(1)
+PYEOF
+
 # Bundle-relative paths. Use the REAL version directory, not Versions/Current:
 # that is a symlink, and scoping wants the actual path.
 PEAR_HELPERS="Contents/Frameworks/$PEAR_BRAND Framework.framework/Versions/$PEAR_VERSION/Helpers"

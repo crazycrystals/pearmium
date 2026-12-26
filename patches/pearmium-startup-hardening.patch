@@ -82,7 +82,7 @@ diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
  #include "content/public/common/content_switches.h"
  #include "partition_alloc/buildflags.h"
  
-@@ -164,6 +165,11 @@
+@@ -164,6 +165,14 @@
  
    base::CommandLine* command_line(base::CommandLine::ForCurrentProcess());
  
@@ -90,6 +90,9 @@ diff --git a/chrome/app/chrome_main.cc b/chrome/app/chrome_main.cc
 +    return 1;
 +  }
 +  pearmium::SanitizeBrowserCommandLine(command_line);
++  if (!pearmium::ApplyMacRuntimeHardening(*command_line)) {
++    return 1;
++  }
 +
    // Capture the unpolluted command line snapshot in the browser process.
    // This must happen immediately after CommandLine::Init to ensure we capture
@@ -98,7 +101,7 @@ diff --git a/chrome/app/pearmium_startup_hardening.h b/chrome/app/pearmium_start
 new file mode 100644
 --- /dev/null
 +++ b/chrome/app/pearmium_startup_hardening.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,32 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -122,6 +125,12 @@ new file mode 100644
 +// unless an admin-writable override is enabled.
 +void SanitizeBrowserCommandLine(base::CommandLine* command_line);
 +
++// On macOS, applies anti-debug (`ptrace(PT_DENY_ATTACH)`) and checks code
++// signing status flags (`csops(CS_OPS_STATUS)`) on the browser process unless
++// a root-owned override file is present. Returns false only if enforcement is
++// enabled and integrity checks fail. No-op on other platforms.
++bool ApplyMacRuntimeHardening(const base::CommandLine& command_line);
++
 +}  // namespace pearmium
 +
 +#endif  // CHROME_APP_PEARMIUM_STARTUP_HARDENING_H_
@@ -129,7 +138,7 @@ diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_star
 new file mode 100644
 --- /dev/null
 +++ b/chrome/app/pearmium_startup_hardening.cc
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,389 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -165,6 +174,16 @@ new file mode 100644
 +#elif BUILDFLAG(IS_POSIX)
 +#include <sys/stat.h>
 +#include <unistd.h>
++#if BUILDFLAG(IS_MAC)
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/ptrace.h>
++#include <sys/types.h>
++
++extern "C" int csops(pid_t pid, unsigned int ops, void* useraddr,
++                     size_t usersize);
++#endif
 +#endif
 +
 +namespace pearmium {
@@ -446,6 +465,66 @@ new file mode 100644
 +  }
 +
 +  *command_line = std::move(filtered);
++}
++
++bool ApplyMacRuntimeHardening(const base::CommandLine& command_line) {
++#if BUILDFLAG(IS_MAC)
++  if (!command_line.GetSwitchValueASCII(switches::kProcessType).empty()) {
++    return true;
++  }
++  if (IsRootOwnedNoWriteFile(
++          "/Library/Application Support/Pearmium",
++          "/Library/Application Support/Pearmium/allow-debugging") ||
++      IsUnsafeFlagsOverrideEnabled()) {
++    return true;
++  }
++
++  // Block ptrace debugger attachment (Crashpad uses Mach exception ports).
++  if (::ptrace(PT_DENY_ATTACH, 0, nullptr, 0) != 0) {
++    LOG(WARNING) << "Pearmium: ptrace(PT_DENY_ATTACH) failed, errno=" << errno;
++  }
++
++  // Inspect XNU code-signing status flags via csops(CS_OPS_STATUS).
++  constexpr unsigned int kCsOpsStatus = 0;
++  constexpr uint32_t kCsValid = 0x00000001u;
++  constexpr uint32_t kCsRuntime = 0x00010000u;
++  constexpr uint32_t kCsDebugged = 0x10000000u;
++
++  const bool enforce = IsRootOwnedNoWriteFile(
++      "/Library/Application Support/Pearmium",
++      "/Library/Application Support/Pearmium/enforce-cs-valid");
++
++  uint32_t cs_flags = 0;
++  if (csops(::getpid(), kCsOpsStatus, &cs_flags, sizeof(cs_flags)) != 0) {
++    LOG(WARNING) << "Pearmium: csops(CS_OPS_STATUS) failed, errno=" << errno;
++    return !enforce;
++  }
++  if ((cs_flags & kCsValid) == 0) {
++    LOG(ERROR) << "Pearmium: code signature invalid (CS_VALID not set, flags=0x"
++               << std::hex << cs_flags << ")";
++    if (enforce) {
++      std::cerr << "Pearmium refuses to run with an invalid code signature."
++                << std::endl;
++      return false;
++    }
++  }
++  if ((cs_flags & kCsDebugged) != 0) {
++    LOG(ERROR) << "Pearmium: process is marked CS_DEBUGGED (flags=0x"
++               << std::hex << cs_flags << ")";
++    if (enforce) {
++      std::cerr << "Pearmium refuses to run while being debugged." << std::endl;
++      return false;
++    }
++  }
++  if ((cs_flags & kCsRuntime) == 0) {
++    LOG(WARNING) << "Pearmium: Hardened Runtime (CS_RUNTIME) is not enabled"
++                 << " (flags=0x" << std::hex << cs_flags << ")";
++  }
++  return true;
++#else
++  (void)command_line;
++  return true;
++#endif
 +}
 +
 +}  // namespace pearmium

@@ -396,6 +396,12 @@ func quit(_ appPath: String, timeout: TimeInterval) -> QuitResult {
 // not the startup setting. A browser-initiated relaunch passes its own
 // arguments instead (they carry --restart, which does the same job).
 func relaunch(_ appPath: String, arguments: [String] = ["--restore-last-session"]) {
+  // MAC-11: re-verify the bundle signature and pinned designated requirement
+  // immediately before launch (closes the TOCTOU window after swap/check).
+  guard let verifiedApp = sanitizedAppPath(appPath) else {
+    warn("refusing to relaunch '\(appPath)': bundle failed pre-launch signature verification")
+    return
+  }
   let config = NSWorkspace.OpenConfiguration()
   config.arguments = arguments
   config.activates = true
@@ -403,20 +409,20 @@ func relaunch(_ appPath: String, arguments: [String] = ["--restore-last-session"
   let shown = arguments.isEmpty ? "no arguments" : arguments.joined(separator: " ")
   let done = DispatchSemaphore(value: 0)
   var failure: String?
-  NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config) { app, error in
+  NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: verifiedApp), configuration: config) { app, error in
     if let error = error {
       failure = error.localizedDescription
     } else {
-      say("reopened \(appPath) (pid \(app?.processIdentifier ?? -1)) with \(shown)")
+      say("reopened \(verifiedApp) (pid \(app?.processIdentifier ?? -1)) with \(shown)")
     }
     done.signal()
   }
   if done.wait(timeout: .now() + 60) == .timedOut { failure = "timed out" }
   if let failure = failure {
-    warn("could not reopen \(appPath) through LaunchServices (\(failure)) - trying open(1)")
+    warn("could not reopen \(verifiedApp) through LaunchServices (\(failure)) - trying open(1)")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    p.arguments = ["-a", appPath] + (arguments.isEmpty ? [] : ["--args"] + arguments)
+    p.arguments = ["-a", verifiedApp] + (arguments.isEmpty ? [] : ["--args"] + arguments)
     try? p.run()
     p.waitUntilExit()
   }

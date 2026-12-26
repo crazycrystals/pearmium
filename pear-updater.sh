@@ -819,6 +819,33 @@ if [ "$PEAR_JIT_OK" -le 0 ]; then
 fi
 pear_say "all $PEAR_JIT_OK renderer/GPU helpers carry allow-jit"
 
+# Verify no forbidden Hardened Runtime weakenings are present on app or helpers.
+PEAR_BAD_ENT=""
+for pear_check_app in "$PEAR_STAGE/$PEAR_APP_NAME" \
+    $(find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null); do
+  [ -d "$pear_check_app" ] || continue
+  pear_check_xml=$(/usr/bin/codesign -d --entitlements - --xml "$pear_check_app" 2>/dev/null || true)
+  for pear_forbid in \
+      com.apple.security.get-task-allow \
+      com.apple.security.cs.allow-dyld-environment-variables \
+      com.apple.security.cs.allow-unsigned-executable-memory \
+      com.apple.security.cs.disable-executable-page-protection; do
+    if printf '%s' "$pear_check_xml" | grep -qF "$pear_forbid"; then
+      PEAR_BAD_ENT="$PEAR_BAD_ENT$(basename "$pear_check_app"):$pear_forbid; "
+    fi
+  done
+done
+if [ -n "$PEAR_BAD_ENT" ]; then
+  pear_warn "bundle contains forbidden Hardened Runtime entitlements: $PEAR_BAD_ENT"
+  pear_warn "refusing to install"
+  exit 1
+fi
+if /usr/bin/codesign -dv "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 | grep -q 'flags=.*runtime'; then
+  pear_say "Hardened Runtime is active on $PEAR_APP_NAME"
+else
+  pear_warn "Hardened Runtime flag is not set on $PEAR_APP_NAME"
+fi
+
 # Verify CrProductDirName (editing Info.plist after signing would invalidate signature).
 PEAR_GOT_PROFILE=$(/usr/bin/defaults read \
   "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Info" CrProductDirName 2>/dev/null || echo "")
@@ -872,6 +899,25 @@ fi
 
 # Strip quarantine/provenance xattrs so Gatekeeper does not block launch after swap.
 xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null
+
+# MAC-11: re-verify the installed bundle immediately before launching it.
+if ! /usr/bin/codesign --verify --deep --strict -R "$PEAR_CSREQ" "$PEAR_INSTALLED_APP" 2>&1 \
+      | sed 's/^/    /'; then
+  pear_warn "PRE-LAUNCH SIGNATURE CHECK FAILED on $PEAR_INSTALLED_APP - refusing to launch"
+  if [ -d "$PEAR_INSTALLED_APP.pear-old" ]; then
+    rm -rf "$PEAR_INSTALLED_APP"
+    mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"
+    pear_warn "ROLLED BACK to the previous build"
+    pear_notify rollback "Pearmium update failed" \
+      "$PEAR_VERSION failed signature verification before launch and was rolled back."
+  else
+    pear_notify rollback "Pearmium $PEAR_VERSION blocked" \
+      "It failed signature verification before launch. See the updater log."
+  fi
+  PEAR_QUIET_FAIL=1
+  rm -f "$PEAR_STAGE/$PEAR_FILE"
+  exit 1
+fi
 
 # Verify the new binary actually starts before clearing rollback/update-ready.
 PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1)
