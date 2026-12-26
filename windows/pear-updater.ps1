@@ -22,9 +22,12 @@ $PEAR_APP = Join-Path $PEAR_INSTALL 'Application'
 $PEAR_OLD = Join-Path $PEAR_INSTALL 'Application.pear-old'
 $PEAR_UPD = Join-Path $PEAR_INSTALL 'Updater'
 $PEAR_DATA = Join-Path $env:ProgramData 'Pearmium'
-$PEAR_STAGE = Join-Path $PEAR_DATA 'stage'
+$PEAR_SYS_WORK = Join-Path $env:SystemRoot 'Temp\Pearmium'
+$PEAR_STAGE = Join-Path $PEAR_SYS_WORK 'stage'
 $PEAR_STATE = Join-Path $PEAR_DATA 'state.json'
 $PEAR_LOG = Join-Path $PEAR_DATA 'updater.log'
+$PEAR_LAUNCH = Join-Path $PEAR_UPD 'pear-launch.exe'
+$script:PearDataHelperOk = $null
 $PEAR_REG = 'HKLM:\SOFTWARE\Pearmium'
 $PEAR_ELEV_SVC = 'ChromiumElevationService'
 $PEAR_ELEV_DISP = 'Chromium Elevation Service'
@@ -34,13 +37,44 @@ $PEAR_CHECK_SECS = 3300      # hourly, with slack for a 15-minute task
 $PEAR_STALE_DAYS = 10        # days without a pipeline run before reporting stale
 
 # ------------------------------------------------------------------ helpers
+function Pear-InvokeLaunch([string]$subcmd, [string]$stdinText) {
+  if (-not (Test-Path -LiteralPath $PEAR_LAUNCH)) { return 127 }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $PEAR_LAUNCH
+  $psi.Arguments = $subcmd
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = ($null -ne $stdinText)
+  $p = [System.Diagnostics.Process]::Start($psi)
+  if ($null -ne $stdinText) {
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($stdinText)
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $p.StandardInput.BaseStream.Flush()
+    $p.StandardInput.Close()
+  }
+  $p.WaitForExit()
+  return $p.ExitCode
+}
+
+function Pear-HasDataHelper {
+  if ($null -eq $script:PearDataHelperOk) {
+    $rc = Pear-InvokeLaunch 'data-probe' $null
+    $script:PearDataHelperOk = ($rc -eq 0)
+  }
+  return [bool]$script:PearDataHelperOk
+}
+
 function Pear-Log([string]$msg) {
   $line = '{0} [{1}] {2}' -f [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $Trigger, $msg
   try {
-    if ((Test-Path -LiteralPath $PEAR_LOG) -and (Get-Item -LiteralPath $PEAR_LOG).Length -gt 1MB) {
-      Move-Item -LiteralPath $PEAR_LOG -Destination ($PEAR_LOG + '.1') -Force
+    if (Pear-HasDataHelper) {
+      [void](Pear-InvokeLaunch 'data-log' ($line + "`r`n"))
+    } else {
+      if ((Test-Path -LiteralPath $PEAR_LOG) -and (Get-Item -LiteralPath $PEAR_LOG).Length -gt 1MB) {
+        Move-Item -LiteralPath $PEAR_LOG -Destination ($PEAR_LOG + '.1') -Force
+      }
+      Add-Content -LiteralPath $PEAR_LOG -Value $line -Encoding ASCII
     }
-    Add-Content -LiteralPath $PEAR_LOG -Value $line -Encoding ASCII
   } catch { }
   Write-Host $line
 }
@@ -71,8 +105,14 @@ function Pear-ReadState {
 
 function Pear-WriteState([hashtable]$s) {
   $s['updated_at'] = Pear-Now
+  $json = ($s | ConvertTo-Json -Depth 5) + "`r`n"
+  if (Pear-HasDataHelper) {
+    $rc = Pear-InvokeLaunch 'data-write-state' $json
+    if ($rc -ne 0) { throw "pear-launch data-write-state failed (exit $rc)" }
+    return
+  }
   $tmp = $PEAR_STATE + '.tmp'
-  ($s | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $tmp -Encoding ASCII
+  Set-Content -LiteralPath $tmp -Value $json -Encoding ASCII
   Move-Item -LiteralPath $tmp -Destination $PEAR_STATE -Force
 }
 
@@ -113,10 +153,19 @@ function Pear-AssertNoReparsePoint([string]$path) {
 }
 
 function Pear-SecureDataDir {
-  # ProgramData lets ordinary users CREATE folders by default. Replace the
-  # entire DACL and Owner via SDDL (icacls /inheritance:r /grant:r leaves
-  # pre-existing explicit ACEs and non-admin Ownership intact) and reject
-  # reparse points anywhere under $PEAR_DATA before resetting descendants.
+  # ProgramData lets ordinary users CREATE folders by default. Use the signed
+  # native pear-launch.exe helper (whitelisted in Defender CFA) when available
+  # so C:\ProgramData\Pearmium can stay CFA-protected without whitelisting
+  # powershell.exe. Keep staging and lock files under %SystemRoot%\Temp\Pearmium.
+  if (-not (Test-Path -LiteralPath $PEAR_SYS_WORK)) { New-Item -ItemType Directory -Path $PEAR_SYS_WORK -Force | Out-Null }
+  if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE -Force | Out-Null }
+  Pear-AssertNoReparsePoint $PEAR_SYS_WORK
+  Pear-AssertNoReparsePoint $PEAR_STAGE
+  if (Pear-HasDataHelper) {
+    $rc = Pear-InvokeLaunch 'data-secure' $null
+    if ($rc -ne 0) { throw "pear-launch data-secure failed (exit $rc)" }
+    return
+  }
   $sddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
   if (-not (Test-Path -LiteralPath $PEAR_DATA)) {
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
@@ -626,33 +675,26 @@ function Pear-EnsureDefenderCfa([string]$version) {
     if ($mp.ControlledFolderAccessProtectedFolders) {
       $folders = @($mp.ControlledFolderAccessProtectedFolders)
     }
-    # Defender CFA checks the calling image path (not the user SID), so protecting
-    # C:\ProgramData\Pearmium (or Profiles/Dropbox/BrokerState while pear-updater.ps1
-    # calls Set-Acl via powershell.exe) blocks even NT AUTHORITY\SYSTEM updates.
-    # Always keep Pearmium's own binaries in CFA AllowedApplications, and only add
-    # folder entries when HKLM EnableDefenderCfa=1 is explicitly opted into (or
-    # after the updater moves off powershell.exe).
-    $enableCfaFolders = ((Pear-RegValue 'EnableDefenderCfa' 0) -eq 1)
+    # Protect C:\ProgramData\Pearmium directly by default once pear-launch.exe
+    # supports native data-* helpers (so powershell.exe is never whitelisted in CFA).
     $rootNorm = $PEAR_DATA.TrimEnd('\')
     $rootPrefix = $rootNorm + '\'
-    if (-not $enableCfaFolders) {
+    if (Pear-HasDataHelper) {
+      foreach ($f in $folders) {
+        $fn = ([string]$f).TrimEnd('\')
+        if ($fn.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
+        }
+      }
+      if (-not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $rootNorm })) {
+        Add-MpPreference -ControlledFolderAccessProtectedFolders $rootNorm -ErrorAction Stop
+        Pear-Log "Defender CFA: protected $rootNorm"
+      }
+    } else {
       foreach ($f in $folders) {
         $fn = ([string]$f).TrimEnd('\')
         if ($fn -ieq $rootNorm -or $fn.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
           try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
-        }
-      }
-    } else {
-      foreach ($f in $folders) {
-        if (([string]$f).TrimEnd('\') -ieq $rootNorm) {
-          try { Remove-MpPreference -ControlledFolderAccessProtectedFolders $f -ErrorAction Stop } catch { }
-        }
-      }
-      foreach ($sub in @('Profiles', 'Dropbox', 'BrokerState')) {
-        $targetFolder = Join-Path $PEAR_DATA $sub
-        if ((Test-Path -LiteralPath $targetFolder) -and -not ($folders | Where-Object { ([string]$_).TrimEnd('\') -ieq $targetFolder })) {
-          Add-MpPreference -ControlledFolderAccessProtectedFolders $targetFolder -ErrorAction Stop
-          Pear-Log "Defender CFA: protected $targetFolder"
         }
       }
     }
@@ -697,7 +739,7 @@ function Pear-EnsureDefenderCfa([string]$version) {
 # Lock down ProgramData first, then use an exclusive lock file inside it
 # (avoids unprivileged Global\ mutex squatting DoS).
 Pear-SecureDataDir
-$lockPath = Join-Path $PEAR_DATA 'updater.lock'
+$lockPath = Join-Path $PEAR_SYS_WORK 'updater.lock'
 $lockFile = $null
 try {
   $lockFile = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -879,6 +921,7 @@ try {
   $state['state'] = 'installed'
   $state['failure'] = $null
   Pear-WriteState $state
+  $script:PearDataHelperOk = $null
   Pear-EnsureDefenderCfa $want
   Pear-KickNotifier
   Pear-Log "INSTALLED $want (was $installed)"

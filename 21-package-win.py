@@ -206,7 +206,7 @@ def build_launch_exe(work, out_exe, cpu):
     run(os.path.join(bin_dir, "clang-cl"), target, "/winsysroot", sysroot,
         "/O2", "/MT", "/W3", "/WX", "/c", src, "/Fo" + obj)
     run(os.path.join(bin_dir, "lld-link"), "/winsysroot:" + sysroot, machine,
-        "/subsystem:windows", "/out:" + out_exe, obj, "shell32.lib")
+        "/subsystem:windows", "/out:" + out_exe, obj, "shell32.lib", "advapi32.lib")
 
 
 def authenticode(path, key_path, crt_path):

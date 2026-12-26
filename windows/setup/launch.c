@@ -5,6 +5,8 @@
 // pearmium-update: protocol handler. Only permits invoking the hardcoded
 // scripts alongside this binary inside Program Files\Pearmium\Updater.
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wchar.h>
@@ -49,6 +51,286 @@ static int is_trusted_updater_dir(const wchar_t* dir) {
   return 1;
 }
 
+static int is_caller_admin_or_system(void) {
+  HANDLE tok = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+    return 0;
+  DWORD needed = 0;
+  GetTokenInformation(tok, TokenUser, NULL, 0, &needed);
+  int ok = 0;
+  if (needed > 0 && needed <= 1024) {
+    BYTE buf[1024];
+    if (GetTokenInformation(tok, TokenUser, buf, needed, &needed)) {
+      PSID user_sid = ((TOKEN_USER*)buf)->User.Sid;
+      if (IsWellKnownSid(user_sid, WinLocalSystemSid))
+        ok = 1;
+    }
+  }
+  if (!ok) {
+    BYTE admin_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size = sizeof(admin_sid);
+    if (CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid,
+                           &sid_size)) {
+      BOOL member = FALSE;
+      if (CheckTokenMembership(NULL, admin_sid, &member) && member)
+        ok = 1;
+    }
+  }
+  CloseHandle(tok);
+  return ok;
+}
+
+static int get_pear_data_dir(wchar_t* out, DWORD out_cap) {
+  wchar_t pd[MAX_PATH];
+  if (FAILED(SHGetFolderPathW(NULL, CSIDL_COMMON_APPDATA, NULL,
+                              SHGFP_TYPE_CURRENT, pd))) {
+    return 0;
+  }
+  return swprintf_s(out, out_cap, L"%ls\\Pearmium", pd) > 0;
+}
+
+static int assert_no_reparse_point(const wchar_t* path) {
+  DWORD attrs = GetFileAttributesW(path);
+  if (attrs == INVALID_FILE_ATTRIBUTES)
+    return 0;
+  return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+static int is_admin_owned_path(const wchar_t* path) {
+  PSID owner = NULL;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                            &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS ||
+      !sd) {
+    return 0;
+  }
+  int ok = owner && (IsWellKnownSid(owner, WinLocalSystemSid) ||
+                     IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+  LocalFree(sd);
+  return ok;
+}
+
+static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
+  if (!assert_no_reparse_point(path))
+    return 0;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl, SDDL_REVISION_1, &sd, NULL)) {
+    return 0;
+  }
+  BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+  PACL dacl = NULL;
+  PSID owner = NULL;
+  BOOL owner_defaulted = FALSE;
+  int ok = 0;
+  if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) &&
+      dacl_present &&
+      GetSecurityDescriptorOwner(sd, &owner, &owner_defaulted) && owner) {
+    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION |
+                                DACL_SECURITY_INFORMATION |
+                                PROTECTED_DACL_SECURITY_INFORMATION;
+    if (SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, info, owner, NULL,
+                              dacl, NULL) == ERROR_SUCCESS) {
+      ok = 1;
+    }
+  }
+  LocalFree(sd);
+  return ok;
+}
+
+static int read_stdin_all(BYTE** out_buf, DWORD* out_len) {
+  HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+  if (h_in == INVALID_HANDLE_VALUE || !h_in)
+    return 0;
+  const DWORD max_len = 16 * 1024 * 1024;
+  DWORD cap = 4096, len = 0;
+  BYTE* buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, cap);
+  if (!buf)
+    return 0;
+  for (;;) {
+    if (len == cap) {
+      if (cap >= max_len) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return 0;
+      }
+      DWORD new_cap = cap * 2;
+      if (new_cap > max_len)
+        new_cap = max_len;
+      BYTE* nb = (BYTE*)HeapReAlloc(GetProcessHeap(), 0, buf, new_cap);
+      if (!nb) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return 0;
+      }
+      buf = nb;
+      cap = new_cap;
+    }
+    DWORD got = 0;
+    if (!ReadFile(h_in, buf + len, cap - len, &got, NULL)) {
+      DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE)
+        break;
+      HeapFree(GetProcessHeap(), 0, buf);
+      return 0;
+    }
+    if (got == 0)
+      break;
+    len += got;
+  }
+  *out_buf = buf;
+  *out_len = len;
+  return 1;
+}
+
+static int cmd_data_secure(void) {
+  if (!is_caller_admin_or_system())
+    return 5;
+  wchar_t data_dir[MAX_PATH];
+  if (!get_pear_data_dir(data_dir, MAX_PATH))
+    return 1;
+  const wchar_t* data_sddl =
+      L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+  DWORD attrs = GetFileAttributesW(data_dir);
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa)};
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            data_sddl, SDDL_REVISION_1, &sd, NULL)) {
+      return 1;
+    }
+    sa.lpSecurityDescriptor = sd;
+    BOOL created = CreateDirectoryW(data_dir, &sa);
+    LocalFree(sd);
+    if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
+      return 1;
+  }
+  if (!apply_sddl_to_dir(data_dir, data_sddl))
+    return 1;
+
+  // Read optional Tier 2 DedicatedIdentitySid from HKLM\SOFTWARE\Pearmium.
+  wchar_t t2_sid[128] = {0};
+  DWORD t2_bytes = sizeof(t2_sid);
+  HKEY hkey = NULL;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium", 0,
+                    KEY_READ | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS) {
+    DWORD type = 0;
+    if (RegQueryValueExW(hkey, L"DedicatedIdentitySid", NULL, &type,
+                         (LPBYTE)t2_sid, &t2_bytes) != ERROR_SUCCESS ||
+        type != REG_SZ || wcsncmp(t2_sid, L"S-1-5-21-", 9) != 0) {
+      t2_sid[0] = L'\0';
+    }
+    RegCloseKey(hkey);
+  }
+
+  const wchar_t* subs[3] = {L"Profiles", L"Dropbox", L"BrokerState"};
+  for (int i = 0; i < 3; ++i) {
+    wchar_t sub[MAX_PATH];
+    if (swprintf_s(sub, MAX_PATH, L"%ls\\%ls", data_dir, subs[i]) <= 0)
+      return 1;
+    if (GetFileAttributesW(sub) == INVALID_FILE_ATTRIBUTES)
+      continue;
+    if (!assert_no_reparse_point(sub) || !is_admin_owned_path(sub))
+      return 6;
+    wchar_t sddl_buf[256];
+    const wchar_t* sddl = NULL;
+    if (i == 0) {
+      if (t2_sid[0] != L'\0') {
+        swprintf_s(sddl_buf, 256,
+                   L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;%ls)",
+                   t2_sid);
+        sddl = sddl_buf;
+      } else {
+        sddl = L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+      }
+    } else if (i == 1) {
+      sddl =
+          L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)";
+    } else {
+      sddl = L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    }
+    if (!apply_sddl_to_dir(sub, sddl))
+      return 1;
+  }
+  return 0;
+}
+
+static int cmd_data_log(void) {
+  if (!is_caller_admin_or_system())
+    return 5;
+  BYTE* buf = NULL;
+  DWORD len = 0;
+  if (!read_stdin_all(&buf, &len))
+    return 1;
+  wchar_t data_dir[MAX_PATH], log_path[MAX_PATH], rot_path[MAX_PATH];
+  if (!get_pear_data_dir(data_dir, MAX_PATH) ||
+      swprintf_s(log_path, MAX_PATH, L"%ls\\updater.log", data_dir) <= 0 ||
+      swprintf_s(rot_path, MAX_PATH, L"%ls\\updater.log.1", data_dir) <= 0) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
+  }
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &fad)) {
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      HeapFree(GetProcessHeap(), 0, buf);
+      return 6;
+    }
+    if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 1048576) {
+      MoveFileExW(log_path, rot_path, MOVEFILE_REPLACE_EXISTING);
+    }
+  }
+  HANDLE h = CreateFileW(log_path, FILE_APPEND_DATA,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
+  }
+  DWORD written = 0;
+  int ok = (len == 0) || WriteFile(h, buf, len, &written, NULL);
+  CloseHandle(h);
+  HeapFree(GetProcessHeap(), 0, buf);
+  return ok ? 0 : 1;
+}
+
+static int cmd_data_write_state(void) {
+  if (!is_caller_admin_or_system())
+    return 5;
+  BYTE* buf = NULL;
+  DWORD len = 0;
+  if (!read_stdin_all(&buf, &len) || len == 0) {
+    if (buf)
+      HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
+  }
+  wchar_t data_dir[MAX_PATH], tmp_path[MAX_PATH], dst_path[MAX_PATH];
+  if (!get_pear_data_dir(data_dir, MAX_PATH) ||
+      swprintf_s(tmp_path, MAX_PATH, L"%ls\\state.json.tmp", data_dir) <= 0 ||
+      swprintf_s(dst_path, MAX_PATH, L"%ls\\state.json", data_dir) <= 0) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
+  }
+  HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
+  }
+  DWORD written = 0;
+  BOOL ok = WriteFile(h, buf, len, &written, NULL) && written == len;
+  FlushFileBuffers(h);
+  CloseHandle(h);
+  HeapFree(GetProcessHeap(), 0, buf);
+  if (!ok) {
+    DeleteFileW(tmp_path);
+    return 1;
+  }
+  return MoveFileExW(tmp_path, dst_path,
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+             ? 0
+             : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance,
                     HINSTANCE hPrevInstance,
                     PWSTR pCmdLine,
@@ -83,6 +365,25 @@ int WINAPI wWinMain(HINSTANCE hInstance,
   if (!is_trusted_updater_dir(self_dir)) {
     LocalFree(argv);
     return 5;
+  }
+
+  // Native ProgramData\Pearmium helpers so Defender CFA can protect
+  // C:\ProgramData\Pearmium without whitelisting powershell.exe.
+  if (wcscmp(argv[1], L"data-probe") == 0) {
+    LocalFree(argv);
+    return 0;
+  }
+  if (wcscmp(argv[1], L"data-secure") == 0) {
+    LocalFree(argv);
+    return cmd_data_secure();
+  }
+  if (wcscmp(argv[1], L"data-log") == 0) {
+    LocalFree(argv);
+    return cmd_data_log();
+  }
+  if (wcscmp(argv[1], L"data-write-state") == 0) {
+    LocalFree(argv);
+    return cmd_data_write_state();
   }
 
   wchar_t ps[MAX_PATH];
