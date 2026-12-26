@@ -232,6 +232,9 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-pwa-and-taskbar.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-multiuser-isolation.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier2-file-dialog-broker.patch"
 apply_pear_patch "$PEAR_PATCHES/pearmium-win-staged-update-relaunch.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier3-memory-hygiene.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier3-tpm-pcr-binding.patch"
+apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier3-cookie-zeroize-and-watchdog.patch"
 
 # chrome://pearmium-faq page.
 apply_pear_patch "$PEAR_PATCHES/pearmium-faq-page.patch"

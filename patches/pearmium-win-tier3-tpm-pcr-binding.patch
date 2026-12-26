@@ -1,0 +1,382 @@
+diff --git a/chrome/elevation_service/BUILD.gn b/chrome/elevation_service/BUILD.gn
+--- a/chrome/elevation_service/BUILD.gn
++++ b/chrome/elevation_service/BUILD.gn
+@@ -83,6 +83,8 @@
+   libs = [
+     "advapi32.lib",
++    "bcrypt.lib",
+     "crypt32.lib",
++    "ncrypt.lib",
+     "ole32.lib",
+     "rpcrt4.lib",
+     "shell32.lib",
+diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -5,7 +5,9 @@
+ #include "chrome/elevation_service/elevator.h"
+ 
+ #include <aclapi.h>
++#include <bcrypt.h>
+ #include <dpapi.h>
++#include <ncrypt.h>
+ #include <ntsecapi.h>
+ #include <oleauto.h>
+ #include <propsys.h>
+@@ -1859,6 +1861,309 @@
+   bool wer_excluded_ = false;
+ };
+ 
++constexpr char kTpmPcrMagic[8] = {'P', 'M', 'T', 'P', 'M', '0', '1', '\0'};
++constexpr wchar_t kTpmPcrKeyName[] = L"PearmiumAppBoundPcrKey_v1";
++constexpr DWORD kDefaultTpmPcrMask = 0x80;  // PCR 7 (Secure Boot state).
++constexpr DWORD kAesGcmNonceSize = 12;
++constexpr DWORD kAesGcmTagSize = 16;
++constexpr DWORD kAes256KeySize = 32;
++
++DWORD ReadConfiguredTpmPcrMask() {
++  base::win::RegKey key;
++  DWORD mask = 0;
++  if (key.Open(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium",
++               KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      key.ReadValueDW(L"TpmPcrMask", &mask) == ERROR_SUCCESS && mask != 0) {
++    return mask;
++  }
++  return kDefaultTpmPcrMask;
++}
++
++bool IsTpmPcrBindingEnabled() {
++  base::win::RegKey key;
++  DWORD enabled = 1;
++  if (key.Open(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium",
++               KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      key.ReadValueDW(L"TpmPcrBindingEnabled", &enabled) == ERROR_SUCCESS) {
++    return enabled != 0;
++  }
++  return true;
++}
++
++bool HasTpmPcrMagic(const BYTE* data, size_t len) {
++  return len >= sizeof(kTpmPcrMagic) &&
++         memcmp(data, kTpmPcrMagic, sizeof(kTpmPcrMagic)) == 0;
++}
++
++bool OpenOrCreateTpmPcrKey(NCRYPT_PROV_HANDLE* out_prov,
++                           NCRYPT_KEY_HANDLE* out_key,
++                           DWORD pcr_mask,
++                           bool create_if_missing) {
++  *out_prov = 0;
++  *out_key = 0;
++  NCRYPT_PROV_HANDLE prov = 0;
++  if (FAILED(::NCryptOpenStorageProvider(&prov, MS_PLATFORM_CRYPTO_PROVIDER,
++                                         0))) {
++    return false;
++  }
++  NCRYPT_KEY_HANDLE key = 0;
++  SECURITY_STATUS st = ::NCryptOpenKey(prov, &key, kTpmPcrKeyName, 0,
++                                       NCRYPT_MACHINE_KEY_FLAG |
++                                           NCRYPT_SILENT_FLAG);
++  if (FAILED(st) && create_if_missing) {
++    st = ::NCryptCreatePersistedKey(
++        prov, &key, NCRYPT_RSA_ALGORITHM, kTpmPcrKeyName, 0,
++        NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
++    if (SUCCEEDED(st)) {
++      DWORD key_len = 2048;
++      ::NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY,
++                          reinterpret_cast<PBYTE>(&key_len), sizeof(key_len),
++                          0);
++      DWORD key_usage = NCRYPT_ALLOW_DECRYPT_FLAG;
++      ::NCryptSetProperty(key, NCRYPT_KEY_USAGE_PROPERTY,
++                          reinterpret_cast<PBYTE>(&key_usage),
++                          sizeof(key_usage), 0);
++      // Bind key release to the selected TPM 2.0 PCR bitmask (default PCR 7).
++      st = ::NCryptSetProperty(
++          key, NCRYPT_PCP_PLATFORM_BINDING_PCRMASK_PROPERTY,
++          reinterpret_cast<PBYTE>(&pcr_mask), sizeof(pcr_mask), 0);
++      if (SUCCEEDED(st)) {
++        st = ::NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
++      }
++      if (FAILED(st)) {
++        ::NCryptFreeObject(key);
++        key = 0;
++      }
++    }
++  }
++  if (FAILED(st) || !key) {
++    ::NCryptFreeObject(prov);
++    return false;
++  }
++  *out_prov = prov;
++  *out_key = key;
++  return true;
++}
++
++bool IsTpmPcrAvailable() {
++  if (!IsTpmPcrBindingEnabled()) {
++    return false;
++  }
++  static const bool available = []() {
++    NCRYPT_PROV_HANDLE prov = 0;
++    NCRYPT_KEY_HANDLE key = 0;
++    bool ok = OpenOrCreateTpmPcrKey(&prov, &key, ReadConfiguredTpmPcrMask(),
++                                    /*create_if_missing=*/false);
++    if (key) {
++      ::NCryptFreeObject(key);
++    }
++    if (prov) {
++      ::NCryptFreeObject(prov);
++    }
++    if (!ok) {
++      NCRYPT_PROV_HANDLE p2 = 0;
++      if (SUCCEEDED(::NCryptOpenStorageProvider(
++              &p2, MS_PLATFORM_CRYPTO_PROVIDER, 0))) {
++        ::NCryptFreeObject(p2);
++        return true;
++      }
++      LOG(INFO) << "Pearmium Tier 3: TPM 2.0 PCP unavailable; using DPAPI-only v20 envelope.";
++      return false;
++    }
++    return true;
++  }();
++  return available;
++}
++
++bool AesGcmCrypt(bool encrypt,
++                 const BYTE* key_bytes,
++                 const BYTE* nonce,
++                 const BYTE* in_bytes,
++                 DWORD in_len,
++                 std::vector<BYTE>* out_bytes,
++                 BYTE* tag_bytes) {
++  BCRYPT_ALG_HANDLE alg = nullptr;
++  if (!BCRYPT_SUCCESS(::BCryptOpenAlgorithmProvider(
++          &alg, BCRYPT_AES_ALGORITHM, nullptr, 0))) {
++    return false;
++  }
++  absl::Cleanup close_alg = [alg] { ::BCryptCloseAlgorithmProvider(alg, 0); };
++  if (!BCRYPT_SUCCESS(::BCryptSetProperty(
++          alg, BCRYPT_CHAINING_MODE,
++          reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
++          sizeof(BCRYPT_CHAIN_MODE_GCM), 0))) {
++    return false;
++  }
++  BCRYPT_KEY_HANDLE hkey = nullptr;
++  if (!BCRYPT_SUCCESS(::BCryptGenerateSymmetricKey(
++          alg, &hkey, nullptr, 0, const_cast<PUCHAR>(key_bytes), kAes256KeySize,
++          0))) {
++    return false;
++  }
++  absl::Cleanup close_key = [hkey] { ::BCryptDestroyKey(hkey); };
++
++  BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info;
++  BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
++  auth_info.pbNonce = const_cast<PUCHAR>(nonce);
++  auth_info.cbNonce = kAesGcmNonceSize;
++  auth_info.pbTag = tag_bytes;
++  auth_info.cbTag = kAesGcmTagSize;
++
++  out_bytes->resize(in_len);
++  ULONG out_len = 0;
++  NTSTATUS st = encrypt
++                    ? ::BCryptEncrypt(hkey, const_cast<PUCHAR>(in_bytes),
++                                      in_len, &auth_info, nullptr, 0,
++                                      out_bytes->data(), in_len, &out_len, 0)
++                    : ::BCryptDecrypt(hkey, const_cast<PUCHAR>(in_bytes),
++                                      in_len, &auth_info, nullptr, 0,
++                                      out_bytes->data(), in_len, &out_len, 0);
++  if (!BCRYPT_SUCCESS(st)) {
++    out_bytes->clear();
++    return false;
++  }
++  out_bytes->resize(out_len);
++  return true;
++}
++
++void AppendU32LE(std::string* dst, uint32_t v) {
++  dst->push_back(static_cast<char>(v & 0xFF));
++  dst->push_back(static_cast<char>((v >> 8) & 0xFF));
++  dst->push_back(static_cast<char>((v >> 16) & 0xFF));
++  dst->push_back(static_cast<char>((v >> 24) & 0xFF));
++}
++
++bool ReadU32LE(const BYTE** cur, size_t* rem, uint32_t* out) {
++  if (*rem < 4) {
++    return false;
++  }
++  const BYTE* p = *cur;
++  *out = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
++         (static_cast<uint32_t>(p[2]) << 16) |
++         (static_cast<uint32_t>(p[3]) << 24);
++  *cur += 4;
++  *rem -= 4;
++  return true;
++}
++
++bool MaybeSealWithTpmPcr(const BYTE* plain,
++                         DWORD plain_len,
++                         std::string* out) {
++  if (!IsTpmPcrAvailable()) {
++    return false;
++  }
++  const DWORD pcr_mask = ReadConfiguredTpmPcrMask();
++  NCRYPT_PROV_HANDLE prov = 0;
++  NCRYPT_KEY_HANDLE key = 0;
++  if (!OpenOrCreateTpmPcrKey(&prov, &key, pcr_mask,
++                             /*create_if_missing=*/true)) {
++    return false;
++  }
++  absl::Cleanup close_tpm = [prov, key] {
++    ::NCryptFreeObject(key);
++    ::NCryptFreeObject(prov);
++  };
++
++  std::array<BYTE, kAes256KeySize> cek{};
++  std::array<BYTE, kAesGcmNonceSize> nonce{};
++  std::array<BYTE, kAesGcmTagSize> tag{};
++  ScopedLockedSecret lock_cek(cek.data(), cek.size());
++  base::RandBytes(base::span(cek));
++  base::RandBytes(base::span(nonce));
++
++  BCRYPT_OAEP_PADDING_INFO oaep = {BCRYPT_SHA256_ALGORITHM, nullptr, 0};
++  DWORD wrapped_len = 0;
++  if (FAILED(::NCryptEncrypt(key, cek.data(), static_cast<DWORD>(cek.size()),
++                             &oaep, nullptr, 0, &wrapped_len,
++                             NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG))) {
++    return false;
++  }
++  std::vector<BYTE> wrapped_cek(wrapped_len);
++  if (FAILED(::NCryptEncrypt(key, cek.data(), static_cast<DWORD>(cek.size()),
++                             &oaep, wrapped_cek.data(), wrapped_len,
++                             &wrapped_len,
++                             NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG))) {
++    return false;
++  }
++  wrapped_cek.resize(wrapped_len);
++
++  std::vector<BYTE> ct;
++  if (!AesGcmCrypt(/*encrypt=*/true, cek.data(), nonce.data(), plain, plain_len,
++                   &ct, tag.data())) {
++    return false;
++  }
++
++  out->clear();
++  out->append(kTpmPcrMagic, sizeof(kTpmPcrMagic));
++  AppendU32LE(out, pcr_mask);
++  AppendU32LE(out, static_cast<uint32_t>(wrapped_cek.size()));
++  out->append(reinterpret_cast<const char*>(wrapped_cek.data()),
++              wrapped_cek.size());
++  out->append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
++  out->append(reinterpret_cast<const char*>(tag.data()), tag.size());
++  AppendU32LE(out, static_cast<uint32_t>(ct.size()));
++  out->append(reinterpret_cast<const char*>(ct.data()), ct.size());
++  return true;
++}
++
++bool UnsealWithTpmPcr(const BYTE* sealed,
++                      size_t sealed_len,
++                      std::vector<BYTE>* out_plain) {
++  if (!HasTpmPcrMagic(sealed, sealed_len)) {
++    return false;
++  }
++  const BYTE* cur = sealed + sizeof(kTpmPcrMagic);
++  size_t rem = sealed_len - sizeof(kTpmPcrMagic);
++  uint32_t pcr_mask = 0;
++  uint32_t wrapped_len = 0;
++  if (!ReadU32LE(&cur, &rem, &pcr_mask) ||
++      !ReadU32LE(&cur, &rem, &wrapped_len) || rem < wrapped_len) {
++    return false;
++  }
++  const BYTE* wrapped_cek = cur;
++  cur += wrapped_len;
++  rem -= wrapped_len;
++  if (rem < kAesGcmNonceSize + kAesGcmTagSize + 4) {
++    return false;
++  }
++  const BYTE* nonce = cur;
++  cur += kAesGcmNonceSize;
++  rem -= kAesGcmNonceSize;
++  BYTE tag[kAesGcmTagSize];
++  memcpy(tag, cur, kAesGcmTagSize);
++  cur += kAesGcmTagSize;
++  rem -= kAesGcmTagSize;
++  uint32_t ct_len = 0;
++  if (!ReadU32LE(&cur, &rem, &ct_len) || rem != ct_len) {
++    return false;
++  }
++
++  NCRYPT_PROV_HANDLE prov = 0;
++  NCRYPT_KEY_HANDLE key = 0;
++  if (!OpenOrCreateTpmPcrKey(&prov, &key, pcr_mask,
++                             /*create_if_missing=*/false)) {
++    return false;
++  }
++  absl::Cleanup close_tpm = [prov, key] {
++    ::NCryptFreeObject(key);
++    ::NCryptFreeObject(prov);
++  };
++
++  std::array<BYTE, kAes256KeySize> cek{};
++  ScopedLockedSecret lock_cek(cek.data(), cek.size());
++  BCRYPT_OAEP_PADDING_INFO oaep = {BCRYPT_SHA256_ALGORITHM, nullptr, 0};
++  DWORD cek_len = 0;
++  if (FAILED(::NCryptDecrypt(
++          key, const_cast<PBYTE>(wrapped_cek), wrapped_len, &oaep, cek.data(),
++          static_cast<DWORD>(cek.size()), &cek_len,
++          NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG)) ||
++      cek_len != kAes256KeySize) {
++    return false;
++  }
++  return AesGcmCrypt(/*encrypt=*/false, cek.data(), nonce, cur, ct_len,
++                     out_plain, tag);
++}
++
+ }  // namespace
+ 
+ HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
+@@ -1939,6 +2212,15 @@
+   base::win::ScopedLocalAlloc output_freer(output.pbData);
+   ScopedLockedSecret lock_output(output.pbData, output.cbData);
+ 
++  std::string tpm_sealed;
++  if (MaybeSealWithTpmPcr(output.pbData, output.cbData, &tpm_sealed)) {
++    *ciphertext = ::SysAllocStringByteLen(tpm_sealed.data(),
++                                          tpm_sealed.size());
++    if (!*ciphertext)
++      return E_OUTOFMEMORY;
++    return S_OK;
++  }
++
+   *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
+                                         output.cbData);
+ 
+@@ -1959,6 +2241,22 @@
+   input.cbData = length;
+   input.pbData = reinterpret_cast<BYTE*>(ciphertext);
+ 
++  std::vector<BYTE> tpm_unsealed;
++  bool should_reencrypt = false;
++  if (HasTpmPcrMagic(input.pbData, input.cbData)) {
++    if (!UnsealWithTpmPcr(input.pbData, input.cbData, &tpm_unsealed)) {
++      *last_error = ::GetLastError();
++      return kErrorCouldNotDecryptWithSystemContext;
++    }
++    input.pbData = tpm_unsealed.data();
++    input.cbData = base::checked_cast<DWORD>(tpm_unsealed.size());
++  } else if (IsTpmPcrAvailable()) {
++    // Upgrade existing DPAPI-only v20 blob to TPM PCR-bound on next save.
++    should_reencrypt = true;
++  }
++  ScopedLockedSecret lock_tpm_unsealed(
++      tpm_unsealed.empty() ? nullptr : tpm_unsealed.data(), tpm_unsealed.size());
++
+   DATA_BLOB intermediate = {};
+ 
+   // Decrypt using the SYSTEM dpapi store.
+@@ -1972,7 +2270,6 @@
+   ScopedLockedSecret lock_intermediate(intermediate.pbData, intermediate.cbData);
+ 
+   std::string plaintext_str;
+-  bool should_reencrypt = false;
+ 
+   if (ScopedClientImpersonation impersonate; impersonate.is_valid()) {
+     DATA_BLOB output = {};

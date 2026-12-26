@@ -1,0 +1,217 @@
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "base/at_exit.h"
+@@ -328,6 +329,120 @@
+                       kWerDisableSnapshotHang);
+       }
+     }
++
++    // Pearmium Tier 3: lightweight anti-handle-dump watchdog for the isolated
++    // browser process. Controlled by HKLM\SOFTWARE\Pearmium\AntiDumpMode:
++    //   0 = off, 1 = log warnings only (default), 2 = terminate on foreign
++    //   debugger or PROCESS_VM_READ handle.
++    if (command_line->HasSwitch("isolated")) {
++      DWORD mode = 1;
++      DWORD sz = sizeof(mode);
++      HKEY hkey = nullptr;
++      if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium", 0,
++                          KEY_READ | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS) {
++        ::RegQueryValueExW(hkey, L"AntiDumpMode", nullptr, nullptr,
++                           reinterpret_cast<LPBYTE>(&mode), &sz);
++        ::RegCloseKey(hkey);
++      }
++      if (mode >= 1) {
++        const DWORD self_pid = ::GetCurrentProcessId();
++        std::thread([mode, self_pid]() {
++          using NtQuerySystemInfoFn =
++              LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
++          auto* nt_query = reinterpret_cast<NtQuerySystemInfoFn>(
++              ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"),
++                               "NtQuerySystemInformation"));
++          struct SystemHandleEntryEx {
++            PVOID object;
++            ULONG_PTR unique_process_id;
++            ULONG_PTR handle_value;
++            ULONG granted_access;
++            USHORT creator_back_trace_index;
++            USHORT object_type_index;
++            ULONG handle_attributes;
++            ULONG reserved;
++          };
++          struct SystemHandleInfoEx {
++            ULONG_PTR number_of_handles;
++            ULONG_PTR reserved;
++            SystemHandleEntryEx handles[1];
++          };
++          PVOID self_object = nullptr;
++          USHORT process_type_index = 0;
++          std::vector<BYTE> buf(1 << 20);
++          for (;;) {
++            ::Sleep(2000);
++            BOOL remote_dbg = FALSE;
++            ::CheckRemoteDebuggerPresent(::GetCurrentProcess(), &remote_dbg);
++            if (::IsDebuggerPresent() || remote_dbg) {
++              LOG(WARNING)
++                  << "Pearmium AntiDump: debugger detected on isolated browser";
++              if (mode >= 2) {
++                ::TerminateProcess(::GetCurrentProcess(), 0xDEAD0001);
++              }
++            }
++            if (!nt_query) {
++              continue;
++            }
++            HANDLE self_real = nullptr;
++            if (!self_object) {
++              self_real = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++                                        FALSE, self_pid);
++            }
++            ULONG needed = 0;
++            LONG st = nt_query(64 /*SystemExtendedHandleInformation*/,
++                               buf.data(), static_cast<ULONG>(buf.size()),
++                               &needed);
++            if (st == static_cast<LONG>(0xC0000004L /*STATUS_INFO_LENGTH_MISMATCH*/) &&
++                needed > buf.size() && needed < (64u << 20)) {
++              if (self_real) {
++                ::CloseHandle(self_real);
++              }
++              buf.resize(needed + (1u << 16));
++              continue;
++            }
++            if (st < 0) {
++              if (self_real) {
++                ::CloseHandle(self_real);
++              }
++              continue;
++            }
++            const auto* info =
++                reinterpret_cast<const SystemHandleInfoEx*>(buf.data());
++            if (!self_object && self_real) {
++              for (ULONG_PTR i = 0; i < info->number_of_handles; ++i) {
++                const auto& e = info->handles[i];
++                if (e.unique_process_id == self_pid &&
++                    reinterpret_cast<HANDLE>(e.handle_value) == self_real) {
++                  self_object = e.object;
++                  process_type_index = e.object_type_index;
++                  break;
++                }
++              }
++              ::CloseHandle(self_real);
++            }
++            if (!self_object) {
++              continue;
++            }
++            for (ULONG_PTR i = 0; i < info->number_of_handles; ++i) {
++              const auto& e = info->handles[i];
++              if (e.object == self_object &&
++                  e.object_type_index == process_type_index &&
++                  e.unique_process_id != self_pid &&
++                  e.unique_process_id != 4 /*System*/ &&
++                  (e.granted_access & PROCESS_VM_READ)) {
++                LOG(WARNING)
++                    << "Pearmium AntiDump: foreign PROCESS_VM_READ handle from PID "
++                    << e.unique_process_id;
++                if (mode >= 2) {
++                  ::TerminateProcess(::GetCurrentProcess(), 0xDEAD0002);
++                }
++              }
++            }
++          }
++        }).detach();
++      }
++    }
+   }
+ 
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+diff --git a/net/http/http_request_headers.cc b/net/http/http_request_headers.cc
+--- a/net/http/http_request_headers.cc
++++ b/net/http/http_request_headers.cc
+@@ -22,6 +22,7 @@
+ #include "net/log/net_log_capture_mode.h"
+ #include "net/log/net_log_values.h"
+ #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
+ #include "url/gurl.h"
+ 
+ namespace net {
+@@ -143,6 +144,14 @@
+     headers_.erase(it);
+ }
+ 
++void HttpRequestHeaders::ScrubAndRemoveHeader(std::string_view key) {
++  auto it = FindHeader(key);
++  if (it != headers_.end()) {
++    OPENSSL_cleanse(it->value.data(), it->value.size());
++    headers_.erase(it);
++  }
++}
++
+ void HttpRequestHeaders::AddHeaderFromString(std::string_view header_line) {
+   DCHECK_EQ(std::string::npos, header_line.find("\r\n"))
+       << "\"" << header_line << "\" contains CRLF.";
+diff --git a/net/http/http_request_headers.h b/net/http/http_request_headers.h
+--- a/net/http/http_request_headers.h
++++ b/net/http/http_request_headers.h
+@@ -163,6 +163,10 @@
+   // Removes the first header that matches (case insensitive) |key|.
+   void RemoveHeader(std::string_view key);
+ 
++  // Pearmium Tier 3: zeroes the header value bytes with OPENSSL_cleanse
++  // before removing the header from memory.
++  void ScrubAndRemoveHeader(std::string_view key);
++
+   // Parses the header from a string and calls SetHeader() with it.  This string
+   // should not contain any CRLF.  As per RFC7230 Section 3.2, the format is:
+   //
+diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_request_http_job.cc
+--- a/net/url_request/url_request_http_job.cc
++++ b/net/url_request/url_request_http_job.cc
+@@ -22,6 +22,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/field_trial.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -512,6 +513,7 @@
+   if (transaction_) {
+     DestroyTransaction();
+   }
++  request_info_.extra_headers.ScrubAndRemoveHeader(HttpRequestHeaders::kCookie);
+   URLRequestJob::Kill();
+ }
+ 
+@@ -851,6 +853,7 @@
+         CanonicalCookie::BuildCookieLine(maybe_included_cookies);
+     request_info_.extra_headers.SetHeader(HttpRequestHeaders::kCookie,
+                                           cookie_line);
++    OPENSSL_cleanse(cookie_line.data(), cookie_line.size());
+ 
+     size_t n_partitioned_cookies = 0;
+ 
+@@ -1366,7 +1369,8 @@
+   // Update the cookies, since the cookie store may have been updated from the
+   // headers in the 401/407. Since cookies were already appended to
+   // extra_headers, we need to strip them out before adding them again.
+-  request_info_.extra_headers.RemoveHeader(HttpRequestHeaders::kCookie);
++  request_info_.extra_headers.ScrubAndRemoveHeader(
++      HttpRequestHeaders::kCookie);
+ 
+   // TODO(https://crbug.com/968327/): This is weird, as all other clearing is at
+   // the URLRequest layer. Should this call into URLRequest so it can share
+@@ -2093,6 +2097,7 @@
+     return;
+   }
+   done_ = true;
++  request_info_.extra_headers.ScrubAndRemoveHeader(HttpRequestHeaders::kCookie);
+ 
+   // Notify NetworkQualityEstimator, except for requests running under
+   // simulated network conditions (see NotifyStartTransaction above).

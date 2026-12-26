@@ -1,0 +1,195 @@
+diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.cc
+--- a/chrome/app/chrome_exe_main_win.cc
++++ b/chrome/app/chrome_exe_main_win.cc
+@@ -313,6 +313,21 @@
+       dcp.AllowThreadOptOut = 0;
+       ::SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &dcp, sizeof(dcp));
+     }
++
++    // Pearmium Tier 3: prevent Windows Error Reporting from capturing heap
++    // snapshots of the browser or stub on crash/hang.
++    using WerSetFlagsFn = HRESULT(WINAPI*)(DWORD);
++    if (HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
++      if (auto* wer_set_flags = reinterpret_cast<WerSetFlagsFn>(
++              ::GetProcAddress(kernel32, "WerSetFlags"))) {
++        constexpr DWORD kWerNoHeap = 0x00000001;
++        constexpr DWORD kWerNoUi = 0x00000020;
++        constexpr DWORD kWerDisableSnapshotCrash = 0x00000080;
++        constexpr DWORD kWerDisableSnapshotHang = 0x00000100;
++        wer_set_flags(kWerNoHeap | kWerNoUi | kWerDisableSnapshotCrash |
++                      kWerDisableSnapshotHang);
++      }
++    }
+   }
+ 
+ #if !defined(COMPONENT_BUILD) && DCHECK_IS_ON()
+diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -1747,30 +1747,37 @@
+           if (!b64.empty()) {
+             if (auto enc_bytes = base::Base64Decode(b64)) {
+               if (auto plain = encryptor->DecryptData(*enc_bytes);
+                   plain && plain->size() == 32) {
+                 key.assign(plain->begin(), plain->end());
++                OPENSSL_cleanse(plain->data(), plain->size());
++              } else if (plain) {
++                OPENSSL_cleanse(plain->data(), plain->size());
+               }
+             }
+             if (key.size() != 32) {
+               // Never overwrite an existing encrypted key on transient decrypt
+               // failure, which would permanently brick existing LevelDB stores.
+               LOG(ERROR) << "Pearmium: failed to decrypt existing pearmium.leveldb_key";
+             }
+           } else {
+             key.resize(32);
+             base::RandBytes(base::span(key));
+-            if (auto enc = encryptor->EncryptString(
+-                    std::string(reinterpret_cast<const char*>(key.data()),
+-                                key.size()))) {
++            std::string key_str(reinterpret_cast<const char*>(key.data()),
++                                key.size());
++            auto enc = encryptor->EncryptString(key_str);
++            OPENSSL_cleanse(key_str.data(), key_str.size());
++            if (enc) {
+               ls->SetString("pearmium.leveldb_key", base::Base64Encode(*enc));
+             } else {
+               key.clear();
+             }
+           }
+           if (key.size() == 32) {
++            ::VirtualLock(key.data(), key.size());
+             leveldb_env::SetEncryptionKey(base::span(key));
+             content::StoragePartition::SetStorageServiceEncryptionKey(key);
+             OPENSSL_cleanse(key.data(), key.size());
++            ::VirtualUnlock(key.data(), key.size());
+           } else {
+             content::StoragePartition::SetStorageServiceEncryptionKey(
+                 std::vector<uint8_t>(32, 0));
+diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
+--- a/chrome/elevation_service/elevator.cc
++++ b/chrome/elevation_service/elevator.cc
+@@ -1809,6 +1809,60 @@
+   return S_OK;
+ }
+ 
++namespace {
++
++// Pearmium Tier 3: locks sensitive memory pages out of pagefile/hibernation,
++// excludes them from WER crash dumps, and zeroes them on scope exit.
++class ScopedLockedSecret {
++ public:
++  ScopedLockedSecret(void* ptr, size_t size) : ptr_(ptr), size_(size) {
++    if (!ptr_ || size_ == 0) {
++      ptr_ = nullptr;
++      size_ = 0;
++      return;
++    }
++    locked_ = (::VirtualLock(ptr_, size_) != FALSE);
++    if (HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
++      using WerRegFn = HRESULT(WINAPI*)(const void*, DWORD);
++      if (auto* reg_fn = reinterpret_cast<WerRegFn>(
++              ::GetProcAddress(kernel32, "WerRegisterExcludedMemoryBlock"))) {
++        wer_excluded_ =
++            SUCCEEDED(reg_fn(ptr_, static_cast<DWORD>(size_)));
++      }
++    }
++  }
++
++  ScopedLockedSecret(const ScopedLockedSecret&) = delete;
++  ScopedLockedSecret& operator=(const ScopedLockedSecret&) = delete;
++
++  ~ScopedLockedSecret() {
++    if (!ptr_ || size_ == 0) {
++      return;
++    }
++    ::SecureZeroMemory(ptr_, size_);
++    if (wer_excluded_) {
++      if (HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
++        using WerUnregFn = HRESULT(WINAPI*)(const void*);
++        if (auto* unreg_fn = reinterpret_cast<WerUnregFn>(::GetProcAddress(
++                kernel32, "WerUnregisterExcludedMemoryBlock"))) {
++          unreg_fn(ptr_);
++        }
++      }
++    }
++    if (locked_) {
++      ::VirtualUnlock(ptr_, size_);
++    }
++  }
++
++ private:
++  void* ptr_;
++  size_t size_;
++  bool locked_ = false;
++  bool wer_excluded_ = false;
++};
++
++}  // namespace
++
+ HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
+                               const BSTR plaintext,
+                               BSTR* ciphertext,
+@@ -1827,6 +1871,7 @@
+     return E_INVALIDARG;
+ 
+   std::string plaintext_str(reinterpret_cast<char*>(plaintext), length);
++  ScopedLockedSecret lock_plaintext(plaintext_str.data(), plaintext_str.size());
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   InternalFlags pre_process_flags;
+   auto pre_process_result = PreProcessData(plaintext_str, &pre_process_flags);
+@@ -1853,6 +1898,8 @@
+     std::string data_to_encrypt;
+     AppendStringWithLength(data, data_to_encrypt);
+     AppendStringWithLength(plaintext_str, data_to_encrypt);
++    ScopedLockedSecret lock_data_to_encrypt(data_to_encrypt.data(),
++                                            data_to_encrypt.size());
+ 
+     DATA_BLOB input = {};
+     input.cbData = base::checked_cast<DWORD>(data_to_encrypt.length());
+@@ -1877,6 +1924,7 @@
+   DATA_BLOB output = {};
+   {
+     base::win::ScopedLocalAlloc intermediate_freer(intermediate.pbData);
++    ScopedLockedSecret lock_intermediate(intermediate.pbData, intermediate.cbData);
+ 
+     if (!::CryptProtectData(
+             &intermediate,
+@@ -1889,6 +1937,7 @@
+     }
+   }
+   base::win::ScopedLocalAlloc output_freer(output.pbData);
++  ScopedLockedSecret lock_output(output.pbData, output.cbData);
+ 
+   *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
+                                         output.cbData);
+@@ -1920,6 +1969,7 @@
+   }
+ 
+   base::win::ScopedLocalAlloc intermediate_freer(intermediate.pbData);
++  ScopedLockedSecret lock_intermediate(intermediate.pbData, intermediate.cbData);
+ 
+   std::string plaintext_str;
+   bool should_reencrypt = false;
+@@ -1934,9 +1984,12 @@
+       return kErrorCouldNotDecryptWithUserContext;
+     }
+     base::win::ScopedLocalAlloc output_freer(output.pbData);
++    ScopedLockedSecret lock_output(output.pbData, output.cbData);
+ 
+     std::string mutable_plaintext(reinterpret_cast<char*>(output.pbData),
+                                   output.cbData);
++    ScopedLockedSecret lock_mutable(mutable_plaintext.data(),
++                                    mutable_plaintext.size());
+ 
+     const std::string validation_data = PopFromStringFront(mutable_plaintext);
+     if (validation_data.empty()) {
+@@ -1977,6 +2030,7 @@
+   }
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
++  ScopedLockedSecret lock_plaintext(plaintext_str.data(), plaintext_str.size());
+   *plaintext =
+       ::SysAllocStringByteLen(plaintext_str.c_str(), plaintext_str.length());
+ 
