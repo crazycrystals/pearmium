@@ -17,6 +17,11 @@ Remaining implementation and real-Windows verification work for Pearmium on Wind
 - [ ] **Widevine DRM & `arm64` runtime:** Verified live on Windows `x64` under `--isolated`: `WidevineCdm` (`4.10.3112.0`, valid Google Authenticode signature) loads in the CDM utility process and creates `com.widevine.alpha` `MediaKeys` (`vp09`, `avc1` `SW_SECURE_CRYPTO`, `mp4a`) once Trivalent's opt-in DRM pref (`webkit.webprefs.encrypted_media_enabled`) is enabled. Still to verify: native launch and Widevine L3 on real Windows `arm64`.
 - [x] **Default browser & file associations:** Verified live on Windows 11 25H2 `x64` under Tier 2 `--isolated`: `HKLM\SOFTWARE\RegisteredApplications\Chromium` -> `ChromiumHTM`/`ChromiumPDF`, `UserChoiceLatest` bound to `ChromiumHTM` (`.html`, `.htm`, `http`, `https`) and `ChromiumPDF` (`.pdf`), external HTTP link handoff, `.html` and `.pdf` shell opens into the running isolated browser, `chrome://settings/defaultBrowser` UI (`"Thanks for choosing Pearmium as your default browser!"`), and taskbar pinning/grouping (`Pearmium.Browser`).
 
+## WDAC / App Control for Business (Win 11 Pro for Workstations / Enterprise)
+- [ ] **Phase 1 — BYOVD driver blocklist:** `VulnerableDriverBlocklistEnable = 1` verified active on `100.64.0.53`; document/verify in `pear-manager.ps1`.
+- [ ] **Phase 2 — Audit Mode policy (`windows/pear-wdac-audit.ps1`):** Deploy non-blocking `AllowMicrosoft` + Pearmium publisher cert + `C:\ProgramData\Pearmium\Dropbox\*` deny rule in **Audit Mode** (`Enabled:Audit Mode`, `Enabled:UMCI`, `Enabled:Update Policy No Reboot`) and review `CodeIntegrity` Event `3076`/`3077`.
+- [ ] **Phase 3 — Enforce & optional signed `.cip`:** Promote to Enforce once audit logs are clean; optionally sign the `.cip` policy with Secure Boot to block even Admin/`SYSTEM` removal.
+
 ## VBS Enclave Key-Keeper (Optional / Future)
 - [ ] **Prototype `ENCLAVE_TYPE_VBS` key-keeper DLL (`VTL1`):** Move master-key unwrap and cookie encrypt/decrypt primitives into a VBS enclave so host `SYSTEM`/kernel (`VTL0`) cannot dump raw keys from memory.
   - Dev/test: self-signed enclave EKU cert + `signtool /ph` with test-signing enabled.
