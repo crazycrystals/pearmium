@@ -125,7 +125,7 @@ index 1111111..2222222 100644
  
  #include "chrome/chrome_elf/nt_registry/nt_registry.h"
  #include "chrome/install_static/install_details.h"
-@@ -76,11 +77,110 @@ bool GetUserDataDirectoryUsingProcessCommandLine(
+@@ -76,11 +77,125 @@ bool GetUserDataDirectoryUsingProcessCommandLine(
                                    invalid_supplied_directory, policy_set);
  }
  
@@ -186,15 +186,27 @@ index 1111111..2222222 100644
 +      const auto* info =
 +          reinterpret_cast<const PearTokenSecAttrsInfo*>(buf.data());
 +      if (info->Version == 1 && info->pAttributeV1) {
++        const uintptr_t buf_start = reinterpret_cast<uintptr_t>(buf.data());
++        const uintptr_t buf_end = buf_start + needed;
++        const uintptr_t attr_start =
++            reinterpret_cast<uintptr_t>(info->pAttributeV1);
++        const size_t attr_count = info->AttributeCount;
 +        constexpr wchar_t kAttr[] = L"CHROMIUM://ISOLATION";
 +        constexpr USHORT kAttrBytes =
 +            static_cast<USHORT>((sizeof(kAttr) / sizeof(wchar_t) - 1) * 2);
-+        for (ULONG i = 0; i < info->AttributeCount; ++i) {
-+          const PearTokenSecAttrV1& a = info->pAttributeV1[i];
-+          if (a.Name.Length == kAttrBytes && a.Name.Buffer &&
-+              ::_wcsnicmp(a.Name.Buffer, kAttr, kAttrBytes / 2) == 0) {
-+            found = true;
-+            break;
++        if (attr_start >= buf_start && attr_start <= buf_end &&
++            attr_count <= (buf_end - attr_start) / sizeof(PearTokenSecAttrV1)) {
++          for (size_t i = 0; i < attr_count; ++i) {
++            const PearTokenSecAttrV1& a = info->pAttributeV1[i];
++            const uintptr_t name_start =
++                reinterpret_cast<uintptr_t>(a.Name.Buffer);
++            if (a.Name.Length == kAttrBytes && a.Name.Buffer &&
++                name_start >= buf_start && name_start <= buf_end &&
++                kAttrBytes <= buf_end - name_start &&
++                ::_wcsnicmp(a.Name.Buffer, kAttr, kAttrBytes / 2) == 0) {
++              found = true;
++              break;
++            }
 +          }
 +        }
 +      }

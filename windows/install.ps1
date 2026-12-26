@@ -369,28 +369,48 @@ function Pear-EnableDedicatedIdentity {
   if (-not (Test-Path -LiteralPath $specialKey)) { New-Item -Path $specialKey -Force | Out-Null }
   Set-ItemProperty -LiteralPath $specialKey -Name $PEAR_TIER2_USER -Value 0 -Type DWord
 
-  # Pre-create and lock Profiles (zero BU/AU/WD access) and Dropbox root.
-  if (-not (Test-Path -LiteralPath $PEAR_DATA)) { New-Item -ItemType Directory -Path $PEAR_DATA -Force | Out-Null }
+  # Pre-create and lock Profiles (zero BU/AU/WD access) and Dropbox root atomically.
+  $dataSddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  if (-not (Test-Path -LiteralPath $PEAR_DATA)) {
+    $dataSec = New-Object System.Security.AccessControl.DirectorySecurity
+    $dataSec.SetSecurityDescriptorSddlForm($dataSddl)
+    [void][System.IO.Directory]::CreateDirectory($PEAR_DATA, $dataSec)
+  }
   if (((Get-Item -LiteralPath $PEAR_DATA -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw "refusing reparse point: $PEAR_DATA"
   }
-  $profSddl = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
-  if (-not (Test-Path -LiteralPath $PEAR_PROFILES)) { New-Item -ItemType Directory -Path $PEAR_PROFILES -Force | Out-Null }
-  if (((Get-Item -LiteralPath $PEAR_PROFILES -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "refusing reparse point: $PEAR_PROFILES"
+  $assertAdminOwner = {
+    param([string]$path)
+    $ownerSid = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+      throw "refusing pre-existing directory not owned by SYSTEM/Administrators: $path (owner=$ownerSid)"
+    }
   }
+  $profSddl = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
   $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $profAcl.SetSecurityDescriptorSddlForm($profSddl)
-  Set-Acl -LiteralPath $PEAR_PROFILES -AclObject $profAcl
+  if (-not (Test-Path -LiteralPath $PEAR_PROFILES)) {
+    [void][System.IO.Directory]::CreateDirectory($PEAR_PROFILES, $profAcl)
+  } else {
+    if (((Get-Item -LiteralPath $PEAR_PROFILES -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point: $PEAR_PROFILES"
+    }
+    & $assertAdminOwner $PEAR_PROFILES
+    Set-Acl -LiteralPath $PEAR_PROFILES -AclObject $profAcl
+  }
 
   $boxSddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'
-  if (-not (Test-Path -LiteralPath $PEAR_DROPBOX)) { New-Item -ItemType Directory -Path $PEAR_DROPBOX -Force | Out-Null }
-  if (((Get-Item -LiteralPath $PEAR_DROPBOX -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "refusing reparse point: $PEAR_DROPBOX"
-  }
   $boxAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $boxAcl.SetSecurityDescriptorSddlForm($boxSddl)
-  Set-Acl -LiteralPath $PEAR_DROPBOX -AclObject $boxAcl
+  if (-not (Test-Path -LiteralPath $PEAR_DROPBOX)) {
+    [void][System.IO.Directory]::CreateDirectory($PEAR_DROPBOX, $boxAcl)
+  } else {
+    if (((Get-Item -LiteralPath $PEAR_DROPBOX -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point: $PEAR_DROPBOX"
+    }
+    & $assertAdminOwner $PEAR_DROPBOX
+    Set-Acl -LiteralPath $PEAR_DROPBOX -AclObject $boxAcl
+  }
 
   if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
   Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentityEnabled' -Value 1 -Type DWord

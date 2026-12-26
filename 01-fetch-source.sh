@@ -321,10 +321,31 @@ PYEOF
 pear_fetch_tarball() {
   echo "  --- download ---"
   if [ ! -s "$PEAR_TARBALL" ]; then
-    curl -fL --retry 3 --retry-delay 5 -o "$PEAR_TARBALL.part" \
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 5 -o "$PEAR_TARBALL.part" \
       -w "\n[dl] %{size_download} bytes at %{speed_download} B/s\n" "$PEAR_URL"
     mv "$PEAR_TARBALL.part" "$PEAR_TARBALL"
   fi
+  echo "  --- verify sha512 (.hashes) ---"
+  local hashes_file="$PEAR_TARBALL.hashes" expected_sha512 actual_sha512
+  if [ ! -s "$hashes_file" ]; then
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 5 \
+      -o "$hashes_file.part" "$PEAR_URL.hashes"
+    mv "$hashes_file.part" "$hashes_file"
+  fi
+  expected_sha512=$(awk '$1 == "sha512" { print $2; exit }' "$hashes_file")
+  if ! [[ "$expected_sha512" =~ ^[0-9a-fA-F]{128}$ ]]; then
+    echo "FATAL: missing or invalid sha512 entry in $hashes_file" >&2
+    exit 1
+  fi
+  actual_sha512=$(sha512sum "$PEAR_TARBALL" | awk '{ print $1 }')
+  if [ "${actual_sha512,,}" != "${expected_sha512,,}" ]; then
+    echo "FATAL: SHA-512 mismatch for $PEAR_TARBALL" >&2
+    echo "  expected: $expected_sha512" >&2
+    echo "  actual  : $actual_sha512" >&2
+    rm -f "$PEAR_TARBALL"
+    exit 1
+  fi
+  echo "  ok   sha512 verified ($actual_sha512)"
   ls -lh "$PEAR_TARBALL"
   echo "  --- extract into staging (parallel xz) ---"
   rm -rf "$PEAR_STAGE"

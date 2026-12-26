@@ -17,12 +17,27 @@ cd "$PEAR_WV"
 PEAR_WV_MAXAGE="${PEAR_WV_MAXAGE:-30}"
 if [ ! -f "$PEAR_DMG" ]; then
   echo "=== downloading Chrome DMG (universal) ==="
-  curl -fL --retry 3 -o "$PEAR_DMG" "$PEAR_URL"
+  curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "$PEAR_DMG.new" "$PEAR_URL" \
+    && mv -f "$PEAR_DMG.new" "$PEAR_DMG"
 elif [ -z "$(find "$PEAR_DMG" -mtime "-$PEAR_WV_MAXAGE" 2>/dev/null)" ]; then
   echo "=== cached DMG is older than ${PEAR_WV_MAXAGE}d, refreshing ==="
-  curl -fL --retry 3 -o "$PEAR_DMG.new" "$PEAR_URL" && mv "$PEAR_DMG.new" "$PEAR_DMG" \
+  curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "$PEAR_DMG.new" "$PEAR_URL" \
+    && mv -f "$PEAR_DMG.new" "$PEAR_DMG" \
     || { rm -f "$PEAR_DMG.new"; echo "WARN: refresh failed, using the cached DMG"; }
 fi
+if [ -n "${PEAR_DMG_SHA256:-}" ]; then
+  PEAR_DMG_GOT=$(sha256sum "$PEAR_DMG" | awk '{ print $1 }')
+  if [ "${PEAR_DMG_GOT,,}" != "${PEAR_DMG_SHA256,,}" ]; then
+    echo "FATAL: DMG SHA-256 mismatch (expected $PEAR_DMG_SHA256, got $PEAR_DMG_GOT)" >&2
+    exit 1
+  fi
+  echo "=== verified DMG sha256 ($PEAR_DMG_GOT) ==="
+fi
+if command -v codesign >/dev/null 2>&1; then
+  echo "=== verifying DMG code signature ==="
+  codesign --verify --verbose=2 "$PEAR_DMG"
+fi
+sha256sum "$PEAR_DMG" > "$PEAR_DMG.sha256.tmp" && mv -f "$PEAR_DMG.sha256.tmp" "$PEAR_DMG.sha256"
 ls -lh "$PEAR_DMG"
 
 echo "=== inspecting DMG ==="

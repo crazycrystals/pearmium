@@ -17,7 +17,23 @@ if [ "${1:-}" = "--cpu" ]; then
 fi
 
 command -v 7z >/dev/null || dnf -y -q install p7zip p7zip-plugins
+command -v osslsigncode >/dev/null || { echo "FATAL: osslsigncode is required to verify Google Authenticode signatures" >&2; exit 1; }
 mkdir -p "$PEAR_WV"
+
+pear_verify_google_sig() {
+  local pe="$1" out
+  out=$(osslsigncode verify -in "$pe" 2>&1) || {
+    echo "FATAL: Authenticode verification failed for $pe" >&2
+    echo "$out" >&2
+    return 1
+  }
+  if ! printf '%s' "$out" | grep -qiE "Google (LLC|Inc)"; then
+    echo "FATAL: Authenticode signer for $pe is not Google:" >&2
+    echo "$out" >&2
+    return 1
+  fi
+  echo "=== verified Google Authenticode signature: $pe ==="
+}
 
 pear_fetch_win_cdm() {
   local cpu="$1" url slice file_re inst cache stage c7z wv_src dst_tmp dst
@@ -38,12 +54,13 @@ pear_fetch_win_cdm() {
 
   if [ ! -f "$inst" ]; then
     echo "=== downloading Google Chrome Windows installer ($cpu) ==="
-    curl -fL --retry 3 -o "$inst.tmp" "$url" && mv -f "$inst.tmp" "$inst"
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "$inst.tmp" "$url" && mv -f "$inst.tmp" "$inst"
   elif [ -z "$(find "$inst" -mtime "-$PEAR_WV_MAXAGE" 2>/dev/null)" ]; then
     echo "=== cached $cpu installer is older than ${PEAR_WV_MAXAGE}d, refreshing ==="
-    curl -fL --retry 3 -o "$inst.tmp" "$url" && mv -f "$inst.tmp" "$inst" \
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -o "$inst.tmp" "$url" && mv -f "$inst.tmp" "$inst" \
       || { rm -f "$inst.tmp"; echo "WARN: refresh failed for $cpu, using cached installer"; }
   fi
+  pear_verify_google_sig "$inst"
   ls -lh "$inst"
 
   stage=$(mktemp -d "$PEAR_WV/work-$cpu.XXXXXX")

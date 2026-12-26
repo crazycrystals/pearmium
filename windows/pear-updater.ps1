@@ -138,6 +138,12 @@ function Pear-SecureDataDir {
   # protected DACLs denying BU access to browser profiles.
   foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
     Pear-AssertNoReparsePoint $child.FullName
+    if ($child.Name -in @('Profiles', 'Dropbox', 'BrokerState')) {
+      $ownerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+        throw "refusing pre-existing $($child.Name) directory not owned by SYSTEM/Administrators (owner=$ownerSid)"
+      }
+    }
     if ($child.Name -eq 'Profiles') {
       $t2Sid = Pear-RegValue 'DedicatedIdentitySid' ''
       $profSddl = if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
@@ -693,6 +699,26 @@ try {
   $state['available'] = $want
   $vWant = Pear-ParseVersion $want
   $vHave = Pear-ParseVersion $installed
+
+  # Freshness & freeze-attack protection (WIN-04).
+  if ($p.PSObject.Properties['expires_at'] -and $p.expires_at) {
+    $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($exp -lt [datetimeoffset]::UtcNow -and (Pear-RegValue 'AllowExpiredManifest' 0) -ne 1) {
+      throw "manifest expired at $($p.expires_at)"
+    }
+  }
+  if ($p.PSObject.Properties['built_at'] -and $p.built_at) {
+    $offeredBuilt = [datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($state.ContainsKey('last_built_at') -and $state['last_built_at']) {
+      $prevBuilt = [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)
+      if ($offeredBuilt -lt $prevBuilt -and -not $Force -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
+        throw "manifest built_at ($($p.built_at)) is older than previously accepted ($($state['last_built_at']))"
+      }
+    }
+    if (-not $state.ContainsKey('last_built_at') -or -not $state['last_built_at'] -or $offeredBuilt -gt [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)) {
+      $state['last_built_at'] = $offeredBuilt.ToUniversalTime().ToString('o')
+    }
+  }
 
   $forced = ($state.ContainsKey('forced') -and [bool]$state['forced'])
   if ($vHave -and $vWant -eq $vHave -and -not $Force -and -not $forced) {

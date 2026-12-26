@@ -23,7 +23,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include <ntsecapi.h>
  #include <oleauto.h>
  #include <propsys.h>
-@@ -1859,6 +1861,339 @@
+@@ -1859,6 +1861,354 @@
    bool wer_excluded_ = false;
  };
  
@@ -54,6 +54,17 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    return enabled != 0;
 +  }
 +  return true;
++}
++
++bool IsTpmPcrBindingRequired() {
++  base::win::RegKey key;
++  DWORD required = 0;
++  if (key.Open(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium",
++               KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++      key.ReadValueDW(L"TpmPcrBindingRequired", &required) == ERROR_SUCCESS) {
++    return required != 0;
++  }
++  return false;
 +}
 +
 +bool HasTpmPcrMagic(const BYTE* data, size_t len) {
@@ -295,7 +306,11 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +
 +bool UnsealWithTpmPcr(const BYTE* sealed,
 +                      size_t sealed_len,
-+                      std::vector<BYTE>* out_plain) {
++                      std::vector<BYTE>* out_plain,
++                      DWORD* out_error = nullptr) {
++  if (out_error) {
++    *out_error = ERROR_INVALID_DATA;
++  }
 +  if (!HasTpmPcrMagic(sealed, sealed_len)) {
 +    return false;
 +  }
@@ -340,11 +355,14 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  ScopedLockedSecret lock_cek(cek.data(), cek.size());
 +  BCRYPT_OAEP_PADDING_INFO oaep = {BCRYPT_SHA256_ALGORITHM, nullptr, 0};
 +  DWORD cek_len = 0;
-+  if (FAILED(::NCryptDecrypt(
-+          key, const_cast<PBYTE>(wrapped_cek), wrapped_len, &oaep, cek.data(),
-+          static_cast<DWORD>(cek.size()), &cek_len,
-+          NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG)) ||
-+      cek_len != kAes256KeySize) {
++  SECURITY_STATUS dec_st = ::NCryptDecrypt(
++      key, const_cast<PBYTE>(wrapped_cek), wrapped_len, &oaep, cek.data(),
++      static_cast<DWORD>(cek.size()), &cek_len,
++      NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG);
++  if (FAILED(dec_st) || cek_len != kAes256KeySize) {
++    if (out_error) {
++      *out_error = static_cast<DWORD>(dec_st);
++    }
 +    return false;
 +  }
 +  std::string aad;
@@ -363,7 +381,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  }  // namespace
  
  HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
-@@ -1939,6 +2212,15 @@
+@@ -1939,6 +2227,18 @@
    base::win::ScopedLocalAlloc output_freer(output.pbData);
    ScopedLockedSecret lock_output(output.pbData, output.cbData);
  
@@ -375,23 +393,31 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +      return E_OUTOFMEMORY;
 +    return S_OK;
 +  }
++  if (IsTpmPcrBindingRequired()) {
++    return E_FAIL;
++  }
 +
    *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
                                          output.cbData);
  
-@@ -1959,6 +2241,22 @@
+@@ -1959,6 +2259,28 @@
    input.cbData = length;
    input.pbData = reinterpret_cast<BYTE*>(ciphertext);
  
 +  std::vector<BYTE> tpm_unsealed;
 +  bool should_reencrypt = false;
 +  if (HasTpmPcrMagic(input.pbData, input.cbData)) {
-+    if (!UnsealWithTpmPcr(input.pbData, input.cbData, &tpm_unsealed)) {
-+      *last_error = ::GetLastError();
++    DWORD tpm_error = 0;
++    if (!UnsealWithTpmPcr(input.pbData, input.cbData, &tpm_unsealed,
++                          &tpm_error)) {
++      *last_error = tpm_error;
 +      return kErrorCouldNotDecryptWithSystemContext;
 +    }
 +    input.pbData = tpm_unsealed.data();
 +    input.cbData = base::checked_cast<DWORD>(tpm_unsealed.size());
++  } else if (IsTpmPcrBindingRequired()) {
++    *last_error = ERROR_INVALID_DATA;
++    return kErrorCouldNotDecryptWithSystemContext;
 +  } else if (IsTpmPcrAvailable()) {
 +    // Upgrade existing DPAPI-only v20 blob to TPM PCR-bound on next save.
 +    should_reencrypt = true;

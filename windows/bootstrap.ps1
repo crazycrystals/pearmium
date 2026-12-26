@@ -85,6 +85,12 @@ try {
     }
     # CRITICAL (Tier 2): never /reset Profiles\ or Dropbox\, which carry strict
     # protected DACLs denying BU access to isolated browser profiles.
+    if ($child.Name -in @('Profiles', 'Dropbox', 'BrokerState')) {
+      $ownerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+        throw "refusing pre-existing $($child.Name) directory not owned by SYSTEM/Administrators (owner=$ownerSid)"
+      }
+    }
     if ($child.Name -eq 'Profiles') {
       $t2Sid = ''
       try {

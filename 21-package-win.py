@@ -78,7 +78,16 @@ def pe_has_signature(p):
     magic = struct.unpack_from("<H", head, opt)[0]
     dirs = opt + {0x10B: 96, 0x20B: 112}[magic]
     _, size = struct.unpack_from("<II", head, dirs + 4 * 8)
-    return size > 0
+    if size == 0:
+        return False
+    # Verify the existing signature is cryptographically valid (not just present).
+    res = subprocess.run(
+        ["osslsigncode", "verify", "-in", p],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit("FATAL: existing Authenticode signature invalid on %s:\n%s" % (p, res.stdout))
+    return True
 
 
 def load_signer():
@@ -323,6 +332,7 @@ def main():
             z.write(os.path.join(stage, rel), stage_name + "/" + rel)
     os.replace(zip_path + ".tmp", zip_path)
     zip_sha = sha256_file(zip_path)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     payload = {
         "schema": 1,
         "platform": "win",
@@ -333,7 +343,8 @@ def main():
         "sha256": zip_sha,
         "size_bytes": os.path.getsize(zip_path),
         "widevine": True,
-        "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "built_at": now_utc.isoformat(timespec="seconds"),
+        "expires_at": (now_utc + datetime.timedelta(days=30)).isoformat(timespec="seconds"),
         "files": dict(sorted(files.items())),
     }
     payload_bytes = json.dumps(payload, indent=1).encode()
