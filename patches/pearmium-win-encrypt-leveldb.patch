@@ -55,11 +55,12 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "base/files/file_error_or.h"
  #include "base/files/file_util.h"
  #include "base/format_macros.h"
-@@ -24,6 +33,8 @@
+@@ -24,6 +33,9 @@
  #include "base/notimplemented.h"
  #include "base/notreached.h"
  #include "base/process/process_metrics.h"
 +#include "base/rand_util.h"
++#include "base/synchronization/waitable_event.h"
 +#include "crypto/aead.h"
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
@@ -74,7 +75,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +142,659 @@
+@@ -128,6 +142,671 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -110,6 +111,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  return key;
 +}
 +
++base::WaitableEvent& GetPearKeyReadyEvent() {
++  static base::NoDestructor<base::WaitableEvent> event(
++      base::WaitableEvent::ResetPolicy::MANUAL,
++      base::WaitableEvent::InitialState::NOT_SIGNALED);
++  return *event;
++}
++
 +bool GetPearEncryptionKey(uint8_t out_key[kPearKeySize]) {
 +  if (!GetPearHasKeyFlag().load(std::memory_order_acquire)) {
 +    return false;
@@ -117,6 +125,16 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  base::AutoLock lock(GetPearKeyLock());
 +  memcpy(out_key, GetPearKeyStorage(), kPearKeySize);
 +  return true;
++}
++
++// Waits briefly on background LevelDB threads during early browser startup
++// when an encrypted file is opened before OSCryptAsync calls SetEncryptionKey().
++bool WaitForPearEncryptionKey(uint8_t out_key[kPearKeySize]) {
++  if (GetPearEncryptionKey(out_key)) {
++    return true;
++  }
++  GetPearKeyReadyEvent().TimedWait(base::Seconds(10));
++  return GetPearEncryptionKey(out_key);
 +}
 +
 +bool ShouldEncryptLevelDBPath(const std::string& fname) {
@@ -755,6 +773,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  base::AutoLock lock(GetPearKeyLock());
 +  memcpy(GetPearKeyStorage(), key.data(), kPearKeySize);
 +  GetPearHasKeyFlag().store(true, std::memory_order_release);
++  GetPearKeyReadyEvent().Signal();
 +}
 +
 +bool IsEncryptionEnabled() {
@@ -792,7 +811,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  const bool is_seq2 = PearFileHasMagic(&open_result, kPearSeq2Magic);
 +  if (is_seq2 || PearFileHasMagic(&open_result, kPearSeqMagic)) {
 +    uint8_t key[kPearKeySize] = {};
-+    if (!GetPearEncryptionKey(key)) {
++    if (!WaitForPearEncryptionKey(key)) {
 +      return MakeIOError(fname, "Missing encryption key for LevelDB seq file",
 +                         kNewSequentialFile);
 +    }
@@ -815,7 +834,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
                     });
 +  if (PearFileHasMagic(&file, kPearBlkMagic)) {
 +    uint8_t key[kPearKeySize] = {};
-+    if (!GetPearEncryptionKey(key)) {
++    if (!WaitForPearEncryptionKey(key)) {
 +      return MakeIOError(fname, "Missing encryption key for LevelDB block file",
 +                         kNewRandomAccessFile);
 +    }
