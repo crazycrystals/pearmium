@@ -18,7 +18,7 @@ PEAR_AGENT_DIR="$HOME/Library/LaunchAgents"
 PEAR_PLIST="$PEAR_AGENT_DIR/com.pear.chromium.updater.plist"
 PEAR_PROFILE_DIR="${PEAR_PROFILE_DIR:-Chromium}"
 
-PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
+PEAR_EXPECT_ID='org.chromium.Chromium'
 PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
 PEAR_CSREQ_EXPR='identifier "org.chromium.Chromium" and certificate leaf = H"26f714531624b1b35f859bfc19188c2ece6608c8"'
 PEAR_MAC_SIGNER_PUBKEY='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy1AIzCfkxBlyD8C+Zls8pGC92fR2+q8TKvuSLRcew8h3EuiTbk3h1Tm73y0fJoHaD4/eCfhwbFkgKspDfUgBhvZlNIIg5oHgJfaoIc+6SPpTVWGEdO4g0sKJ0CmK0NvdFWnW4u8IbJrpqJzRK8AD/C8zRjBLP26XktxQGvWvILNygtg/VylCub9mvaUu+2Nf0eXpn9xFDwi1Q4Rsl0Ecd14mNwPF4XtAAJe8l15jNAMAUgsk/qGhgvzSj6rmioqBmK9R9RJSR8kWNXuSCJwlzMqJkDkTFzKgeUsnnT7HTOAeIuo4AJGkiVQu/u1Da/UpCQnbNyejWZ5EuLOUZ9x0vb0ig/8Ob2L+ehaD5f/vKcofsSjVk1JfOpmXEx4ijeKRnjU3rZEJSO6stqGCBl9Xxk1dli3Y0mEaBq0Vm6Gkk61vM/dDEjP/WAfzYO2PynIi5xD2t4MF63QljSA0QPCDFTBb4aXV6uQ+r7N1w3HZMmLiDicKz56BRrOlAHOE+lfdAgMBAAE='
@@ -128,7 +128,7 @@ PEAR_NL="${PEAR_NL%_}"
 say "Pearmium installer ($PEAR_ARCH, source: $PEAR_BASEURL)"
 
 say "[1/6] fetching & verifying signed manifest"
-PEAR_ENV_JSON=$(/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json") \
+PEAR_ENV_JSON=$(/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json") \
   || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json"
 PEAR_ENV_SCHEMA=$(pear_json_get "$PEAR_ENV_JSON" schema 0)
 [ "$PEAR_ENV_SCHEMA" = "1" ] || die "unsupported manifest envelope schema '$PEAR_ENV_SCHEMA'"
@@ -223,7 +223,7 @@ PEAR_CURL_UI="-sS"
 if [ -t 2 ]; then
   PEAR_CURL_UI="--progress-bar"
 fi
-/usr/bin/curl -fL --proto '=https' --tlsv1.2 "$PEAR_CURL_UI" --max-time 1800 --retry 2 --retry-delay 3 \
+/usr/bin/curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 "$PEAR_CURL_UI" --max-time 1800 --retry 2 --retry-delay 3 \
   -o "$PEAR_TMP/$PEAR_ZIP" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$PEAR_ZIP" \
   || die "download failed"
 
@@ -237,7 +237,7 @@ mkdir -p "$PEAR_TMP/unpack"
 /usr/bin/ditto -xk "$PEAR_TMP/$PEAR_ZIP" "$PEAR_TMP/unpack" \
   || die "extraction with ditto failed"
 PEAR_STAGE_APP="$PEAR_TMP/unpack/$PEAR_APP_NAME"
-[ -d "$PEAR_STAGE_APP" ] || die "archive did not contain $PEAR_APP_NAME"
+[ ! -L "$PEAR_STAGE_APP" ] && [ -d "$PEAR_STAGE_APP" ] || die "archive did not contain regular directory $PEAR_APP_NAME"
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_LOCAL/stage"
 chmod 700 "$PEAR_LOCAL"
@@ -321,9 +321,9 @@ if [ "${PEAR_NO_UPDATER:-0}" = "1" ]; then
 fi
 
 say "[5/6] installing standalone auto-updater"
-/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/pear-updater.sh" \
+/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/pear-updater.sh" \
   -o "$PEAR_TMP/pear-updater.sh" || die "failed to fetch pear-updater.sh"
-/usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/com.pear.chromium.updater.plist" \
+/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL/updater/com.pear.chromium.updater.plist" \
   -o "$PEAR_TMP/com.pear.chromium.updater.plist" || die "failed to fetch updater LaunchAgent plist"
 
 /usr/bin/head -n1 "$PEAR_TMP/pear-updater.sh" | /usr/bin/grep -q '^#!' \
@@ -377,7 +377,7 @@ fi
 say "[6/6] registering hourly LaunchAgent"
 mkdir -p "$PEAR_AGENT_DIR"
 case "$PEAR_PROGRAM$PEAR_LOCAL" in
-  *'|'*|*'&'*|*'<'*|*'>'*|*'"'*|*'$'*|*$PEAR_NL*)
+  *'|'*|*'&'*|*'<'*|*'>'*|*'"'*|*"'"*|*'\'*|*'$'*|*$PEAR_NL*)
     die "install path contains unsafe characters for LaunchAgent plist: $PEAR_LOCAL" ;;
 esac
 /usr/bin/sed \

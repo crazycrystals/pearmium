@@ -846,7 +846,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1740,32 @@
+@@ -1005,6 +1740,34 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
@@ -875,6 +875,8 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    }
 +    PearCleanseBytes(key, kPearKeySize);
 +    rw_file.Close();
++    // Fail closed rather than silently appending plaintext when encryption is active.
++    return Status::Corruption(fname, "Refusing plaintext append while LevelDB encryption is enabled");
 +  }
    ASSIGN_OR_RETURN(base::File open_result,
                     filesystem_->OpenFile(path, base::File::FLAG_OPEN_ALWAYS |

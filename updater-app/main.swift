@@ -588,12 +588,18 @@ func installAfterExit(appPath raw: String, pid: pid_t, version: String?, relaunc
   // 3. REOPEN IT, WHATEVER HAPPENED - on the previous build if the install
   //    failed or rolled back. The user asked for a relaunch, so they get one.
   if runningInstances(appPath).isEmpty {
-    relaunch(appPath, arguments: relaunchArgs.isEmpty ? ["--restore-last-session"] : relaunchArgs)
+    let safeArgs = relaunchArgs.filter { arg in
+      arg == "--restore-last-session" || arg == "--restart" ||
+        arg == "--guest" || arg == "--incognito" ||
+        arg.hasPrefix("--profile-directory=")
+    }
+    relaunch(appPath, arguments: safeArgs.isEmpty ? ["--restore-last-session"] : safeArgs)
   }
 }
 
 func snooze(_ version: String?) {
-  guard let version = version else { return }
+  guard let version = version,
+        !version.contains("\t"), !version.contains("\n"), !version.contains("\r") else { return }
   // Same marker pear-updater.sh writes when it reminds: "<version>\t<epoch>".
   let line = "\(version)\t\(Int(Date().timeIntervalSince1970))"
   do {

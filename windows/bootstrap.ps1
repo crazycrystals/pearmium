@@ -91,11 +91,14 @@ try {
         $v = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Pearmium' -Name 'DedicatedIdentitySid' -ErrorAction Stop).DedicatedIdentitySid
         if ($null -ne $v) { $t2Sid = [string]$v }
       } catch { }
-      if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
-        $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
-        $profAcl.SetSecurityDescriptorSddlForm("O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)")
-        Set-Acl -LiteralPath $child.FullName -AclObject $profAcl
+      $profSddl = if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
+        "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)"
+      } else {
+        'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
       }
+      $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
+      $profAcl.SetSecurityDescriptorSddlForm($profSddl)
+      Set-Acl -LiteralPath $child.FullName -AclObject $profAcl
       continue
     }
     if ($child.Name -eq 'Dropbox') {

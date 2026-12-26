@@ -140,11 +140,14 @@ function Pear-SecureDataDir {
     Pear-AssertNoReparsePoint $child.FullName
     if ($child.Name -eq 'Profiles') {
       $t2Sid = Pear-RegValue 'DedicatedIdentitySid' ''
-      if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
-        $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
-        $profAcl.SetSecurityDescriptorSddlForm("O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)")
-        Set-Acl -LiteralPath $child.FullName -AclObject $profAcl
+      $profSddl = if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
+        "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)"
+      } else {
+        'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
       }
+      $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
+      $profAcl.SetSecurityDescriptorSddlForm($profSddl)
+      Set-Acl -LiteralPath $child.FullName -AclObject $profAcl
       continue
     }
     if ($child.Name -eq 'Dropbox') {
@@ -732,6 +735,18 @@ try {
   $x = Join-Path $PEAR_STAGE ('x-' + $want)
   if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
   Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $xFull = [System.IO.Path]::GetFullPath($x).TrimEnd('\') + '\'
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+  try {
+    foreach ($entry in $archive.Entries) {
+      $dest = [System.IO.Path]::GetFullPath((Join-Path $x $entry.FullName))
+      if (-not $dest.StartsWith($xFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing zip entry outside extraction root: $($entry.FullName)"
+      }
+    }
+  } finally {
+    $archive.Dispose()
+  }
   [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $x)
   $top = @(Get-ChildItem -LiteralPath $x -Force)
   if ($top.Count -ne 1 -or $top[0].Name -ne $p.top -or -not $top[0].PSIsContainer) { throw "zip does not contain exactly $($p.top)\" }

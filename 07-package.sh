@@ -179,30 +179,39 @@ echo "  patch provenance: $PEAR_PATCH_SRC @ $PEAR_PATCH_COMMIT"
 PEAR_MIN_MACOS=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("LSMinimumSystemVersion",""))' "$PEAR_APP/Contents/Info.plist" 2>/dev/null || true)
 PEAR_UPDATER_SH_SHA=$(sha256sum "$PEAR_ROOT/pear-updater.sh" | awk '{print $1}')
 PEAR_UPDATER_PLIST_SHA=$(sha256sum "$PEAR_ROOT/com.pear.chromium.updater.plist" | awk '{print $1}')
-cat > "$PEAR_DIST/manifest.json.tmp" <<PEAREOF
-{
-  "version": "$PEAR_VERSION",
-  "filename": "$(basename "$PEAR_TAR")",
-  "zip_filename": "$(basename "$PEAR_ZIP")",
-  "app_name": "$PEAR_APP_NAME",
-  "sha256": "$PEAR_SHA",
-  "size_bytes": $PEAR_SIZE,
-  "zip_sha256": "$PEAR_ZIP_SHA",
-  "zip_size_bytes": $PEAR_ZIP_SIZE,
-  "updater_sh_sha256": "$PEAR_UPDATER_SH_SHA",
-  "updater_plist_sha256": "$PEAR_UPDATER_PLIST_SHA",
-  "arch": "$PEAR_MAC_CPU",
-  "min_macos": "${PEAR_MIN_MACOS:-13.0}",
-  "built_at": "$(date -Is)",
-  "widevine": $PEAR_WV_OK,
-  "entitlements": $PEAR_ENT_N,
-  "signed": $PEAR_SIGNED,
-  "signing_cert_sha1": "$PEAR_CERT_SHA1",
-  "patch_source": "$PEAR_PATCH_SRC",
-  "patch_commit": "$PEAR_PATCH_COMMIT",
-  "source": "$PEAR_PATCH_SRC-patched chromium $PEAR_VERSION (patchset $PEAR_PATCH_COMMIT) cross-compiled on fedora 43"
+python3 - "$PEAR_DIST/manifest.json.tmp" "$PEAR_VERSION" "$(basename "$PEAR_TAR")" "$(basename "$PEAR_ZIP")" "$PEAR_APP_NAME" "$PEAR_SHA" "$PEAR_SIZE" "$PEAR_ZIP_SHA" "$PEAR_ZIP_SIZE" "$PEAR_UPDATER_SH_SHA" "$PEAR_UPDATER_PLIST_SHA" "$PEAR_MAC_CPU" "${PEAR_MIN_MACOS:-13.0}" "$(date -Is)" "$PEAR_WV_OK" "$PEAR_ENT_N" "$PEAR_SIGNED" "$PEAR_CERT_SHA1" "$PEAR_PATCH_SRC" "$PEAR_PATCH_COMMIT" <<'PYEOF'
+import json, sys
+(
+    out_path, version, filename, zip_filename, app_name, sha256, size_bytes,
+    zip_sha256, zip_size_bytes, upd_sh_sha, upd_plist_sha, arch, min_macos,
+    built_at, widevine, entitlements, signed, cert_sha1, patch_src, patch_commit
+) = sys.argv[1:]
+doc = {
+    "version": version,
+    "filename": filename,
+    "zip_filename": zip_filename,
+    "app_name": app_name,
+    "sha256": sha256,
+    "size_bytes": int(size_bytes),
+    "zip_sha256": zip_sha256,
+    "zip_size_bytes": int(zip_size_bytes),
+    "updater_sh_sha256": upd_sh_sha,
+    "updater_plist_sha256": upd_plist_sha,
+    "arch": arch,
+    "min_macos": min_macos,
+    "built_at": built_at,
+    "widevine": widevine == "true",
+    "entitlements": int(entitlements),
+    "signed": signed == "true",
+    "signing_cert_sha1": cert_sha1,
+    "patch_source": patch_src,
+    "patch_commit": patch_commit,
+    "source": f"{patch_src}-patched chromium {version} (patchset {patch_commit}) cross-compiled on fedora 43",
 }
-PEAREOF
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+PYEOF
 mv -f "$PEAR_DIST/manifest.json.tmp" "$PEAR_DIST/manifest.json"
 cat "$PEAR_DIST/manifest.json"
 

@@ -70,7 +70,7 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
 diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -1809,6 +1809,60 @@
+@@ -1809,6 +1809,77 @@
    return S_OK;
  }
  
@@ -126,6 +126,23 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  bool wer_excluded_ = false;
 +};
 +
++// Zeroes a mutable std::string safely on scope exit without caching a raw
++// pointer across mutations (e.g., PopFromStringFront) that may reallocate it.
++class ScopedZeroString {
++ public:
++  explicit ScopedZeroString(std::string* str) : str_(str) {}
++  ScopedZeroString(const ScopedZeroString&) = delete;
++  ScopedZeroString& operator=(const ScopedZeroString&) = delete;
++  ~ScopedZeroString() {
++    if (str_ && !str_->empty()) {
++      ::SecureZeroMemory(str_->data(), str_->size());
++    }
++  }
++
++ private:
++  std::string* str_;
++};
++
 +}  // namespace
 +
  HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
@@ -172,7 +189,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
    std::string plaintext_str;
    bool should_reencrypt = false;
-@@ -1934,9 +1984,12 @@
+@@ -1934,9 +1984,11 @@
        return kErrorCouldNotDecryptWithUserContext;
      }
      base::win::ScopedLocalAlloc output_freer(output.pbData);
@@ -180,8 +197,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
      std::string mutable_plaintext(reinterpret_cast<char*>(output.pbData),
                                    output.cbData);
-+    ScopedLockedSecret lock_mutable(mutable_plaintext.data(),
-+                                    mutable_plaintext.size());
++    ScopedZeroString zero_mutable(&mutable_plaintext);
  
      const std::string validation_data = PopFromStringFront(mutable_plaintext);
      if (validation_data.empty()) {

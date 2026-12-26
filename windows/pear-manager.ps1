@@ -68,10 +68,10 @@ function Pear-TestAdmin {
 }
 
 function Pear-GetInstallScript {
-  $here = Join-Path $PSScriptRoot 'install.ps1'
-  if (Test-Path -LiteralPath $here) { return $here }
   $upd = Join-Path $PEAR_UPD 'install.ps1'
   if (Test-Path -LiteralPath $upd) { return $upd }
+  $here = Join-Path $PSScriptRoot 'install.ps1'
+  if (Test-Path -LiteralPath $here) { return $here }
   return ''
 }
 

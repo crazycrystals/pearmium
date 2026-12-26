@@ -79,8 +79,9 @@ diff --git a/chrome/browser/upgrade_detector/get_installed_version_win.cc b/chro
 diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first_run/upgrade_util_win.cc
 --- a/chrome/browser/first_run/upgrade_util_win.cc
 +++ b/chrome/browser/first_run/upgrade_util_win.cc
-@@ -18,12 +18,14 @@
+@@ -18,12 +18,15 @@
  #include <string>
++#include <aclapi.h>
  
  #include "base/base_paths.h"
 +#include "base/base_paths_win.h"
@@ -103,7 +104,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  #include "base/win/registry.h"
  #include "base/win/scoped_bstr.h"
  #include "base/win/scoped_variant.h"
-@@ -403,6 +407,85 @@
+@@ -403,6 +407,104 @@
    return false;
  }
  
@@ -162,6 +163,25 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
 +  if (script_attrs == INVALID_FILE_ATTRIBUTES ||
 +      (script_attrs & (FILE_ATTRIBUTE_REPARSE_POINT |
 +                       FILE_ATTRIBUTE_DIRECTORY)) != 0) {
++    return false;
++  }
++  // Verify updater_dir and pear-notify.ps1 are owned by SYSTEM or Administrators.
++  auto is_admin_owned = [](const base::FilePath& p) -> bool {
++    PSID owner = nullptr;
++    PSECURITY_DESCRIPTOR sd = nullptr;
++    if (::GetNamedSecurityInfoW(p.value().c_str(), SE_FILE_OBJECT,
++                                OWNER_SECURITY_INFORMATION, &owner, nullptr,
++                                nullptr, nullptr, &sd) != ERROR_SUCCESS ||
++        !sd) {
++      return false;
++    }
++    const bool ok = owner &&
++                    (::IsWellKnownSid(owner, WinLocalSystemSid) ||
++                     ::IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
++    ::LocalFree(sd);
++    return ok;
++  };
++  if (!is_admin_owned(updater_dir) || !is_admin_owned(notify_script)) {
 +    return false;
 +  }
 +  base::FilePath sys_dir;

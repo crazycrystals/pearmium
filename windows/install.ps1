@@ -65,11 +65,13 @@ $PEAR_POLICY_SUBKEYS = @(
   'PolicyListMultipleSourceMergeList', 'PolicyDictionaryMultipleSourceMergeList',
   'URLBlocklist'
 )
+$pearProgDataUrl = ($env:ProgramData -replace '\\', '/').TrimEnd('/')
+$pearProgDrive = if ($pearProgDataUrl -match '^([A-Za-z]:)') { $Matches[1] } else { 'C:' }
 $PEAR_URL_BLOCKLIST = @(
-  'file:///C:/ProgramData/Pearmium/Profiles',
-  'file:///C:/PROGRA~3/Pearmium/Profiles',
-  'file:///C:/ProgramData/Pearmium/BrokerState',
-  'file:///C:/PROGRA~3/Pearmium/BrokerState'
+  "file:///$pearProgDataUrl/Pearmium/Profiles",
+  "file:///$pearProgDrive/PROGRA~3/Pearmium/Profiles",
+  "file:///$pearProgDataUrl/Pearmium/BrokerState",
+  "file:///$pearProgDrive/PROGRA~3/Pearmium/BrokerState"
 )
 $PEAR_POLICY_VALUES = @(
   'ApplicationBoundEncryptionEnabled', 'BlockExternalExtensions',
@@ -303,19 +305,29 @@ public static class PearmiumLsaHelper {
 
 function Pear-NewTier2Password {
   $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^*_-+='
-  $bytes = New-Object byte[] 40
+  $limit = [int](256 - (256 % $chars.Length))
   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-  try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-  $sb = New-Object System.Text.StringBuilder
-  # Guarantee complexity classes (upper, lower, digit, symbol) plus 36 random chars.
-  [void]$sb.Append('P')
-  [void]$sb.Append('m')
-  [void]$sb.Append('7')
-  [void]$sb.Append('!')
-  for ($i = 0; $i -lt 36; $i++) {
-    [void]$sb.Append($chars[$bytes[$i] % $chars.Length])
+  $buf = New-Object byte[] 1
+  $out = New-Object 'System.Collections.Generic.List[char]'
+  try {
+    # Guarantee complexity classes (upper, lower, digit, symbol) plus 36 unbiased random chars.
+    $out.Add([char]'P'); $out.Add([char]'m'); $out.Add([char]'7'); $out.Add([char]'!')
+    while ($out.Count -lt 40) {
+      $rng.GetBytes($buf)
+      if ($buf[0] -lt $limit) { $out.Add($chars[$buf[0] % $chars.Length]) }
+    }
+    # Fisher-Yates shuffle using rejection sampling so complexity chars are not fixed at index 0..3.
+    for ($i = $out.Count - 1; $i -gt 0; $i--) {
+      $mod = $i + 1
+      $sLimit = [int](256 - (256 % $mod))
+      do { $rng.GetBytes($buf) } while ($buf[0] -ge $sLimit)
+      $j = $buf[0] % $mod
+      $tmp = $out[$i]; $out[$i] = $out[$j]; $out[$j] = $tmp
+    }
+  } finally {
+    $rng.Dispose()
   }
-  return $sb.ToString()
+  return (-join $out)
 }
 
 function Pear-EnableDedicatedIdentity {
@@ -738,6 +750,7 @@ if (-not $isElevated) {
   if ($Cpu) { $a += @('-Cpu', $Cpu) }
   $quoteArg = {
     param([string]$v)
+    if ($v -match '[\r\n\0]') { throw 'invalid control character in argument' }
     # Escape backslashes before quotes and trailing backslashes per Win32 CommandLineToArgvW.
     $esc = [regex]::Replace($v, '(\\+)"', '$1$1\"')
     $esc = [regex]::Replace($esc, '(?<!\\)"', '\"')
@@ -893,6 +906,16 @@ if ($Uninstall) {
     foreach ($child in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -ErrorAction SilentlyContinue)) {
       if ($child.Name -in @('Profiles', 'Dropbox')) { continue }
       if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      $childHasReparse = $false
+      if ($child.PSIsContainer) {
+        foreach ($sub in @(Get-ChildItem -LiteralPath $child.FullName -Force -Recurse -ErrorAction SilentlyContinue)) {
+          if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { $childHasReparse = $true; break }
+        }
+      }
+      if ($childHasReparse) {
+        Write-Host "WARN: refusing to recursively delete data child containing reparse point: $($child.FullName)"
+        continue
+      }
       Remove-Item -LiteralPath $child.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
@@ -1049,6 +1072,7 @@ try {
   $svc = New-Object -ComObject Schedule.Service
   $svc.Connect()
   $svc.GetFolder('\Pearmium').GetTask('Pearmium Updater').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
+  $svc.GetFolder('\Pearmium').GetTask('Pearmium Notifier').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
 
   Write-Host 'Downloading and verifying Pearmium (about 200 MB)...'
   & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $upd -Force -Trigger install | Out-Host

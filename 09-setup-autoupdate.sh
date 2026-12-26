@@ -12,7 +12,7 @@ PEAR_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$PEAR_SCRIPTS/lib/common.sh"
 PEAR_CSREQ_SRC="$PEAR_SCRIPTS/signing/pearmium-designated.csreq"
 # Pinned designated requirement; changing either orphans saved Login Keychain items.
-PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
+PEAR_EXPECT_ID='org.chromium.Chromium'
 PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_LOCAL/stage" "$PEAR_AGENT_DIR"
@@ -43,15 +43,9 @@ esac
 PEAR_BASEURL="${PEAR_ENV_BASEURL:-$(pear_conf_get PEAR_BASEURL)}"
 PEAR_BASEURL="${PEAR_BASEURL:-https://$PEAR_DOMAIN}"
 PEAR_BASEURL="${PEAR_BASEURL%/}"
-case "$PEAR_BASEURL" in
-  https://*[!A-Za-z0-9._:/-]*)
-    die "PEAR_BASEURL contains disallowed characters: $PEAR_BASEURL"
-    ;;
-  https://*) ;;
-  *)
-    die "PEAR_BASEURL must use https:// (got '$PEAR_BASEURL')"
-    ;;
-esac
+if ! printf '%s' "$PEAR_BASEURL" | /usr/bin/grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+  die "PEAR_BASEURL must be an https:// origin without path or unsafe characters (got '$PEAR_BASEURL')"
+fi
 PEAR_IDENTITY="${PEAR_IDENTITY:-$(pear_conf_get PEAR_IDENTITY)}"
 case "$PEAR_IDENTITY" in
   *"'"*|*'"'*|*'$'*|*'`'*|*'\'*)
@@ -64,8 +58,8 @@ say "[1/6] checking the endpoint serves what the updater needs"
 # The updater's own transport, tested the way it uses it. -f turns an HTTP error
 # into a failure, and there is no -k: an unverifiable certificate fails here
 # rather than on the first unattended run. Expect 200 200 404 206.
-pear_code() { curl -s --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}' --max-time 30 "$@" || echo 000; }
-pear_manifest=$(curl -fsS --proto '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
+pear_code() { curl -s --proto '=https' --proto-redir '=https' --tlsv1.2 -o /dev/null -w '%{http_code}' --max-time 30 "$@" || echo 000; }
+pear_manifest=$(curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json") \
   || die "cannot fetch $PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.json (DNS, TLS or server problem)"
 pear_artifact=$(PEAR_JSON="$pear_manifest" /usr/bin/osascript -l JavaScript - <<'PEARJXA'
 ObjC.import("Foundation");
@@ -140,7 +134,9 @@ if xcrun --find swiftc > /dev/null 2>&1; then
     warn "    signing identity '${PEAR_IDENTITY:-<none>}' not found - signing ad-hoc"
   fi
   pear_build=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-updater.XXXXXX")
-  if "$PEAR_SCRIPTS/updater-app/build.sh" "$pear_build" "$pear_sign_id" > "$pear_build.log" 2>&1; then
+  pear_build_log=$(mktemp "${TMPDIR:-/tmp}/pearmium-updater-log.XXXXXX")
+  chmod 600 "$pear_build_log"
+  if "$PEAR_SCRIPTS/updater-app/build.sh" "$pear_build" "$pear_sign_id" > "$pear_build_log" 2>&1; then
     # Never swap the bundle out from under a running instance: it may be in the
     # middle of a Restart & Update, with the browser already closed.
     for pear_i in $(seq 1 90); do
@@ -158,12 +154,12 @@ if xcrun --find swiftc > /dev/null 2>&1; then
     if /usr/bin/codesign --verify --strict "$PEAR_HELPER" && [ -x "$PEAR_HELPER_EXE" ]; then
       pear_helper_ok=1
       say "    $(/usr/bin/codesign -d -r- "$PEAR_HELPER" 2>&1 | sed -n 's/^designated => //p')"
-      rm -f "$pear_build.log"
+      rm -f "$pear_build_log"
     else
       warn "    the installed app does not verify - keeping the script launcher"
     fi
   else
-    warn "    building the app failed (log: $pear_build.log) - keeping the script launcher"
+    warn "    building the app failed (log: $pear_build_log) - keeping the script launcher"
   fi
   rm -rf "$pear_build"
 else

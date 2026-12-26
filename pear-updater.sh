@@ -47,8 +47,24 @@ if [ -n "${PEAR_BASEURL:-}" ]; then
     PEAR_BASEURL=""
   fi
 fi
+if [ -n "${PEAR_INSTALL_DIR:-}" ]; then
+  case "$PEAR_INSTALL_DIR" in
+    /*)
+      case "$PEAR_INSTALL_DIR" in
+        *"/.."*|*"../"*|*"
+"*) PEAR_INSTALL_DIR="" ;;
+      esac ;;
+    *) PEAR_INSTALL_DIR="" ;;
+  esac
+fi
+if [ -n "${PEAR_PROFILE_DIR:-}" ]; then
+  if ! printf '%s' "$PEAR_PROFILE_DIR" | /usr/bin/grep -Eq '^[A-Za-z0-9._ -]+$'; then
+    PEAR_PROFILE_DIR=""
+  fi
+fi
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_STAGE"
+chmod 700 "$PEAR_LOCAL" "$PEAR_STAGE"
 exec >> "$PEAR_LOG" 2>&1
 
 
@@ -110,7 +126,7 @@ case "$PEAR_ARCH" in
 esac
 
 pear_curl() {
-  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --max-time 1800 --retry 2 --retry-delay 3 "$@"
+  /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 1800 --retry 2 --retry-delay 3 "$@"
 }
 
 pear_json_get() {
@@ -134,7 +150,7 @@ function run(argv) {
 PEARJXA
 }
 
-PEAR_EXPECT_ID='identifier "org.chromium.Chromium"'
+PEAR_EXPECT_ID='org.chromium.Chromium'
 PEAR_EXPECT_LEAF='26f714531624b1b35f859bfc19188c2ece6608c8'
 PEAR_MAC_SIGNER_PUBKEY='MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy1AIzCfkxBlyD8C+Zls8pGC92fR2+q8TKvuSLRcew8h3EuiTbk3h1Tm73y0fJoHaD4/eCfhwbFkgKspDfUgBhvZlNIIg5oHgJfaoIc+6SPpTVWGEdO4g0sKJ0CmK0NvdFWnW4u8IbJrpqJzRK8AD/C8zRjBLP26XktxQGvWvILNygtg/VylCub9mvaUu+2Nf0eXpn9xFDwi1Q4Rsl0Ecd14mNwPF4XtAAJe8l15jNAMAUgsk/qGhgvzSj6rmioqBmK9R9RJSR8kWNXuSCJwlzMqJkDkTFzKgeUsnnT7HTOAeIuo4AJGkiVQu/u1Da/UpCQnbNyejWZ5EuLOUZ9x0vb0ig/8Ob2L+ehaD5f/vKcofsSjVk1JfOpmXEx4ijeKRnjU3rZEJSO6stqGCBl9Xxk1dli3Y0mEaBq0Vm6Gkk61vM/dDEjP/WAfzYO2PynIi5xD2t4MF63QljSA0QPCDFTBb4aXV6uQ+r7N1w3HZMmLiDicKz56BRrOlAHOE+lfdAgMBAAE='
 
@@ -171,7 +187,7 @@ pear_fetch_status()   { pear_curl "$PEAR_BASEURL/status.json"; }
 # Resumable artifact download; caller verifies sha256 before promoting .part.
 pear_fetch_artifact() {
   local pear_rc
-  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 -C - --max-time 1800 --retry 2 --retry-delay 3 \
+  /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - --max-time 1800 --retry 2 --retry-delay 3 \
     -o "$2" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$1"
   pear_rc=$?
   # Let sha256 handle partial/416 cases (curl 22 = HTTP 416 already complete, 33 = range unsupported).
@@ -274,7 +290,9 @@ pear_ready_clear() {
 
 pear_on_exit() {
   local rc=$? key marker mkey mts now
-  rm -rf "$PEAR_LOCK"
+  if [ "$(cat "$PEAR_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$PEAR_LOCK"
+  fi
   [ "$rc" = 1 ] || return 0
   # Whatever failed, the browser must stop offering this update.
   pear_ready_clear "run failed"

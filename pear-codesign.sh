@@ -24,7 +24,7 @@ pear_codesign_bundle() {
   local pear_id pear_extra
   if [ -n "$pear_identity" ]; then
     pear_id="$pear_identity"
-    if [ "${PEAR_HARDENED:-0}" = "1" ]; then
+    if [ "${PEAR_HARDENED:-1}" = "1" ]; then
       pear_extra=(--options runtime --timestamp)
       pear_say "signing as '$pear_identity' (hardened runtime ON - entitlements now matter)"
     else
@@ -55,7 +55,7 @@ pear_codesign_bundle() {
   pear_say "1/5 nested dylibs / .so"
   local pear_n=0
   while IFS= read -r -d '' pear_lib; do
-    _pear_sign_one "$pear_lib" || pear_warn "sign failed: $pear_lib"
+    _pear_sign_one "$pear_lib" || { pear_warn "sign failed: $pear_lib"; return 1; }
     pear_n=$((pear_n+1))
   done < <(find "$pear_app" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 2>/dev/null)
   echo "      signed $pear_n libraries"
@@ -69,14 +69,14 @@ pear_codesign_bundle() {
       *"(GPU).app")      pear_e="$pear_entdir/helper-gpu-entitlements.plist" ;;
     esac
     echo "      $(basename "$pear_helper")"
-    _pear_sign_one "$pear_helper" "$pear_e" || pear_warn "sign failed: $pear_helper"
+    _pear_sign_one "$pear_helper" "$pear_e" || { pear_warn "sign failed: $pear_helper"; return 1; }
   done < <(find "$pear_app/Contents/Frameworks" -type d -name '*.app' -print0 2>/dev/null)
 
   # 3. any other nested Mach-O executables (crashpad_handler, app_mode_loader...)
   pear_say "3/5 other nested executables"
   while IFS= read -r -d '' pear_exe; do
     if /usr/bin/file -b "$pear_exe" 2>/dev/null | grep -q 'Mach-O.*executable'; then
-      _pear_sign_one "$pear_exe" || pear_warn "sign failed: $pear_exe"
+      _pear_sign_one "$pear_exe" || { pear_warn "sign failed: $pear_exe"; return 1; }
     fi
   done < <(find "$pear_app/Contents" -type f -perm -u+x \
              ! -name '*.dylib' ! -name '*.so' -print0 2>/dev/null)
@@ -85,7 +85,7 @@ pear_codesign_bundle() {
   pear_say "4/5 frameworks"
   while IFS= read -r -d '' pear_fw; do
     echo "      $(basename "$pear_fw")"
-    _pear_sign_one "$pear_fw" || pear_warn "sign failed: $pear_fw"
+    _pear_sign_one "$pear_fw" || { pear_warn "sign failed: $pear_fw"; return 1; }
   done < <(find "$pear_app/Contents/Frameworks" -maxdepth 1 -type d -name '*.framework' -print0 2>/dev/null)
 
   # 5. finally the outer bundle

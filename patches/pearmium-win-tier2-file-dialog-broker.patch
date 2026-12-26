@@ -75,7 +75,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2079,1118 @@
+@@ -2063,9 +2079,1135 @@
    return S_OK;
  }
  
@@ -530,6 +530,8 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
 +      info.nNumberOfLinks != 1 ||
 +      !CopyHandleToHandle(src.get(), dst.get(), /*budget=*/nullptr)) {
++    dst.Close();
++    ::DeleteFileW(final_dest.value().c_str());
 +    return false;
 +  }
 +  {
@@ -1022,6 +1024,21 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    return ::ShellExecuteExW(&sei) != FALSE;
 +  }
 +  if (action == "open_item" || action == "open_folder") {
++    const DWORD attrs = ::GetFileAttributesW(target.value().c_str());
++    if (attrs == INVALID_FILE_ATTRIBUTES ||
++        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++      return false;
++    }
++    if (action == "open_folder") {
++      if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
++        return false;
++      }
++    } else {
++      if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
++          !IsAllowedOpenExtension(target)) {
++        return false;
++      }
++    }
 +    SHELLEXECUTEINFOW sei = {};
 +    sei.cbSize = sizeof(sei);
 +    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;

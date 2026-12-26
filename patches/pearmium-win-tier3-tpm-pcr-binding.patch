@@ -23,7 +23,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include <ntsecapi.h>
  #include <oleauto.h>
  #include <propsys.h>
-@@ -1859,6 +1861,309 @@
+@@ -1859,6 +1861,339 @@
    bool wer_excluded_ = false;
  };
  
@@ -82,17 +82,21 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +        NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
 +    if (SUCCEEDED(st)) {
 +      DWORD key_len = 2048;
-+      ::NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY,
-+                          reinterpret_cast<PBYTE>(&key_len), sizeof(key_len),
-+                          0);
-+      DWORD key_usage = NCRYPT_ALLOW_DECRYPT_FLAG;
-+      ::NCryptSetProperty(key, NCRYPT_KEY_USAGE_PROPERTY,
-+                          reinterpret_cast<PBYTE>(&key_usage),
-+                          sizeof(key_usage), 0);
++      st = ::NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY,
++                               reinterpret_cast<PBYTE>(&key_len),
++                               sizeof(key_len), 0);
++      if (SUCCEEDED(st)) {
++        DWORD key_usage = NCRYPT_ALLOW_DECRYPT_FLAG;
++        st = ::NCryptSetProperty(key, NCRYPT_KEY_USAGE_PROPERTY,
++                                 reinterpret_cast<PBYTE>(&key_usage),
++                                 sizeof(key_usage), 0);
++      }
 +      // Bind key release to the selected TPM 2.0 PCR bitmask (default PCR 7).
-+      st = ::NCryptSetProperty(
-+          key, NCRYPT_PCP_PLATFORM_BINDING_PCRMASK_PROPERTY,
-+          reinterpret_cast<PBYTE>(&pcr_mask), sizeof(pcr_mask), 0);
++      if (SUCCEEDED(st)) {
++        st = ::NCryptSetProperty(
++            key, NCRYPT_PCP_PLATFORM_BINDING_PCRMASK_PROPERTY,
++            reinterpret_cast<PBYTE>(&pcr_mask), sizeof(pcr_mask), 0);
++      }
 +      if (SUCCEEDED(st)) {
 +        st = ::NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
 +      }
@@ -144,6 +148,8 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +bool AesGcmCrypt(bool encrypt,
 +                 const BYTE* key_bytes,
 +                 const BYTE* nonce,
++                 const BYTE* aad_bytes,
++                 DWORD aad_len,
 +                 const BYTE* in_bytes,
 +                 DWORD in_len,
 +                 std::vector<BYTE>* out_bytes,
@@ -172,6 +178,10 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  BCRYPT_INIT_AUTH_MODE_INFO(auth_info);
 +  auth_info.pbNonce = const_cast<PUCHAR>(nonce);
 +  auth_info.cbNonce = kAesGcmNonceSize;
++  if (aad_bytes && aad_len > 0) {
++    auth_info.pbAuthData = const_cast<PUCHAR>(aad_bytes);
++    auth_info.cbAuthData = aad_len;
++  }
 +  auth_info.pbTag = tag_bytes;
 +  auth_info.cbTag = kAesGcmTagSize;
 +
@@ -253,9 +263,20 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  }
 +  wrapped_cek.resize(wrapped_len);
 +
++  std::string aad;
++  aad.reserve(sizeof(kTpmPcrMagic) + 4 + 4 + wrapped_cek.size() + 4);
++  aad.append(kTpmPcrMagic, sizeof(kTpmPcrMagic));
++  AppendU32LE(&aad, static_cast<uint32_t>(pcr_mask));
++  AppendU32LE(&aad, static_cast<uint32_t>(wrapped_cek.size()));
++  aad.append(reinterpret_cast<const char*>(wrapped_cek.data()),
++             wrapped_cek.size());
++  AppendU32LE(&aad, static_cast<uint32_t>(plain_len));
++
 +  std::vector<BYTE> ct;
-+  if (!AesGcmCrypt(/*encrypt=*/true, cek.data(), nonce.data(), plain, plain_len,
-+                   &ct, tag.data())) {
++  if (!AesGcmCrypt(/*encrypt=*/true, cek.data(), nonce.data(),
++                   reinterpret_cast<const BYTE*>(aad.data()),
++                   static_cast<DWORD>(aad.size()), plain, plain_len, &ct,
++                   tag.data())) {
 +    return false;
 +  }
 +
@@ -326,8 +347,17 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +      cek_len != kAes256KeySize) {
 +    return false;
 +  }
-+  return AesGcmCrypt(/*encrypt=*/false, cek.data(), nonce, cur, ct_len,
-+                     out_plain, tag);
++  std::string aad;
++  aad.reserve(sizeof(kTpmPcrMagic) + 4 + 4 + wrapped_len + 4);
++  aad.append(kTpmPcrMagic, sizeof(kTpmPcrMagic));
++  AppendU32LE(&aad, pcr_mask);
++  AppendU32LE(&aad, wrapped_len);
++  aad.append(reinterpret_cast<const char*>(wrapped_cek), wrapped_len);
++  AppendU32LE(&aad, ct_len);
++  return AesGcmCrypt(/*encrypt=*/false, cek.data(), nonce,
++                     reinterpret_cast<const BYTE*>(aad.data()),
++                     static_cast<DWORD>(aad.size()), cur, ct_len, out_plain,
++                     tag);
 +}
 +
  }  // namespace

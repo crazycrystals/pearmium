@@ -26,6 +26,7 @@ def main():
     if os.path.exists(KEY) or os.path.exists(CRT):
         sys.exit("refusing: %s already exists (re-keying orphans every installed updater)" % PEAR_DIR)
     os.makedirs(PEAR_DIR, mode=0o700, exist_ok=True)
+    os.chmod(PEAR_DIR, 0o700)
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Pearmium Windows Signing")])

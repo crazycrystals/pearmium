@@ -395,7 +395,8 @@ echo "=== [1/6] depot_tools ==="
 if [ ! -d "$PEAR_DEPOT/.git" ]; then
   git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$PEAR_DEPOT"
 fi
-git config --global --add safe.directory '*' || true
+git config --global --add safe.directory "$PEAR_DEPOT" || true
+git config --global --add safe.directory "$PEAR_SRC" || true
 
 echo "=== [2/6] resolve acquisition mode (requested: $PEAR_SOURCE_MODE) ==="
 if [ "$PEAR_SOURCE_MODE" = "auto" ]; then
