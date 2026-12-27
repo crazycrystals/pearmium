@@ -1,0 +1,141 @@
+Pearmium MIT-licensed Container Tabs tab-strip context-menu submenu.
+
+Adds a dynamic "Open Tab in Container" submenu to TabMenuModel backed by
+containers::GetContainersFromPrefs(), plus New Temporary Container and
+Manage Containers... (chrome://pearmium-containers). Zero GPL-3.0 code.
+
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -175,4 +175,7 @@
+ 
+     deps = [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
+       ":tab_menu",
+       ":tab_model",
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.h b/chrome/browser/ui/tabs/tab_menu_model.h
+--- a/chrome/browser/ui/tabs/tab_menu_model.h
++++ b/chrome/browser/ui/tabs/tab_menu_model.h
+@@ -89,4 +89,6 @@
+   std::unique_ptr<ui::SimpleMenuModel> contextual_tasks_tab_sub_menu_model_;
+   std::unique_ptr<ui::SimpleMenuModel> send_tab_to_self_submenu_;
++  std::unique_ptr<ui::SimpleMenuModel::Delegate> container_tab_submenu_delegate_;
++  std::unique_ptr<ui::SimpleMenuModel> container_tab_submenu_;
+ 
+   // `tab_strip_` needs to outlive this class.
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/tab_menu_model.cc
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -12,4 +12,16 @@
+ #include "base/functional/bind.h"
+ #include "base/i18n/rtl.h"
+ #include "base/metrics/user_metrics.h"
++#include "base/strings/utf_string_conversions.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/default_containers_list.h"
++#include "brave/components/containers/core/browser/prefs.h"
++#include "brave/components/containers/core/browser/temporary_container.h"
++#include "chrome/browser/ui/browser_navigator.h"
++#include "chrome/browser/ui/browser_navigator_params.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
++#endif
+ #include "build/build_config.h"
+@@ -700,4 +711,93 @@
+   SetEnabledAt(GetItemCount() - 1,
+                tab_strip_->IsContextMenuCommandEnabled(
+                    context_tab, TabStripModel::CommandCloseTabsToRight));
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (num_tabs == 1 && context_tab_ptr && !tab_strip_->profile()->IsOffTheRecord()) {
++    class ContainerTabMenuDelegate : public ui::SimpleMenuModel::Delegate {
++     public:
++      ContainerTabMenuDelegate(Profile* profile,
++                               BrowserWindowInterface* browser,
++                               const GURL& url)
++          : profile_(profile), browser_(browser), url_(url) {}
++
++      void AddContainerId(std::string id) { ids_.push_back(std::move(id)); }
++
++      void ExecuteCommand(int command_id, int /*event_flags*/) override {
++        if (command_id == kManageCmd) {
++          NavigateParams nav(browser_, GURL("chrome://pearmium-containers"),
++                             ui::PAGE_TRANSITION_LINK);
++          nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
++          Navigate(&nav);
++          return;
++        }
++        std::string container_id;
++        const bool is_temp = (command_id == kTempCmd);
++        if (is_temp) {
++          container_id = containers::CreateTemporaryContainer()->id;
++        } else if (command_id >= kFirstCmd &&
++                   static_cast<size_t>(command_id - kFirstCmd) < ids_.size()) {
++          container_id = ids_[command_id - kFirstCmd];
++        }
++        if (container_id.empty() || !url_.is_valid() ||
++            !url_.SchemeIsHTTPOrHTTPS()) {
++          return;
++        }
++        auto partition_config = content::StoragePartitionConfig::Create(
++            profile_, containers::kContainersStoragePartitionDomain,
++            container_id, is_temp);
++        auto site_instance = content::SiteInstance::CreateForFixedStoragePartition(
++            profile_, url_, partition_config);
++        NavigateParams nav(browser_, url_, ui::PAGE_TRANSITION_LINK);
++        nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
++        nav.source_site_instance = site_instance;
++        nav.initiator_origin = url::Origin();
++        Navigate(&nav);
++      }
++
++      static constexpr int kFirstCmd = 1;
++      static constexpr int kTempCmd = 1000;
++      static constexpr int kManageCmd = 1001;
++
++     private:
++      raw_ptr<Profile> profile_;
++      raw_ptr<BrowserWindowInterface> browser_;
++      GURL url_;
++      std::vector<std::string> ids_;
++    };
++
++    content::WebContents* wc = context_tab_ptr->GetContents();
++    if (wc && wc->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++      auto menu_delegate = std::make_unique<ContainerTabMenuDelegate>(
++          tab_strip_->profile(),
++          tab_strip_->delegate()->GetBrowserWindowInterface(),
++          wc->GetLastCommittedURL());
++      container_tab_submenu_ =
++          std::make_unique<ui::SimpleMenuModel>(menu_delegate.get());
++      auto list =
++          containers::GetContainersFromPrefs(*tab_strip_->profile()->GetPrefs());
++      if (list.empty()) {
++        list = containers::CreateDefaultContainersList();
++      }
++      int next_cmd = ContainerTabMenuDelegate::kFirstCmd;
++      for (const auto& c : list) {
++        if (!c || c->id.empty()) {
++          continue;
++        }
++        container_tab_submenu_->AddItem(next_cmd++, base::UTF8ToUTF16(c->name));
++        menu_delegate->AddContainerId(c->id);
++      }
++      container_tab_submenu_->AddSeparator(ui::NORMAL_SEPARATOR);
++      container_tab_submenu_->AddItem(ContainerTabMenuDelegate::kTempCmd,
++                                      u"New Temporary Container");
++      container_tab_submenu_->AddItem(ContainerTabMenuDelegate::kManageCmd,
++                                      u"Manage Containers...");
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddSubMenu(50665, u"Reopen Tab in Container",
++                 container_tab_submenu_.get());
++      // Keep delegate alive for the lifetime of this menu model.
++      container_tab_submenu_delegate_ = std::move(menu_delegate);
++    }
++  }
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
+ }
