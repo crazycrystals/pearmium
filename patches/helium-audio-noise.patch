@@ -94,7 +94,7 @@ diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.c
  #include "media/base/audio_glitch_info.h"
  #include "third_party/blink/public/platform/platform.h"
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
-@@ -649,7 +650,18 @@
+@@ -649,7 +650,21 @@
      DCHECK(rendered_buffer);
      if (!rendered_buffer) {
        return;
@@ -103,12 +103,15 @@ diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.c
 +      const std::string key =
 +          GetExecutionContext()->GetSecurityOrigin()->ToString().Utf8();
 +      const uint64_t token = DeriveHeliumToken(HeliumNoiseFeature::kAudio, key);
++      std::vector<base::span<float>> channels;
++      channels.reserve(rendered_buffer->numberOfChannels());
 +      for (unsigned ch = 0; ch < rendered_buffer->numberOfChannels(); ++ch) {
 +        NotShared<DOMFloat32Array> data = rendered_buffer->getChannelData(ch);
 +        if (data && data->Data()) {
-+          ApplyHeliumAudioFloatJitter(data->AsSpan(), token);
++          channels.push_back(data->AsSpan());
 +        }
 +      }
++      ApplyHeliumAudioBufferJitter(channels, token);
 +    }
  
      // Call the offline rendering completion event listener.

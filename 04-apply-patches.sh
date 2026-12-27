@@ -244,6 +244,7 @@ apply_pear_patch "$PEAR_PATCHES/helium-noise-core.patch"
 apply_pear_patch "$PEAR_PATCHES/helium-canvas-noise.patch"
 apply_pear_patch "$PEAR_PATCHES/helium-audio-noise.patch"
 apply_pear_patch "$PEAR_PATCHES/helium-hardware-concurrency.patch"
+apply_pear_patch "$PEAR_PATCHES/helium-token-store.patch"
 
 # Chromium 156+ v8/BUILD.gn regression: snapshot_blob.bin needs :v8_snapshot in public_deps.
 if grep -qF '":v8_snapshot"' "$PEAR_SRC/v8/BUILD.gn"; then

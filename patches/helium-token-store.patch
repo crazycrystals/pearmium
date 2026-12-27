@@ -1,0 +1,226 @@
+Helium-style browser-side per-site anti-fingerprinting token store.
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -637,4 +637,6 @@
+     "browser_child_process_host_impl_receiver_bindings.cc",
+     "browser_context.cc",
++    "helium_noise_token_store.cc",
++    "helium_noise_token_store.h",
+     "browser_context_impl.cc",
+     "browser_context_impl.h",
+diff --git a/content/browser/helium_noise_token_store.h b/content/browser/helium_noise_token_store.h
+new file mode 100644
+--- /dev/null
++++ b/content/browser/helium_noise_token_store.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Cleanroom implementation: written independently from a high-level behavioral
++// specification only, with no reference to Helium (GPLv3) source code or patches.
++
++#ifndef CONTENT_BROWSER_HELIUM_NOISE_TOKEN_STORE_H_
++#define CONTENT_BROWSER_HELIUM_NOISE_TOKEN_STORE_H_
++
++#include <cstdint>
++#include <map>
++
++#include "base/supports_user_data.h"
++#include "content/common/content_export.h"
++#include "content/public/browser/storage_partition_config.h"
++
++namespace net {
++class SchemefulSite;
++}
++
++namespace content {
++
++class BrowserContext;
++
++struct CONTENT_EXPORT HeliumNoiseTokens {
++  uint64_t canvas = 0;
++  uint64_t audio = 0;
++  uint64_t hardware = 0;
++};
++
++// Per-BrowserContext in-memory token store keyed by StoragePartitionConfig.
++// Derives distinct per-site, per-feature 64-bit tokens via SHA-256 over the
++// partition's random session seed and serialized top-level SchemefulSite.
++class CONTENT_EXPORT HeliumNoiseTokenStore
++    : public base::SupportsUserData::Data {
++ public:
++  HeliumNoiseTokenStore();
++  ~HeliumNoiseTokenStore() override;
++
++  HeliumNoiseTokenStore(const HeliumNoiseTokenStore&) = delete;
++  HeliumNoiseTokenStore& operator=(const HeliumNoiseTokenStore&) = delete;
++
++  static HeliumNoiseTokenStore* FromBrowserContext(BrowserContext* context);
++
++  // Returns derived tokens for |site| in |partition_config|. Opaque sites
++  // always receive fresh random tokens so they are never linked together.
++  HeliumNoiseTokens GetTokensForSite(
++      const StoragePartitionConfig& partition_config,
++      const net::SchemefulSite& site);
++
++  // Erases session tokens for a single storage partition (or all partitions).
++  void ClearForStoragePartition(const StoragePartitionConfig& partition_config);
++  void ClearAll();
++
++ private:
++  struct PartitionSeeds {
++    uint64_t canvas = 0;
++    uint64_t audio = 0;
++    uint64_t hardware = 0;
++  };
++
++  PartitionSeeds& GetOrCreateSeeds(
++      const StoragePartitionConfig& partition_config);
++
++  std::map<StoragePartitionConfig, PartitionSeeds> seeds_;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_HELIUM_NOISE_TOKEN_STORE_H_
+diff --git a/content/browser/helium_noise_token_store.cc b/content/browser/helium_noise_token_store.cc
+new file mode 100644
+--- /dev/null
++++ b/content/browser/helium_noise_token_store.cc
+@@ -0,0 +1,101 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Cleanroom implementation: written independently from a high-level behavioral
++// specification only, with no reference to Helium (GPLv3) source code or patches.
++
++#include "content/browser/helium_noise_token_store.h"
++
++#include <array>
++#include <cstring>
++#include <memory>
++#include <string>
++
++#include "base/rand_util.h"
++#include "content/public/browser/browser_context.h"
++#include "crypto/hash.h"
++#include "net/base/schemeful_site.h"
++
++namespace content {
++namespace {
++
++const void* const kHeliumNoiseTokenStoreKey = &kHeliumNoiseTokenStoreKey;
++
++uint64_t DeriveFeatureToken(uint64_t seed,
++                            uint8_t feature_tag,
++                            const std::string& serialized_site) {
++  crypto::hash::Hasher hasher(crypto::hash::kSha256);
++  uint8_t seed_bytes[8] = {};
++  std::memcpy(seed_bytes, &seed, sizeof(seed_bytes));
++  hasher.Update(seed_bytes);
++  hasher.Update(base::span_from_ref(feature_tag));
++  hasher.Update(base::as_byte_span(serialized_site));
++  std::array<uint8_t, crypto::hash::kSha256Size> digest = {};
++  hasher.Finish(digest);
++  uint64_t out = 0;
++  std::memcpy(&out, digest.data(), sizeof(out));
++  return out | 1ULL;
++}
++
++}  // namespace
++
++HeliumNoiseTokenStore::HeliumNoiseTokenStore() = default;
++HeliumNoiseTokenStore::~HeliumNoiseTokenStore() = default;
++
++// static
++HeliumNoiseTokenStore* HeliumNoiseTokenStore::FromBrowserContext(
++    BrowserContext* context) {
++  if (!context) {
++    return nullptr;
++  }
++  auto* store = static_cast<HeliumNoiseTokenStore*>(
++      context->GetUserData(kHeliumNoiseTokenStoreKey));
++  if (!store) {
++    auto owned = std::make_unique<HeliumNoiseTokenStore>();
++    store = owned.get();
++    context->SetUserData(kHeliumNoiseTokenStoreKey, std::move(owned));
++  }
++  return store;
++}
++
++HeliumNoiseTokenStore::PartitionSeeds& HeliumNoiseTokenStore::GetOrCreateSeeds(
++    const StoragePartitionConfig& partition_config) {
++  auto [it, inserted] = seeds_.try_emplace(partition_config);
++  if (inserted) {
++    it->second.canvas = base::RandUint64() | 1ULL;
++    it->second.audio = base::RandUint64() | 1ULL;
++    it->second.hardware = base::RandUint64() | 1ULL;
++  }
++  return it->second;
++}
++
++HeliumNoiseTokens HeliumNoiseTokenStore::GetTokensForSite(
++    const StoragePartitionConfig& partition_config,
++    const net::SchemefulSite& site) {
++  if (site.opaque()) {
++    return HeliumNoiseTokens{
++        .canvas = base::RandUint64() | 1ULL,
++        .audio = base::RandUint64() | 1ULL,
++        .hardware = base::RandUint64() | 1ULL,
++    };
++  }
++  const PartitionSeeds& seeds = GetOrCreateSeeds(partition_config);
++  const std::string serialized = site.Serialize();
++  return HeliumNoiseTokens{
++      .canvas = DeriveFeatureToken(seeds.canvas, 0x01, serialized),
++      .audio = DeriveFeatureToken(seeds.audio, 0x02, serialized),
++      .hardware = DeriveFeatureToken(seeds.hardware, 0x03, serialized),
++  };
++}
++
++void HeliumNoiseTokenStore::ClearForStoragePartition(
++    const StoragePartitionConfig& partition_config) {
++  seeds_.erase(partition_config);
++}
++
++void HeliumNoiseTokenStore::ClearAll() {
++  seeds_.clear();
++}
++
++}  // namespace content
+diff --git a/content/browser/browsing_data/browsing_data_remover_impl.cc b/content/browser/browsing_data/browsing_data_remover_impl.cc
+--- a/content/browser/browsing_data/browsing_data_remover_impl.cc
++++ b/content/browser/browsing_data/browsing_data_remover_impl.cc
+@@ -16,6 +16,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
++#include "content/browser/helium_noise_token_store.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -363,7 +364,17 @@
+   remove_mask_ = remove_mask;
+   origin_type_mask_ = origin_type_mask;
+   storage_partition_config_ = filter_builder->GetStoragePartitionConfig();
+   failed_data_types_ = 0;
++
++  // Rotate session-scoped anti-fingerprinting noise tokens on data clear.
++  if (auto* noise_store =
++          HeliumNoiseTokenStore::FromBrowserContext(browser_context_)) {
++    if (storage_partition_config_.has_value()) {
++      noise_store->ClearForStoragePartition(*storage_partition_config_);
++    } else {
++      noise_store->ClearAll();
++    }
++  }
+ 
+   // Record the combined deletion of cookies and cache.
+   browsing_data::CookieOrCacheDeletionChoice choice =

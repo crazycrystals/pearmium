@@ -18,7 +18,7 @@ diff --git a/third_party/blink/renderer/platform/helium_noise.h b/third_party/bl
 new file mode 100644
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/helium_noise.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,72 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -31,6 +31,7 @@ new file mode 100644
 +
 +#include <cstdint>
 +#include <string_view>
++#include <vector>
 +
 +#include "base/containers/span.h"
 +#include "base/feature_list.h"
@@ -73,6 +74,9 @@ new file mode 100644
 +// Applies whole-buffer-hashed multiplicative jitter within +/-0.01%.
 +PLATFORM_EXPORT void ApplyHeliumAudioFloatJitter(base::span<float> samples,
 +                                                 uint64_t token);
++PLATFORM_EXPORT void ApplyHeliumAudioBufferJitter(
++    const std::vector<base::span<float>>& channels,
++    uint64_t token);
 +PLATFORM_EXPORT void ApplyHeliumAudioByteJitter(base::span<uint8_t> samples,
 +                                                uint64_t token);
 +
@@ -91,7 +95,7 @@ diff --git a/third_party/blink/renderer/platform/helium_noise.cc b/third_party/b
 new file mode 100644
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/helium_noise.cc
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,270 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -300,6 +304,32 @@ new file mode 100644
 +  }
 +}
 +
++void ApplyHeliumAudioBufferJitter(
++    const std::vector<base::span<float>>& channels,
++    uint64_t token) {
++  if (channels.empty()) {
++    return;
++  }
++  // Ingest all channels into a single digest before jittering any sample so
++  // modifying channel 1 alters the jitter applied to channel 0.
++  uint64_t buf_hash = token;
++  for (size_t ch = 0; ch < channels.size(); ++ch) {
++    buf_hash = HashBytes(buf_hash ^ static_cast<uint64_t>(ch),
++                         base::as_bytes(channels[ch]));
++  }
++  for (size_t ch = 0; ch < channels.size(); ++ch) {
++    base::span<float> samples = channels[ch];
++    const uint64_t ch_seed = SplitMix64(buf_hash ^ (static_cast<uint64_t>(ch) << 32));
++    for (size_t i = 0; i < samples.size(); ++i) {
++      const uint64_t h = SplitMix64(ch_seed ^ static_cast<uint64_t>(i));
++      const double unit =
++          (static_cast<double>(h & 0xFFFFFFULL) / 8388607.5) - 1.0;
++      samples[i] = static_cast<float>(static_cast<double>(samples[i]) *
++                                      (1.0 + unit * 0.0001));
++    }
++  }
++}
++
 +void ApplyHeliumAudioByteJitter(base::span<uint8_t> samples, uint64_t token) {
 +  if (samples.empty()) {
 +    return;
@@ -320,8 +350,9 @@ new file mode 100644
 +}
 +
 +unsigned GetHeliumHardwareConcurrency(unsigned real_cores, uint64_t token) {
-+  unsigned clamped = std::clamp(real_cores, 2u, 16u);
-+  clamped &= ~1u;  // Floor odd core counts to nearest even number.
++  // Floor odd core counts to the lower even integer first, then clamp [2, 16].
++  unsigned floored = real_cores & ~1u;
++  unsigned clamped = std::clamp(floored, 2u, 16u);
 +  unsigned candidates[3] = {clamped, clamped, clamped};
 +  size_t count = 1;
 +  if (clamped > 2u) {
