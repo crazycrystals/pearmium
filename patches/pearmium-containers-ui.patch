@@ -1,0 +1,155 @@
+Pearmium MIT-licensed Container Tabs link context-menu UI.
+
+Uses the vendored MPL-2.0 Brave Containers core/content libraries via
+//brave/components/containers/ to open links in isolated container
+StoragePartitionConfigs (Personal, Work, Social, School, or Temporary).
+Zero GPL-3.0 code used.
+
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -324,5 +324,11 @@
+ #define IDC_CONTENT_CONTEXT_OPENLINKSPLITVIEW 50111
+ #define IDC_CONTENT_CONTEXT_ADD_LINK_TO_READING_LIST 50112
+ #define IDC_CONTENT_CONTEXT_OPENLINK_ISOLATED 50113
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL 50114
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_WORK 50115
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SOCIAL 50116
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SCHOOL 50117
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP 50118
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SUBMENU 50119
+ // Image items.
+ #define IDC_CONTENT_CONTEXT_SAVEIMAGEAS 50120
+diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
+--- a/chrome/browser/renderer_context_menu/BUILD.gn
++++ b/chrome/browser/renderer_context_menu/BUILD.gn
+@@ -114,4 +114,7 @@
+ 
+     deps += [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
+       "//chrome/app:command_ids",
+       "//chrome/app:generated_resources",
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.h b/chrome/browser/renderer_context_menu/render_view_context_menu.h
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.h
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.h
+@@ -571,3 +571,4 @@
+   // Submenu that shows profiles to open a link in.
+   ui::SimpleMenuModel profile_link_submenu_model_;
++  ui::SimpleMenuModel container_link_submenu_model_;
+   bool multiple_profiles_open_;
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -10,2 +10,10 @@
+ #include "base/feature_list.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/default_containers_list.h"
++#include "brave/components/containers/core/browser/temporary_container.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
++#endif
+ #include "base/files/file_util.h"
+@@ -832,8 +838,10 @@
+   return id == IDC_CONTENT_CONTEXT_OPENLINKNEWTAB ||
+          id == IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW ||
+          id == IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD ||
+          id == IDC_CONTENT_CONTEXT_OPENLINK_ISOLATED ||
+          id == IDC_CONTENT_CONTEXT_OPENLINKSPLITVIEW ||
++         (id >= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL &&
++          id <= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP) ||
+          (id >= IDC_OPEN_LINK_IN_PROFILE_FIRST &&
+           id <= IDC_OPEN_LINK_IN_PROFILE_LAST);
+ }
+@@ -1159,5 +1167,6 @@
+       current_url_(render_frame_host.GetLastCommittedURL()),
+       main_frame_url_(render_frame_host.GetMainFrame()->GetLastCommittedURL()),
+       profile_link_submenu_model_(this),
++      container_link_submenu_model_(this),
+       multiple_profiles_open_(false),
+       protocol_handler_submenu_model_(this),
+@@ -2119,6 +2128,28 @@
+             features::IsRoundedIconsEnabled() ? kIncognitoIcon
+                                               : kIncognitoRefreshMenuOldIcon);
+       }
+     }
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++    if (show_open_in_new_tab && params_.link_url.SchemeIsHTTPOrHTTPS() &&
++        !GetProfile()->IsOffTheRecord()) {
++      container_link_submenu_model_.Clear();
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL, u"Personal");
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_WORK, u"Work");
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SOCIAL, u"Social");
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SCHOOL, u"School");
++      container_link_submenu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP,
++          u"New Temporary Container");
++      menu_model_.AddSubMenu(IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SUBMENU,
++                             u"Open Link in Container",
++                             &container_link_submenu_model_);
++    }
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
+ 
+     bool isolated_mode_enabled =
+@@ -3689,7 +3714,12 @@
+     case IDC_CONTENT_CONTEXT_OPENLINKBOOKMARKAPP:
+     case IDC_CONTENT_CONTEXT_OPENLINKINPROFILE:
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWTAB:
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW:
++    case IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL:
++    case IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_WORK:
++    case IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SOCIAL:
++    case IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SCHOOL:
++    case IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP:
+       return navigation_allowed && params_.link_url.is_valid() &&
+              IsOpenLinkAllowedByDlp(params_.link_url);
+ 
+@@ -4025,5 +4055,39 @@
+     return;
+   }
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (id >= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL &&
++      id <= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP) {
++    std::string container_id;
++    if (id == IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP) {
++      auto temp = containers::CreateTemporaryContainer();
++      container_id = temp->id;
++    } else {
++      const size_t idx =
++          static_cast<size_t>(id - IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_PERSONAL);
++      if (idx < containers::kDefaultContainerIds.size()) {
++        container_id = std::string(containers::kDefaultContainerIds[idx]);
++      }
++    }
++    if (!container_id.empty() && params_.link_url.is_valid()) {
++      Profile* profile = GetProfile();
++      auto partition_config = content::StoragePartitionConfig::Create(
++          profile, containers::kContainersStoragePartitionDomain, container_id,
++          /*in_memory=*/id == IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP);
++      auto site_instance = content::SiteInstance::CreateForFixedStoragePartition(
++          profile, params_.link_url, partition_config);
++      BrowserWindowInterface* browser = GetBrowser();
++      NavigateParams nav_params(browser, params_.link_url,
++                                ui::PAGE_TRANSITION_LINK);
++      nav_params.disposition =
++          ui::mojom::WindowOpenDisposition::kNewForegroundTab;
++      nav_params.source_site_instance = site_instance;
++      nav_params.initiator_origin = url::Origin();
++      Navigate(&nav_params);
++    }
++    return;
++  }
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
++
+   switch (id) {
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWTAB: {

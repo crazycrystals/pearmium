@@ -258,6 +258,7 @@ if [ -d "$PEAR_ROOT/third_party/brave_containers/components/containers" ]; then
         "$PEAR_SRC/brave/"
   echo "  synced Brave Containers (MPL-2.0) -> $PEAR_SRC/brave/"
   apply_pear_patch "$PEAR_PATCHES/brave-containers-integration.patch"
+  apply_pear_patch "$PEAR_PATCHES/pearmium-containers-ui.patch"
 fi
 
 # Chromium 156+ v8/BUILD.gn regression: snapshot_blob.bin needs :v8_snapshot in public_deps.
