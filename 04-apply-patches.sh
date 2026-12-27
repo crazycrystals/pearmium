@@ -247,6 +247,18 @@ apply_pear_patch "$PEAR_PATCHES/helium-hardware-concurrency.patch"
 apply_pear_patch "$PEAR_PATCHES/helium-token-store.patch"
 apply_pear_patch "$PEAR_PATCHES/helium-noise-ipc.patch"
 
+# Vendor Brave Containers (MPL-2.0) into $PEAR_SRC/brave/ so upstream
+# "brave/..." include paths resolve while preserving license isolation.
+if [ -d "$PEAR_ROOT/third_party/brave_containers/components/containers" ]; then
+  mkdir -p "$PEAR_SRC/brave"
+  cp -a "$PEAR_ROOT/third_party/brave_containers/browser" \
+        "$PEAR_ROOT/third_party/brave_containers/components" \
+        "$PEAR_ROOT/third_party/brave_containers/LICENSE" \
+        "$PEAR_ROOT/third_party/brave_containers/README.md" \
+        "$PEAR_SRC/brave/"
+  echo "  synced Brave Containers (MPL-2.0) -> $PEAR_SRC/brave/"
+fi
+
 # Chromium 156+ v8/BUILD.gn regression: snapshot_blob.bin needs :v8_snapshot in public_deps.
 if grep -qF '":v8_snapshot"' "$PEAR_SRC/v8/BUILD.gn"; then
   pear_v8_fix=$(cd "$PEAR_SRC" && python3 -c "

@@ -28,8 +28,9 @@ Remaining implementation and real-Windows verification work for Pearmium on Wind
   - Prod signing: Azure Artifact Signing Basic ($9.99/mo, 5,000 sigs/mo) using the **VBS Enclave** certificate profile (US/CA individual ID check or org validation).
   - Scope limit: stops raw key/cookie-jar exfil even against Admin/`SYSTEM` (works without TPM 2.0 when VBS is running); does not stop live UI/input hijacking (`SendInput`).
 
-## Brave Containers (MPL-2.0, Optional / Future)
-- [ ] **Vendor directly from `brave/brave-core` (`5485bedf8f4ffe17e082e31e023e69269a2b46ad`, MPL-2.0):** Avoid Helium's GPL-3.0 glue/UI (`patches/helium/{core,ui,settings}/containers*`).
-  - Keep MPL-2.0 files isolated in `//third_party/brave_containers/` (preserving headers + MPL-2.0 license text + binary source notice per §3.2).
-  - Integration order: `components/containers/buildflags` (`enable_containers`) -> core/storage-partition hooks -> sessions -> pinned tabs -> command line -> Pearmium MIT UI/settings/clear-data hooks.
-  - Note: Brave's container `StoragePartitionConfig` plugs directly into `HeliumNoiseTokenStore` (`patches/helium-token-store.patch`), giving each container independent noise seeds automatically.
+## Brave Containers (MPL-2.0)
+- [x] **Vendor directly from `brave/brave-core` (`5485bedf8f4ffe17e082e31e023e69269a2b46ad`, MPL-2.0):** Isolated in `third_party/brave_containers/` (61 source files + `LICENSE` + `README.md`, zero Exhibit B notices, test/android/ios/mock files excluded) and synced into `$PEAR_SRC/brave/` by `04-apply-patches.sh`. Avoids Helium's GPL-3.0 glue/UI.
+- [ ] **Wire Chromium integration & MIT UI:**
+  - `components/containers/buildflags` (`enable_containers`) GN wiring -> core/storage-partition hooks -> sessions -> pinned tabs -> command line.
+  - Pearmium MIT UI: tab/context menus, container indicator, profile menu, settings page, and clear-data hook.
+  - Each container's `StoragePartitionConfig` plugs directly into `HeliumNoiseTokenStore` (`patches/helium-token-store.patch`), giving each container independent noise seeds automatically.
