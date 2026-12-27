@@ -93,9 +93,11 @@ diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/t
 +        Navigate(&nav);
 +      }
 +
-+      static constexpr int kFirstCmd = 1;
-+      static constexpr int kTempCmd = 1000;
-+      static constexpr int kManageCmd = 1001;
++      enum : int {
++        kFirstCmd = 1,
++        kTempCmd = 1000,
++        kManageCmd = 1001,
++      };
 +
 +     private:
 +      raw_ptr<Profile> profile_;
