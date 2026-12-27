@@ -1,0 +1,40 @@
+Wire vendored Brave Containers (MPL-2.0) into Chromium profile prefs and GN.
+
+Pearmium integration glue (MIT). Vendored Brave files live separately under
+//brave/ (third_party/brave_containers/) under MPL-2.0.
+
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -59,6 +59,9 @@
+   deps = [
+     ":prefs",
+     ":util",
++    "//brave/components/containers/buildflags",
++    "//brave/components/containers/content/browser",
++    "//brave/components/containers/core/browser",
+     "//chrome/browser:browser_process",
+     "//chrome/browser:browser_process_impl",
+     "//chrome/browser:chrome_content_browser_client",
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -12,6 +12,8 @@
+ #include "ash/constants/ash_login_pref_names.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "brave/components/containers/core/browser/prefs_registration.h"
+ #include "base/functional/bind.h"
+ #include "base/json/values_util.h"
+ #include "base/task/thread_pool.h"
+@@ -2112,6 +2114,9 @@
+                           const std::string& locale) {
+   TRACE_EVENT0("browser", "chrome::RegisterProfilePrefs");
+   // User prefs. Please keep this list alphabetized.
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  containers::RegisterProfilePrefs(registry);
++#endif
+   AccessibilityLabelsService::RegisterProfilePrefs(registry);
+   registry->RegisterBooleanPref(prefs::kRendererAccessibilityEnabled, true);
+ 
