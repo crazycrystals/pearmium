@@ -26,7 +26,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -1747,30 +1747,38 @@
+@@ -1747,30 +1747,42 @@
            if (!b64.empty()) {
              if (auto enc_bytes = base::Base64Decode(b64)) {
                if (auto plain = encryptor->DecryptData(*enc_bytes);
@@ -60,11 +60,15 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
              }
            }
            if (key.size() == 32) {
++#if BUILDFLAG(IS_WIN)
 +            ::VirtualLock(key.data(), key.size());
++#endif
              leveldb_env::SetEncryptionKey(base::span(key));
              content::StoragePartition::SetStorageServiceEncryptionKey(key);
              OPENSSL_cleanse(key.data(), key.size());
++#if BUILDFLAG(IS_WIN)
 +            ::VirtualUnlock(key.data(), key.size());
++#endif
            } else {
              content::StoragePartition::SetStorageServiceEncryptionKey(
                  std::vector<uint8_t>(32, 0));
