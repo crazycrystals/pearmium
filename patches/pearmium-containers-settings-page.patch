@@ -202,7 +202,7 @@ new file mode 100644
 + public:
 +  std::string GetSource() override { return "pearmium-containers"; }
 +  std::string GetMimeType(const GURL&) override { return "text/html"; }
-+  bool IsWebUIEnabled(content::BrowserContext* ctx) override {
++  bool IsWebUIEnabled(content::BrowserContext* ctx) {
 +    return !Profile::FromBrowserContext(ctx)->IsOffTheRecord();
 +  }
 +  std::string GetContentSecurityPolicy(
