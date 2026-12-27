@@ -114,7 +114,7 @@ diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/
 +#endif  // BUILDFLAG(ENABLE_CONTAINERS)
  
      bool isolated_mode_enabled =
-@@ -3624,7 +3624,14 @@
+@@ -3624,8 +3624,15 @@
    // Allow Spell Check language items on sub menu for text area context menu.
    if ((id >= IDC_SPELLCHECK_LANGUAGES_FIRST) &&
        (id <= IDC_SPELLCHECK_LANGUAGES_LAST)) {
@@ -128,8 +128,8 @@ diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/
 +           IsOpenLinkAllowedByDlp(params_.link_url);
 +  }
 +#endif  // BUILDFLAG(ENABLE_CONTAINERS)
-   // Extension items.
  
+   // Extension items.
 @@ -4025,5 +4077,40 @@
      return;
    }
