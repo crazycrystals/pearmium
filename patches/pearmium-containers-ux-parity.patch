@@ -1,0 +1,1194 @@
+Pearmium MIT-licensed Container Tabs UX indicators, menus, and settings parity.
+
+Adds live-updating TabData container fields, vertical TabView pill badge + 4px
+left stripe + tint + pinned ring, horizontal Tab top stripe + tint, hovercard
+and accessible label container tags, omnibox container pill in LocationBarView,
+colored dot icons + active checkmarks + Default (No Container) + Manage
+Containers... in link/tab menus, New Tab in Container on the + button menu,
+enhanced chrome://pearmium-containers CRUD/launcher page, and chrome://settings
+sidebar + searchable Container Tabs row. Zero GPL-3.0 code.
+
+diff --git a/chrome/browser/ui/tabs/tab_data.h b/chrome/browser/ui/tabs/tab_data.h
+--- a/chrome/browser/ui/tabs/tab_data.h
++++ b/chrome/browser/ui/tabs/tab_data.h
+@@ -12,7 +12,10 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/observer_list.h"
+ #include "chrome/browser/ui/tabs/contents_observing_tab_feature.h"
++#include <optional>
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "components/tabs/public/tab_alert.h"
+ #include "components/tabs/public/tab_network_state.h"
+ #include "ui/base/models/image_model.h"
+@@ -69,6 +72,12 @@
+   bool pinned = false;
+   bool blocked = false;
+ 
++  // Pearmium container properties:
++  std::string container_id;
++  std::u16string container_name;
++  std::optional<SkColor> container_color;
++  bool container_is_temporary = false;
++
+   scoped_refptr<ThumbnailImage> thumbnail;
+   scoped_refptr<const TabResourceUsage> tab_resource_usage;
+   base::WeakPtr<tab_groups::CollaborationMessagingTabData>
+@@ -103,6 +112,7 @@
+   void OnResourceUsageChanged(scoped_refptr<const ::TabResourceUsage> usage);
+ 
+   TabData tab_data_;
++  PrefChangeRegistrar container_pref_registrar_;
+ 
+   raw_ptr<tabs::TabInterface> tab_interface_;
+   base::CallbackListSubscription tab_ui_change_subscription_;
+diff --git a/chrome/browser/ui/tabs/tab_data.cc b/chrome/browser/ui/tabs/tab_data.cc
+--- a/chrome/browser/ui/tabs/tab_data.cc
++++ b/chrome/browser/ui/tabs/tab_data.cc
+@@ -23,6 +23,13 @@
+ #include "components/collaboration/public/messaging/messaging_backend_service.h"
+ #include "components/tabs/public/tab_alert.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/core/browser/pref_names.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/pearmium_container_utils.h"
++#include "components/prefs/pref_service.h"
++#endif
+ #include "content/public/browser/web_contents.h"
+ 
+ namespace tabs {
+@@ -71,6 +78,16 @@
+   tab_data.collaboration_messaging =
+       collaboration_messaging ? collaboration_messaging->GetWeakPtr() : nullptr;
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (auto info = pearmium::containers_ui::ResolveContainerForWebContents(
++          tab_interface->GetContents())) {
++    tab_data.container_id = std::move(info->id);
++    tab_data.container_name = std::move(info->name);
++    tab_data.container_color = info->color;
++    tab_data.container_is_temporary = info->is_temporary;
++  }
++#endif
++
+   return tab_data;
+ }
+ 
+@@ -100,7 +117,11 @@
+          last_committed_url == other.last_committed_url &&
+          alert_state == other.alert_state && pinned == other.pinned &&
+          blocked == other.blocked && thumbnail == other.thumbnail &&
+-         tab_resource_usage == other.tab_resource_usage;
++         tab_resource_usage == other.tab_resource_usage &&
++         container_id == other.container_id &&
++         container_name == other.container_name &&
++         container_color == other.container_color &&
++         container_is_temporary == other.container_is_temporary;
+ }
+ 
+ TabDataObserver::TabDataObserver(TabInterface* tab_interface)
+@@ -134,6 +155,24 @@
+           base::BindRepeating(&TabDataObserver::OnResourceUsageChanged,
+                               base::Unretained(this)));
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (content::WebContents* wc = tab_interface_->GetContents()) {
++    if (Profile* p = Profile::FromBrowserContext(wc->GetBrowserContext())) {
++      if (p->GetPrefs() && p->GetPrefs()->FindPreference(
++                               containers::prefs::kContainersList)) {
++        container_pref_registrar_.Init(p->GetPrefs());
++        container_pref_registrar_.Add(
++            containers::prefs::kContainersList,
++            base::BindRepeating(&TabDataObserver::OnTabUIChange,
++                                base::Unretained(this)));
++        container_pref_registrar_.Add(
++            containers::prefs::kLocallyUsedContainers,
++            base::BindRepeating(&TabDataObserver::OnTabUIChange,
++                                base::Unretained(this)));
++      }
++    }
++  }
++#endif
+   // Initialize the tab data.
+   OnTabUIChange();
+ }
+@@ -208,6 +247,7 @@
+     pinned_state_change_subscription_ = base::CallbackListSubscription();
+     blocked_state_change_subscription_ = base::CallbackListSubscription();
+     tab_detached_subscription_ = base::CallbackListSubscription();
++    container_pref_registrar_.RemoveAll();
+     tab_resource_usage_subscription_ = base::CallbackListSubscription();
+     tab_interface_ = nullptr;
+   }
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -177,6 +177,9 @@
+       "//brave/components/containers/buildflags",
+       "//brave/components/containers/content/browser",
+       "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
++      "//cc/paint",
++      "//ui/gfx",
+       ":tab_menu",
+       ":tab_model",
+       ":tab_strip",
+@@ -540,6 +543,10 @@
+     }
+ 
+     deps = [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
+       ":tab_group",
+       ":tab_model",
+       ":tab_strip",
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view.h b/chrome/browser/ui/views/tabs/common/tab_view.h
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -37,6 +37,7 @@
+ class TabCollectionNode;
+ class TabIcon;
+ class TabTitle;
++namespace views { class Label; }
+ class TabStyleViews;
+ 
+ namespace base {
+@@ -226,6 +227,7 @@
+   std::unique_ptr<TabStyleViews> tab_styling_;
+ 
+   const raw_ptr<TabTitle> title_;
++  raw_ptr<views::Label> container_badge_ = nullptr;
+   const raw_ptr<TabIcon> icon_;
+   const raw_ptr<AlertIndicatorButton> alert_indicator_;
+   const raw_ptr<TabCloseButton> close_button_;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view.cc b/chrome/browser/ui/views/tabs/common/tab_view.cc
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -3,6 +3,14 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/label.h"
+ 
+ #include <optional>
+ #include <string>
+@@ -365,6 +373,17 @@
+     }
+   }
+ 
++  if (orientation_ == TabStripOrientation::kVertical) {
++    auto badge = std::make_unique<views::Label>();
++    badge->SetAutoColorReadabilityEnabled(false);
++    badge->SetElideBehavior(gfx::ELIDE_TAIL);
++    badge->SetMaximumWidthSingleLine(76);
++    badge->SetFontList(badge->font_list().DeriveWithSizeDelta(-2).DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    badge->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(1, 5)));
++    badge->SetVisible(false);
++    container_badge_ = AddChildView(std::move(badge));
++  }
+   title_->SetProperty(views::kElementIdentifierKey, kVerticalTabTitleElementId);
+   SetProperty(views::kElementIdentifierKey, kTabElementId);
+   // Layout manager must be set after child views are created because the
+@@ -885,6 +904,46 @@
+ 
+   tab_styling()->PaintTab(canvas);
+ 
++  if (tab_data_.container_color.has_value()) {
++    const SkColor c = *tab_data_.container_color;
++    const SkPath fill_path =
++        tab_styling()->GetPath(TabStyle::PathType::kHighlight,
++                               canvas->image_scale(), {});
++    gfx::ScopedCanvas scoped_canvas(canvas);
++    const float scale = canvas->UndoDeviceScaleFactor();
++    canvas->ClipPath(fill_path, true);
++    cc::PaintFlags tint_flags;
++    tint_flags.setAntiAlias(true);
++    tint_flags.setColor(SkColorSetA(c, active_ ? 0x38 : 0x26));
++    canvas->DrawRect(gfx::ScaleToEnclosingRect(GetLocalBounds(), scale),
++                     tint_flags);
++    cc::PaintFlags bar_flags;
++    bar_flags.setAntiAlias(true);
++    bar_flags.setColor(c);
++    if (orientation_ == TabStripOrientation::kVertical) {
++      const SkRect bar = SkRect::MakeXYWH(
++          1.0f * scale, 3.0f * scale, 4.0f * scale,
++          std::max(0.0f, (height() - 6.0f) * scale));
++      canvas->sk_canvas()->drawRRect(
++          SkRRect::MakeRectXY(bar, 2.0f * scale, 2.0f * scale), bar_flags);
++      if (pinned_) {
++        cc::PaintFlags ring_flags;
++        ring_flags.setAntiAlias(true);
++        ring_flags.setStyle(cc::PaintFlags::kStroke_Style);
++        ring_flags.setStrokeWidth(2.0f * scale);
++        ring_flags.setColor(SkColorSetA(c, 0xE6));
++        canvas->sk_canvas()->drawPath(fill_path, ring_flags);
++      }
++    } else {
++      const float inset = pinned_ ? 4.0f : 10.0f;
++      const SkRect bar = SkRect::MakeXYWH(
++          inset * scale, 1.0f * scale,
++          std::max(0.0f, (width() - inset * 2.0f) * scale), 3.5f * scale);
++      canvas->sk_canvas()->drawRRect(
++          SkRRect::MakeRectXY(bar, 1.75f * scale, 1.75f * scale), bar_flags);
++    }
++  }
++
+   views::View::OnPaint(canvas);
+ }
+ 
+@@ -1266,6 +1325,35 @@
+                       tab_data_.needs_attention);
+   UpdateTitle(tab_data_.title, tab_data_.should_render_loading_title);
+   alert_indicator_->TransitionToAlertState(tab_data_.alert_state);
++  const bool container_changed =
++      old_data.container_id != tab_data_.container_id ||
++      old_data.container_name != tab_data_.container_name ||
++      old_data.container_color != tab_data_.container_color ||
++      old_data.container_is_temporary != tab_data_.container_is_temporary;
++  if (container_badge_) {
++    if (tab_data_.container_color.has_value() &&
++        !tab_data_.container_name.empty()) {
++      const SkColor bg = *tab_data_.container_color;
++      const double luma = 0.299 * SkColorGetR(bg) + 0.587 * SkColorGetG(bg) +
++                          0.114 * SkColorGetB(bg);
++      const SkColor fg = luma > 160.0 ? SkColorSetRGB(0x11, 0x18, 0x27)
++                                      : SK_ColorWHITE;
++      container_badge_->SetText(
++          tab_data_.container_is_temporary
++              ? u"Temp"
++              : tab_data_.container_name);
++      container_badge_->SetEnabledColor(fg);
++      container_badge_->SetBackground(
++          views::CreateRoundedRectBackground(bg, 4));
++      container_badge_->SetVisible(true);
++    } else {
++      container_badge_->SetVisible(false);
++    }
++  }
++  if (container_changed) {
++    InvalidateLayout();
++    SchedulePaint();
++  }
+   SetHoverCardDataFrom(tab_data_);
+ }
+ 
+diff --git a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
++#include "ui/views/controls/label.h"
+ 
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -40,6 +41,9 @@
+       TabChildConfig(TabView().icon_, kIconDesignWidth, kHorizontalInset,
+                      /*align_leading=*/true,
+                      /*expand=*/false),
++      TabChildConfig(TabView().container_badge_, 24, kDefaultPadding,
++                     /*align_leading=*/false,
++                     /*expand=*/false),
+       TabChildConfig(TabView().title_, kTitleMinWidth, kDefaultPadding,
+                      /*align_leading=*/true,
+                      /*expand=*/true)};
+@@ -65,22 +69,34 @@
+ 
+   int placed_children = 0;
+   for (const auto& child : tab_children_configs_) {
++    if (!child.view) {
++      continue;
++    }
++    const bool is_badge = (child.view == TabView().container_badge_);
++    const int eff_min_width =
++        is_badge ? std::min(76, child.view->GetPreferredSize().width())
++                 : child.min_width;
+     const bool can_render_child =
+         is_centered
+             ? (placed_children == 0)
+-            : (child.min_width + child.padding < bounds_remaining.width() ||
+-               placed_children < 2);
++            : (is_badge ? (eff_min_width + child.padding + 44 <
++                           bounds_remaining.width())
++                        : (eff_min_width + child.padding <
++                               bounds_remaining.width() ||
++                           placed_children < 2));
+     const bool is_child_visible = IsChildVisible(child.view, width);
+     if (is_child_visible && can_render_child) {
++      TabChildConfig eff_child = child;
++      eff_child.min_width = eff_min_width;
+       layouts.child_layouts.emplace_back(
+           child.view.get(), is_child_visible,
+-          GetChildBounds(bounds_remaining, child, is_centered));
++          GetChildBounds(bounds_remaining, eff_child, is_centered));
+ 
+       if (!is_centered) {
+         bounds_remaining.Inset(
+             child.align_leading
+-                ? gfx::Insets().set_left(child.padding + child.min_width)
+-                : gfx::Insets().set_right(child.padding + child.min_width));
++                ? gfx::Insets().set_left(child.padding + eff_min_width)
++                : gfx::Insets().set_right(child.padding + eff_min_width));
+       }
+ 
+       placed_children += 1;
+@@ -144,6 +160,12 @@
+ 
+ bool TabViewVerticalLayout::IsChildVisible(const views::View* child_view,
+                                            const int width) const {
++  if (child_view == TabView().container_badge_) {
++    return !TabView().pinned_ && !TabView().collapsed_ &&
++           TabView().tab_data_.container_color.has_value() &&
++           !TabView().tab_data_.container_name.empty();
++  }
++
+   if (child_view == TabView().title_) {
+     // Pinned titles should be visible in the expand on hover state when the
+     // width is sufficient to show the title.
+diff --git a/chrome/browser/ui/views/tabs/tab.cc b/chrome/browser/ui/views/tabs/tab.cc
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -20,6 +20,9 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "chrome/browser/dictation/dictation_keyed_service.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+@@ -927,6 +930,28 @@
+ 
+ void Tab::OnPaint(gfx::Canvas* canvas) {
+   tab_style_views()->PaintTab(canvas);
++  if (data_.container_color.has_value()) {
++    const SkColor c = *data_.container_color;
++    const SkPath fill_path = tab_style_views()->GetPath(
++        TabStyle::PathType::kHighlight, canvas->image_scale(), {});
++    gfx::ScopedCanvas scoped_canvas(canvas);
++    const float scale = canvas->UndoDeviceScaleFactor();
++    canvas->ClipPath(fill_path, true);
++    cc::PaintFlags tint_flags;
++    tint_flags.setAntiAlias(true);
++    tint_flags.setColor(SkColorSetA(c, IsActive() ? 0x34 : 0x24));
++    canvas->DrawRect(gfx::ScaleToEnclosingRect(GetLocalBounds(), scale),
++                     tint_flags);
++    const float inset = data_.pinned ? 4.0f : 10.0f;
++    const SkRect bar = SkRect::MakeXYWH(
++        inset * scale, 1.0f * scale,
++        std::max(0.0f, (width() - inset * 2.0f) * scale), 3.5f * scale);
++    cc::PaintFlags bar_flags;
++    bar_flags.setAntiAlias(true);
++    bar_flags.setColor(c);
++    canvas->sk_canvas()->drawRRect(
++        SkRRect::MakeRectXY(bar, 1.75f * scale, 1.75f * scale), bar_flags);
++  }
+ }
+ 
+ void Tab::AddedToWidget() {
+@@ -1613,7 +1638,12 @@
+     }
+   }
+ 
+-  if (did_alert_state_change || did_title_change) {
++  const bool did_container_change =
++      old.container_id != data_.container_id ||
++      old.container_name != data_.container_name ||
++      old.container_color != data_.container_color ||
++      old.container_is_temporary != data_.container_is_temporary;
++  if (did_alert_state_change || did_title_change || did_container_change) {
+     TooltipTextChanged();
+   }
+   SetHoverCardDataFrom(data_);
+diff --git a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
+@@ -125,6 +125,14 @@
+ 
+   card_data.thumbnail = tab_data.thumbnail;
+   card_data.title_data = GetTabTitleLabel(tab_data);
++  if (!tab_data.container_name.empty()) {
++    const std::u16string tag =
++        tab_data.container_is_temporary
++            ? (u"Temp container (" + tab_data.container_name + u")")
++            : (tab_data.container_name + u" container");
++    domain = domain.empty() ? tag : (tag + u" · " + domain);
++    is_domain_url = false;
++  }
+   card_data.domain_data = {domain, false, gfx::ELIDE_HEAD, is_domain_url};
+ 
+   // Now set the collaboration data.
+diff --git a/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc b/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
+--- a/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
+@@ -79,7 +79,10 @@
+               new_data.discarded_memory_savings ||
+           old_data.tab_resource_usage != new_data.tab_resource_usage ||
+           old_data.pinned != new_data.pinned ||
+-          old_data.title != new_data.title || collaboration_message_changed);
++          old_data.title != new_data.title ||
++          old_data.container_id != new_data.container_id ||
++          old_data.container_name != new_data.container_name ||
++          collaboration_message_changed);
+ }
+ 
+ std::u16string GetAccessibleTabLabel(const TabInterface* tab,
+@@ -136,6 +139,14 @@
+       title = l10n_util::GetStringFUTF16(IDS_TAB_AX_LABEL_NAMED_GROUP_FORMAT,
+                                          title, group_title);
+     }
++  }
++
++  if (!tab_data->container_name.empty()) {
++    const std::u16string tag =
++        tab_data->container_is_temporary
++            ? (u"Temp container " + tab_data->container_name)
++            : (tab_data->container_name + u" container");
++    title = title.empty() ? tag : (title + u" (" + tag + u")");
+   }
+ 
+   // Tab is pinned.
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.h b/chrome/browser/ui/views/location_bar/location_bar_view.h
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -603,6 +603,7 @@
+   // An icon to the left of the edit field: the HTTPS lock, blank page icon,
+   // search icon, EV HTTPS bubble, etc.
+   raw_ptr<LocationIconView> location_icon_view_ = nullptr;
++  raw_ptr<views::Label> container_badge_label_ = nullptr;
+ 
+   // Views to show inline autocompletion when an IME is active.  In this case,
+   // we shouldn't change the text or selection inside the OmniboxView itself,
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -3,6 +3,12 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "chrome/browser/ui/pearmium_container_utils.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#endif
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -350,6 +356,16 @@
+       std::make_unique<LocationIconView>(omnibox_chip_font_list, this, this);
+   location_icon_view->set_drag_controller(this);
+   location_icon_view_ = AddChildView(std::move(location_icon_view));
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  auto container_badge = std::make_unique<views::Label>();
++  container_badge->SetAutoColorReadabilityEnabled(false);
++  container_badge->SetFontList(omnibox_chip_font_list);
++  container_badge->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(2, 8)));
++  container_badge->SetElideBehavior(gfx::ELIDE_TAIL);
++  container_badge->SetMaximumWidthSingleLine(160);
++  container_badge->SetVisible(false);
++  container_badge_label_ = AddChildView(std::move(container_badge));
++#endif
+ 
+   // Initialize the Omnibox view. browser_ can be nullptr on ChromeOS in the
+   // case of simple_web_view_dialog. Or it can be nulltpr on ChromeOS and on
+@@ -917,6 +933,14 @@
+   } else {
+     location_icon_view_->SetVisible(false);
+   }
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (container_badge_label_ && container_badge_label_->GetVisible()) {
++    leading_decorations.AddDecoration(
++        vertical_padding, location_height, /*auto_collapse=*/false,
++        /*max_fraction=*/0, /*intra_item_padding=*/4, /*edge_padding=*/4,
++        container_badge_label_);
++  }
++#endif
+ 
+   auto add_trailing_decoration = [&](View* view, int intra_item_padding,
+                                      int edge_padding) {
+@@ -1124,6 +1148,29 @@
+   RefreshPageActionContainerViewAndIconsVisibility(
+       /*should_hide_page_actions=*/ShouldHidePageActionIcons());
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (container_badge_label_) {
++    content::WebContents* active_wc = contents ? contents : GetWebContents();
++    if (auto info =
++            pearmium::containers_ui::ResolveContainerForWebContents(active_wc)) {
++      container_badge_label_->SetText(
++          pearmium::containers_ui::FormatContainerBadgeLabel(
++              info->name, info->is_temporary));
++      container_badge_label_->SetEnabledColor(
++          pearmium::containers_ui::GetContrastTextColor(info->color));
++      container_badge_label_->SetBackground(
++          views::CreateRoundedRectBackground(info->color, 999));
++      container_badge_label_->SetTooltipText(
++          u"Isolated in " +
++          pearmium::containers_ui::FormatContainerDescriptiveLabel(
++              info->name, info->is_temporary) +
++          u" (separate cookies, storage, and noise seeds)");
++      container_badge_label_->SetVisible(true);
++    } else {
++      container_badge_label_->SetVisible(false);
++    }
++  }
++#endif
+   OnChangedImpl(/*suppress_animations=*/skip_redundant_updates &&
+                 contents != nullptr);  // NOTE: Triggers layout.
+ 
+diff --git a/chrome/browser/ui/views/location_bar/BUILD.gn b/chrome/browser/ui/views/location_bar/BUILD.gn
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -105,6 +105,10 @@
+     ]
+ 
+     deps += [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
+       "//chrome/app:generated_resources",
+       "//chrome/app/vector_icons",
+       "//chrome/browser:primitives",
+diff --git a/chrome/app/chrome_command_ids.h b/chrome/app/chrome_command_ids.h
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -328,6 +328,7 @@
+ #define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_LAST 50663
+ #define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP 50664
+ #define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SUBMENU 50665
++#define IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_MANAGE 50666
+ // Image items.
+ #define IDC_CONTENT_CONTEXT_SAVEIMAGEAS 50120
+ #define IDC_CONTENT_CONTEXT_COPYIMAGELOCATION 50121
+diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
+--- a/chrome/browser/renderer_context_menu/BUILD.gn
++++ b/chrome/browser/renderer_context_menu/BUILD.gn
+@@ -116,6 +116,8 @@
+       "//brave/components/containers/buildflags",
+       "//brave/components/containers/content/browser",
+       "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
++      "//cc/paint",
+       "//chrome/app:command_ids",
+       "//chrome/app:generated_resources",
+       "//chrome/browser:browser_features",
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -17,6 +17,8 @@
+ #include "brave/components/containers/core/browser/temporary_container.h"
+ #include "content/public/browser/site_instance.h"
+ #include "content/public/browser/storage_partition_config.h"
++#include "chrome/browser/ui/pearmium_container_icon.h"
++#include "chrome/browser/ui/pearmium_container_utils.h"
+ #endif
+ #include <memory>
+ #include <optional>
+@@ -1170,8 +1172,8 @@
+               params_)),
+       current_url_(render_frame_host.GetLastCommittedURL()),
+       main_frame_url_(render_frame_host.GetMainFrame()->GetLastCommittedURL()),
++      container_link_submenu_model_(this),
+       profile_link_submenu_model_(this),
+-      container_link_submenu_model_(this),
+       multiple_profiles_open_(false),
+       protocol_handler_submenu_model_(this),
+       protocol_handler_registry_(
+@@ -2140,10 +2142,7 @@
+       container_link_submenu_model_.Clear();
+       container_link_ids_.clear();
+       auto containers_list =
+-          containers::GetContainersFromPrefs(*GetProfile()->GetPrefs());
+-      if (containers_list.empty()) {
+-        containers_list = containers::CreateDefaultContainersList();
+-      }
++          pearmium::containers_ui::LoadContainers(GetProfile());
+       const size_t max_items = static_cast<size_t>(
+           IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_LAST -
+           IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST + 1);
+@@ -2152,10 +2151,12 @@
+         if (!c || c->id.empty()) {
+           continue;
+         }
+-        container_link_submenu_model_.AddItem(
+-            IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST +
+-                static_cast<int>(container_link_ids_.size()),
+-            base::UTF8ToUTF16(c->name));
++        const int cmd = IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST +
++                        static_cast<int>(container_link_ids_.size());
++        container_link_submenu_model_.AddItem(cmd, base::UTF8ToUTF16(c->name));
++        container_link_submenu_model_.SetIcon(
++            container_link_submenu_model_.GetItemCount() - 1,
++            pearmium::containers_ui::MakeContainerColorDot(c->background_color));
+         container_link_ids_.push_back(c->id);
+       }
+       if (!container_link_ids_.empty()) {
+@@ -2164,6 +2165,9 @@
+       container_link_submenu_model_.AddItem(
+           IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP,
+           u"New Temporary Container");
++      container_link_submenu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_MANAGE,
++          u"Manage Containers...");
+       menu_model_.AddSubMenu(IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_SUBMENU,
+                              u"Open Link in Container",
+                              &container_link_submenu_model_);
+@@ -3677,6 +3681,9 @@
+   }
+ 
+ #if BUILDFLAG(ENABLE_CONTAINERS)
++  if (id == IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_MANAGE) {
++    return true;
++  }
+   if (id >= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST &&
+       id <= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP) {
+     return params_.link_url.is_valid() &&
+@@ -4082,13 +4089,19 @@
+   }
+ 
+ #if BUILDFLAG(ENABLE_CONTAINERS)
++  if (id == IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_MANAGE) {
++    pearmium::containers_ui::OpenUrlInContainer(
++        GetBrowser(), GURL("chrome://pearmium-containers"), std::string(),
++        /*is_temporary=*/false);
++    return;
++  }
+   if (id >= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST &&
+       id <= IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP) {
+     std::string container_id;
+     const bool is_temp = (id == IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_TEMP);
+     if (is_temp) {
+-      auto temp = containers::CreateTemporaryContainer();
+-      container_id = temp->id;
++      container_id =
++          pearmium::containers_ui::RegisterTemporaryContainer(GetProfile());
+     } else {
+       const size_t idx =
+           static_cast<size_t>(id - IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST);
+@@ -4097,20 +4110,8 @@
+       }
+     }
+     if (!container_id.empty() && params_.link_url.is_valid()) {
+-      Profile* profile = GetProfile();
+-      auto partition_config = content::StoragePartitionConfig::Create(
+-          profile, containers::kContainersStoragePartitionDomain, container_id,
+-          /*in_memory=*/is_temp);
+-      auto site_instance = content::SiteInstance::CreateForFixedStoragePartition(
+-          profile, params_.link_url, partition_config);
+-      BrowserWindowInterface* browser = GetBrowser();
+-      NavigateParams nav_params(browser, params_.link_url,
+-                                ui::PAGE_TRANSITION_LINK);
+-      nav_params.disposition =
+-          ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+-      nav_params.source_site_instance = site_instance;
+-      nav_params.initiator_origin = url::Origin();
+-      Navigate(&nav_params);
++      pearmium::containers_ui::OpenUrlInContainer(
++          GetBrowser(), params_.link_url, container_id, is_temp);
+     }
+     return;
+   }
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/tab_menu_model.cc
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -23,6 +23,8 @@
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "content/public/browser/site_instance.h"
++#include "chrome/browser/ui/pearmium_container_icon.h"
++#include "chrome/browser/ui/pearmium_container_utils.h"
+ #include "content/public/browser/storage_partition_config.h"
+ #endif
+ #include "build/build_config.h"
+@@ -717,23 +719,43 @@
+      public:
+       ContainerTabMenuDelegate(Profile* profile,
+                                BrowserWindowInterface* browser,
+-                               const GURL& url)
+-          : profile_(profile), browser_(browser), url_(url) {}
++                               const GURL& url,
++                               std::string current_container_id)
++          : profile_(profile),
++            browser_(browser),
++            url_(url),
++            current_container_id_(std::move(current_container_id)) {}
+ 
+       void AddContainerId(std::string id) { ids_.push_back(std::move(id)); }
++
++      bool IsCommandIdChecked(int command_id) const override {
++        if (command_id == kDefaultCmd) {
++          return current_container_id_.empty();
++        }
++        if (command_id >= kFirstCmd &&
++            static_cast<size_t>(command_id - kFirstCmd) < ids_.size()) {
++          return ids_[command_id - kFirstCmd] == current_container_id_;
++        }
++        return false;
++      }
+ 
+       void ExecuteCommand(int command_id, int /*event_flags*/) override {
+         if (command_id == kManageCmd) {
+-          NavigateParams nav(browser_, GURL("chrome://pearmium-containers"),
+-                             ui::PAGE_TRANSITION_LINK);
+-          nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+-          Navigate(&nav);
++          pearmium::containers_ui::OpenUrlInContainer(
++              browser_, GURL("chrome://pearmium-containers"), std::string(),
++              /*is_temporary=*/false);
++          return;
++        }
++        if (command_id == kDefaultCmd) {
++          pearmium::containers_ui::OpenUrlInContainer(
++              browser_, url_, std::string(), /*is_temporary=*/false);
+           return;
+         }
+         std::string container_id;
+         const bool is_temp = (command_id == kTempCmd);
+         if (is_temp) {
+-          container_id = containers::CreateTemporaryContainer()->id;
++          container_id =
++              pearmium::containers_ui::RegisterTemporaryContainer(profile_);
+         } else if (command_id >= kFirstCmd &&
+                    static_cast<size_t>(command_id - kFirstCmd) < ids_.size()) {
+           container_id = ids_[command_id - kFirstCmd];
+@@ -742,20 +764,13 @@
+             !url_.SchemeIsHTTPOrHTTPS()) {
+           return;
+         }
+-        auto partition_config = content::StoragePartitionConfig::Create(
+-            profile_, containers::kContainersStoragePartitionDomain,
+-            container_id, is_temp);
+-        auto site_instance = content::SiteInstance::CreateForFixedStoragePartition(
+-            profile_, url_, partition_config);
+-        NavigateParams nav(browser_, url_, ui::PAGE_TRANSITION_LINK);
+-        nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+-        nav.source_site_instance = site_instance;
+-        nav.initiator_origin = url::Origin();
+-        Navigate(&nav);
++        pearmium::containers_ui::OpenUrlInContainer(
++            browser_, url_, container_id, is_temp);
+       }
+ 
+       enum : int {
+         kFirstCmd = 1,
++        kDefaultCmd = 999,
+         kTempCmd = 1000,
+         kManageCmd = 1001,
+       };
+@@ -764,28 +779,36 @@
+       raw_ptr<Profile> profile_;
+       raw_ptr<BrowserWindowInterface> browser_;
+       GURL url_;
++      std::string current_container_id_;
+       std::vector<std::string> ids_;
+     };
+ 
+     content::WebContents* wc = context_tab_ptr->GetContents();
+     if (wc && wc->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++      const std::string current_cid =
++          containers::GetContainerIdForWebContents(wc);
+       auto menu_delegate = std::make_unique<ContainerTabMenuDelegate>(
+           tab_strip_->profile(),
+           tab_strip_->delegate()->GetBrowserWindowInterface(),
+-          wc->GetLastCommittedURL());
++          wc->GetLastCommittedURL(), current_cid);
+       container_tab_submenu_ =
+           std::make_unique<ui::SimpleMenuModel>(menu_delegate.get());
+-      auto list =
+-          containers::GetContainersFromPrefs(*tab_strip_->profile()->GetPrefs());
+-      if (list.empty()) {
+-        list = containers::CreateDefaultContainersList();
++      if (!current_cid.empty()) {
++        container_tab_submenu_->AddCheckItem(
++            ContainerTabMenuDelegate::kDefaultCmd, u"Default (No Container)");
++        container_tab_submenu_->AddSeparator(ui::NORMAL_SEPARATOR);
+       }
++      auto list = pearmium::containers_ui::LoadContainers(tab_strip_->profile());
+       int next_cmd = ContainerTabMenuDelegate::kFirstCmd;
+       for (const auto& c : list) {
+         if (!c || c->id.empty()) {
+           continue;
+         }
+-        container_tab_submenu_->AddItem(next_cmd++, base::UTF8ToUTF16(c->name));
++        container_tab_submenu_->AddCheckItem(
++            next_cmd++, base::UTF8ToUTF16(c->name));
++        container_tab_submenu_->SetIcon(
++            container_tab_submenu_->GetItemCount() - 1,
++            pearmium::containers_ui::MakeContainerColorDot(c->background_color));
+         menu_delegate->AddContainerId(c->id);
+       }
+       container_tab_submenu_->AddSeparator(ui::NORMAL_SEPARATOR);
+diff --git a/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.h b/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.h
+--- a/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.h
++++ b/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.h
+@@ -32,6 +32,8 @@
+   void AddNewTabInGroupItem();
+   void AddNewSplitTabItem();
+ 
++  std::unique_ptr<ui::SimpleMenuModel::Delegate> container_submenu_delegate_;
++  std::unique_ptr<ui::SimpleMenuModel> container_submenu_;
+   raw_ptr<BrowserWindowInterface> browser_;
+ };
+ 
+diff --git a/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.cc b/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.cc
+--- a/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.cc
++++ b/chrome/browser/ui/views/tabs/shared/new_tab_button_menu_model.cc
+@@ -9,6 +9,13 @@
+ 
+ #include "base/metrics/user_metrics.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/pearmium_container_icon.h"
++#include "chrome/browser/ui/pearmium_container_utils.h"
++#endif
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -50,6 +57,59 @@
+         kCreateNewTabGroup);
+   }
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (!browser_->GetProfile()->IsOffTheRecord()) {
++    class NewTabContainerDelegate : public ui::SimpleMenuModel::Delegate {
++     public:
++      explicit NewTabContainerDelegate(BrowserWindowInterface* browser)
++          : browser_(browser) {}
++      void AddContainerId(std::string id) { ids_.push_back(std::move(id)); }
++      void ExecuteCommand(int command_id, int /*event_flags*/) override {
++        if (command_id == kManageCmd) {
++          pearmium::containers_ui::OpenUrlInContainer(
++              browser_, GURL("chrome://pearmium-containers"), std::string(),
++              /*is_temporary=*/false);
++          return;
++        }
++        if (command_id == kTempCmd) {
++          const std::string tid =
++              pearmium::containers_ui::RegisterTemporaryContainer(
++                  browser_->GetProfile());
++          pearmium::containers_ui::OpenNewTabInContainer(browser_, tid, true);
++          return;
++        }
++        if (command_id >= kFirstCmd &&
++            static_cast<size_t>(command_id - kFirstCmd) < ids_.size()) {
++          pearmium::containers_ui::OpenNewTabInContainer(
++              browser_, ids_[command_id - kFirstCmd], false);
++        }
++      }
++      enum : int { kFirstCmd = 1, kTempCmd = 1000, kManageCmd = 1001 };
++     private:
++      raw_ptr<BrowserWindowInterface> browser_;
++      std::vector<std::string> ids_;
++    };
++    auto delegate = std::make_unique<NewTabContainerDelegate>(browser_);
++    container_submenu_ = std::make_unique<ui::SimpleMenuModel>(delegate.get());
++    int next_cmd = NewTabContainerDelegate::kFirstCmd;
++    for (const auto& c :
++         pearmium::containers_ui::LoadContainers(browser_->GetProfile())) {
++      if (!c || c->id.empty()) continue;
++      container_submenu_->AddItem(next_cmd++, base::UTF8ToUTF16(c->name));
++      container_submenu_->SetIcon(
++          container_submenu_->GetItemCount() - 1,
++          pearmium::containers_ui::MakeContainerColorDot(c->background_color));
++      delegate->AddContainerId(c->id);
++    }
++    container_submenu_->AddSeparator(ui::NORMAL_SEPARATOR);
++    container_submenu_->AddItem(NewTabContainerDelegate::kTempCmd,
++                                u"New Temporary Container");
++    container_submenu_->AddItem(NewTabContainerDelegate::kManageCmd,
++                                u"Manage Containers...");
++    AddSubMenu(50668, u"New Tab in Container", container_submenu_.get());
++    container_submenu_delegate_ = std::move(delegate);
++  }
++#endif
+   AddSeparator(ui::NORMAL_SEPARATOR);
+   AddNewSplitTabItem();
+ }
+diff --git a/chrome/browser/ui/views/tabs/shared/BUILD.gn b/chrome/browser/ui/views/tabs/shared/BUILD.gn
+--- a/chrome/browser/ui/views/tabs/shared/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/shared/BUILD.gn
+@@ -36,6 +36,12 @@
+ 
+   deps = [
+     ":shared",
++    "//brave/components/containers/buildflags",
++    "//brave/components/containers/content/browser",
++    "//brave/components/containers/core/browser",
++    "//brave/components/containers/core/common",
++    "//cc/paint",
++    "//ui/gfx",
+     "//base:i18n",
+     "//chrome/app:command_ids",
+     "//chrome/app:generated_resources_grit",
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -579,6 +579,7 @@
+     "//brave/components/containers/buildflags",
+     "//brave/components/containers/content/browser",
+     "//brave/components/containers/core/browser",
++    "//brave/components/containers/core/common",
+     "//base",
+     "//chrome/browser:browser_process",
+     "//chrome/common",
+diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/ui/webui/pearmium_containers_ui.h
+--- a/chrome/browser/ui/webui/pearmium_containers_ui.h
++++ b/chrome/browser/ui/webui/pearmium_containers_ui.h
+@@ -20,6 +20,8 @@
+ #include "brave/components/containers/core/browser/prefs.h"
+ #include "brave/components/containers/core/mojom/containers.mojom.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/tabs/public/tab_interface.h"
++#include "chrome/browser/ui/pearmium_container_utils.h"
+ #include "content/public/browser/url_data_source.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_controller.h"
+@@ -49,12 +51,18 @@
+         "deleteContainer",
+         base::BindRepeating(&PearmiumContainersHandler::HandleDelete,
+                             base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "openContainerTab",
++        base::BindRepeating(&PearmiumContainersHandler::HandleOpenTab,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "openTempContainerTab",
++        base::BindRepeating(&PearmiumContainersHandler::HandleOpenTempTab,
++                            base::Unretained(this)));
+   }
+ 
+  private:
+-  Profile* GetProfile() {
+-    return Profile::FromWebUI(web_ui());
+-  }
++  Profile* GetProfile() { return Profile::FromWebUI(web_ui()); }
+ 
+   std::vector<containers::mojom::ContainerPtr> LoadContainers() {
+     auto list = containers::GetContainersFromPrefs(*GetProfile()->GetPrefs());
+@@ -89,9 +97,7 @@
+     }
+     base::ListValue out;
+     for (const auto& c : LoadContainers()) {
+-      if (!c) {
+-        continue;
+-      }
++      if (!c) continue;
+       base::DictValue d;
+       d.Set("id", c->id);
+       d.Set("name", c->name);
+@@ -147,8 +153,45 @@
+     }
+     const std::string& id = args[1].GetString();
+     auto list = LoadContainers();
++    for (const auto& c : list) {
++      if (c && c->id == id) {
++        containers::SetLocallyUsedContainerToPrefs(c, *GetProfile()->GetPrefs());
++        break;
++      }
++    }
+     std::erase_if(list, [&](const auto& c) { return c && c->id == id; });
+     containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
++
++  void HandleOpenTab(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.size() < 2 || !args[0].is_string() || !args[1].is_string()) {
++      return;
++    }
++    if (auto* tab = tabs::TabInterface::MaybeGetFromContents(
++            web_ui()->GetWebContents())) {
++      if (auto* browser = tab->GetBrowserWindowInterface()) {
++        pearmium::containers_ui::OpenNewTabInContainer(
++            browser, args[1].GetString(), false);
++      }
++    }
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
++
++  void HandleOpenTempTab(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.empty() || !args[0].is_string()) {
++      return;
++    }
++    if (auto* tab = tabs::TabInterface::MaybeGetFromContents(
++            web_ui()->GetWebContents())) {
++      if (auto* browser = tab->GetBrowserWindowInterface()) {
++        const std::string tid =
++            pearmium::containers_ui::RegisterTemporaryContainer(GetProfile());
++        pearmium::containers_ui::OpenNewTabInContainer(browser, tid, true);
++      }
++    }
+     ResolveJavascriptCallback(args[0], base::Value(true));
+   }
+ };
+@@ -175,44 +218,77 @@
+                         GotDataCallback callback) override {
+     static constexpr char kHtml[] = R"HTML(<!doctype html>
+ <meta charset="utf-8"><meta name="color-scheme" content="light dark">
+-<title>Pearmium Containers</title>
++<title>Pearmium Container Tabs</title>
+ <style>
+-  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
+-  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
+-  .row input[type=text] { flex: 1; padding: .4rem; }
+-  button { padding: .4rem .8rem; cursor: pointer; }
++  body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
++  h1 { margin-bottom: .25rem; }
++  .hint { color: #888; font-size: .92rem; margin-top: 0; }
++  .toolbar, .row { display: flex; gap: .5rem; align-items: center; margin: .6rem 0; }
++  .row { padding: .45rem .6rem; border: 1px solid rgba(128,128,128,.25); border-radius: 10px; }
++  .row input[type=text], .toolbar input[type=text] { flex: 1; padding: .4rem .55rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); }
++  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; min-width: 56px; text-align: center; }
++  button { padding: .4rem .75rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); cursor: pointer; background: transparent; color: inherit; }
++  button.primary { background: #3f39e8; color: #fff; border-color: #3f39e8; }
++  button.danger:hover { border-color: #dc2626; color: #dc2626; }
++  .status { font-size: .88rem; color: #16a34a; min-height: 1.2em; }
+ </style>
+-<h1>Containers</h1>
+-<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
+-<div class="row">
+-  <input id="newName" type="text" placeholder="New container name">
+-  <input id="newColor" type="color" value="#3f39e8">
+-  <button id="addBtn">Add</button>
++<h1>Container Tabs</h1>
++<p class="hint">Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds. Right-click any link, tab, or the <b>+</b> button to open tabs in a container.</p>
++<div class="toolbar">
++  <input id="newName" type="text" placeholder="New container name (e.g. Banking, Alt Account)">
++  <input id="newColor" type="color" value="#3f39e8" title="Container color">
++  <button id="addBtn" class="primary">Add Container</button>
++  <button id="tempBtn">New Temporary Container</button>
+ </div>
++<div id="status" class="status"></div>
+ <div id="list"></div>
++<p class="hint">Tip: You can also launch URLs from the command line with <code>--container="Work"</code> or <code>--temporary-container</code>. Deleting a container removes it from menus; open tabs keep their color and isolation until closed. Temporary containers use in-memory storage.</p>
+ <script type="module">
+ import {sendWithPromise} from 'chrome://resources/js/cr.js';
+ const listEl = document.getElementById('list');
++const statusEl = document.getElementById('status');
++function flash(msg) {
++  statusEl.textContent = msg;
++  setTimeout(() => { if (statusEl.textContent === msg) statusEl.textContent = ''; }, 2500);
++}
++function textColorFor(hex) {
++  const r = parseInt(hex.slice(1,3),16), g = parseInt(hex.slice(3,5),16), b = parseInt(hex.slice(5,7),16);
++  return (0.299*r + 0.587*g + 0.114*b) > 160 ? '#111827' : '#ffffff';
++}
++function stylePill(pill, name, hex) {
++  pill.textContent = name || 'Container';
++  pill.style.background = hex;
++  pill.style.color = textColorFor(hex);
++}
+ async function refresh() {
+   const items = await sendWithPromise('listContainers');
+   listEl.innerHTML = '';
+   for (const c of items) {
+     const row = document.createElement('div'); row.className = 'row';
+     const col = document.createElement('input'); col.type = 'color'; col.value = c.color;
++    const pill = document.createElement('span'); pill.className = 'pill'; stylePill(pill, c.name, c.color);
+     const name = document.createElement('input'); name.type = 'text'; name.value = c.name;
++    col.oninput = () => stylePill(pill, name.value, col.value);
++    name.oninput = () => stylePill(pill, name.value, col.value);
++    const open = document.createElement('button'); open.textContent = 'New Tab';
++    open.onclick = () => sendWithPromise('openContainerTab', c.id);
+     const save = document.createElement('button'); save.textContent = 'Save';
+-    save.onclick = async () => { await sendWithPromise('updateContainer', c.id, name.value, col.value); refresh(); };
+-    const del = document.createElement('button'); del.textContent = 'Delete';
+-    del.onclick = async () => { await sendWithPromise('deleteContainer', c.id); refresh(); };
+-    row.append(col, name, save, del); listEl.append(row);
++    save.onclick = async () => { await sendWithPromise('updateContainer', c.id, name.value, col.value); flash('Saved ' + name.value); refresh(); };
++    const del = document.createElement('button'); del.textContent = 'Delete'; del.className = 'danger';
++    del.onclick = async () => {
++      if (!confirm('Remove container "' + c.name + '" from menus? Open tabs will stay isolated until closed.')) return;
++      await sendWithPromise('deleteContainer', c.id); flash('Removed ' + c.name); refresh();
++    };
++    row.append(col, pill, name, open, save, del); listEl.append(row);
+   }
+ }
+ document.getElementById('addBtn').onclick = async () => {
+   const n = document.getElementById('newName');
+   if (!n.value.trim()) return;
+   await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
+-  n.value = ''; refresh();
+-};
++  flash('Added ' + n.value.trim()); n.value = ''; refresh();
++};
++document.getElementById('tempBtn').onclick = () => sendWithPromise('openTempContainerTab');
+ refresh();
+ </script>)HTML";
+     std::move(callback).Run(
+diff --git a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
+@@ -9,7 +9,7 @@
+ export function getHtml(this: SettingsMenuElement) {
+   return html`<!--_html_template_start_-->
+ <div role="navigation">
+-  <cr-menu-selector id="menu" selectable="a:not(#extensionsLink)"
++  <cr-menu-selector id="menu" selectable="a:not(#extensionsLink):not(#containersLink)"
+       attr-for-selected="href" @iron-activate="${this.onIronActivate_}"
+       @click="${this.onLinkClick_}" selected-attribute="selected">
+     ${this.settingsRefresh2026Enabled_ ? html`
+@@ -146,6 +146,13 @@
+     `}
+     <div ?hidden="${this.hideBottomMenuSeparator_()}" class="menu-separator">
+     </div>
++    <a role="menuitem" id="containersLink" class="cr-nav-menu-item"
++        href="chrome://pearmium-containers" target="_blank">
++      <cr-icon icon="settings:web-asset"></cr-icon>
++      <span class="menu-label">Containers</span>
++      <div class="cr-icon icon-external"></div>
++      <cr-ripple></cr-ripple>
++    </a>
+     <a role="menuitem" id="extensionsLink" class="cr-nav-menu-item"
+         href="chrome://extensions" target="_blank"
+         ?hidden="${this.shouldHideMenuItem_(this.pageVisibility_?.extensions)}"
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -346,6 +346,11 @@
+       pref-key="browser.split_view_drag_and_drop_enabled"
+       label="$i18n{allowSplitViewDragAndDrop}">
+   </settings-toggle-button>
++  <cr-link-row class="hr" id="manageContainers"
++      label="Container Tabs"
++      sub-label="Manage isolated container tabs (cookies, storage, and anti-fingerprinting noise seeds)"
++      @click="${this.onManageContainersClick_}" external>
++  </cr-link-row>
+ </settings-section>
+ ${this.showManagedThemeDialog_ ? html`
+   <managed-dialog @close="${this.onManagedDialogClose_}"
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.ts b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -749,6 +749,10 @@
+         'side_panel.alignment_overrides', entryId, newValue);
+   }
+ 
++  protected onManageContainersClick_() {
++    window.open('chrome://pearmium-containers', '_blank');
++  }
++
+   // SettingsViewMixin
+   override getFocusConfig() {
+     const map = new Map();

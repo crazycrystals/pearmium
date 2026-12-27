@@ -262,6 +262,8 @@ if [ -d "$PEAR_ROOT/third_party/brave_containers/components/containers" ]; then
   apply_pear_patch "$PEAR_PATCHES/pearmium-containers-tab-menu.patch"
   apply_pear_patch "$PEAR_PATCHES/pearmium-containers-cli.patch"
   apply_pear_patch "$PEAR_PATCHES/pearmium-containers-settings-page.patch"
+  apply_pear_patch "$PEAR_PATCHES/pearmium-containers-core-nav.patch"
+  apply_pear_patch "$PEAR_PATCHES/pearmium-containers-ux-parity.patch"
 fi
 
 # Chromium 156+ v8/BUILD.gn regression: snapshot_blob.bin needs :v8_snapshot in public_deps.

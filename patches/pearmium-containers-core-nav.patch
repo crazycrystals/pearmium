@@ -1,0 +1,568 @@
+Pearmium MIT-licensed Container Tabs core navigation, session restore, and CLI wiring.
+
+Fixes CreateTargetContents() dropping source_site_instance/container partitions,
+adds NavigateParams::storage_partition_config, inherits container partitions on
+new-tab links, persists/restores container IDs via session extra_data
+(keeping temporary containers in-memory), and wires --container /
+--temporary-container in StartupBrowserCreatorImpl. Zero GPL-3.0 code.
+
+diff --git a/chrome/browser/ui/pearmium_container_utils.h b/chrome/browser/ui/pearmium_container_utils.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/pearmium_container_utils.h
+@@ -0,0 +1,219 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_PEARMIUM_CONTAINER_UTILS_H_
++#define CHROME_BROWSER_UI_PEARMIUM_CONTAINER_UTILS_H_
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/feature_list.h"
++#include "base/hash/hash.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "url/gurl.h"
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/default_containers_list.h"
++#include "brave/components/containers/core/browser/prefs.h"
++#include "brave/components/containers/core/browser/temporary_container.h"
++#include "brave/components/containers/core/common/features.h"
++#include "brave/components/containers/core/mojom/containers.mojom.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/origin.h"
++#endif
++
++namespace pearmium::containers_ui {
++
++inline constexpr char kSessionExtraDataContainerIdKey[] =
++    "pearmium.container_id";
++
++struct ContainerDisplayInfo {
++  std::string id;
++  std::u16string name;
++  SkColor color = SkColorSetRGB(0x3F, 0x39, 0xE8);
++  bool is_temporary = false;
++};
++
++inline SkColor GetContrastTextColor(SkColor bg) {
++  const double luma = 0.299 * SkColorGetR(bg) + 0.587 * SkColorGetG(bg) +
++                      0.114 * SkColorGetB(bg);
++  return luma > 160.0 ? SkColorSetRGB(0x11, 0x18, 0x27) : SK_ColorWHITE;
++}
++
++inline std::u16string FormatContainerBadgeLabel(
++    const std::u16string& name,
++    bool is_temporary) {
++  if (name.empty()) {
++    return is_temporary ? u"Temp" : u"Container";
++  }
++  return is_temporary ? (u"Temp \u00b7 " + name) : name;
++}
++
++inline std::u16string FormatContainerDescriptiveLabel(
++    const std::u16string& name,
++    bool is_temporary) {
++  if (is_temporary) {
++    return name.empty() ? u"Temporary container"
++                        : (u"Temp container (" + name + u")");
++  }
++  return name.empty() ? u"Container" : (name + u" container");
++}
++
++#if BUILDFLAG(ENABLE_CONTAINERS)
++
++inline SkColor FallbackColorForContainerId(std::string_view id) {
++  static constexpr auto kPalette = std::to_array<SkColor>({
++      SkColorSetRGB(0xDB, 0x16, 0x37),
++      SkColorSetRGB(0xDC, 0x5D, 0x09),
++      SkColorSetRGB(0xC2, 0x8F, 0x00),
++      SkColorSetRGB(0x16, 0x8F, 0x4E),
++      SkColorSetRGB(0x0E, 0x8E, 0x8E),
++      SkColorSetRGB(0x3F, 0x39, 0xE8),
++      SkColorSetRGB(0x8B, 0x2F, 0xC9),
++      SkColorSetRGB(0xCC, 0x1D, 0x86),
++  });
++  return kPalette[base::FastHash(id) % kPalette.size()];
++}
++
++inline std::vector<::containers::mojom::ContainerPtr> LoadContainers(
++    Profile* profile) {
++  if (!profile || !profile->GetPrefs() ||
++      !base::FeatureList::IsEnabled(::containers::features::kContainers)) {
++    return {};
++  }
++  auto list = ::containers::GetContainersFromPrefs(*profile->GetPrefs());
++  if (list.empty()) {
++    list = ::containers::CreateDefaultContainersList();
++  }
++  return list;
++}
++
++inline std::string RegisterTemporaryContainer(
++    Profile* profile,
++    std::optional<std::string_view> custom_name = std::nullopt) {
++  if (!profile || !profile->GetPrefs() ||
++      !base::FeatureList::IsEnabled(::containers::features::kContainers)) {
++    return {};
++  }
++  auto temp = ::containers::CreateTemporaryContainer(custom_name);
++  ::containers::SetLocallyUsedContainerToPrefs(temp, *profile->GetPrefs());
++  return temp->id;
++}
++
++inline std::optional<ContainerDisplayInfo> ResolveContainerById(
++    Profile* profile,
++    std::string_view id) {
++  if (id.empty() || !profile || !profile->GetPrefs() ||
++      !base::FeatureList::IsEnabled(::containers::features::kContainers)) {
++    return std::nullopt;
++  }
++  const bool is_temp = ::containers::IsTemporaryContainerId(id);
++  for (const auto& c : LoadContainers(profile)) {
++    if (c && c->id == id) {
++      return ContainerDisplayInfo{std::string(id), base::UTF8ToUTF16(c->name),
++                                  c->background_color, is_temp};
++    }
++  }
++  if (auto local = ::containers::GetLocallyUsedContainerFromPrefs(
++          *profile->GetPrefs(), id)) {
++    return ContainerDisplayInfo{std::string(id), base::UTF8ToUTF16(local->name),
++                                local->background_color, is_temp};
++  }
++  return ContainerDisplayInfo{
++      std::string(id), is_temp ? u"Temp" : u"Container",
++      is_temp ? FallbackColorForContainerId(id)
++              : SkColorSetRGB(0x64, 0x74, 0x8B),
++      is_temp};
++}
++
++inline std::optional<ContainerDisplayInfo> ResolveContainerForWebContents(
++    content::WebContents* wc) {
++  if (!wc ||
++      !base::FeatureList::IsEnabled(::containers::features::kContainers)) {
++    return std::nullopt;
++  }
++  Profile* profile = Profile::FromBrowserContext(wc->GetBrowserContext());
++  if (!profile || profile->IsOffTheRecord()) {
++    return std::nullopt;
++  }
++  const std::string id = ::containers::GetContainerIdForWebContents(wc);
++  if (id.empty()) {
++    return std::nullopt;
++  }
++  return ResolveContainerById(profile, id);
++}
++
++inline std::optional<std::string> FindContainerIdByName(
++    Profile* profile,
++    std::string_view name) {
++  if (name.empty()) {
++    return std::nullopt;
++  }
++  for (const auto& c : LoadContainers(profile)) {
++    if (c && base::EqualsCaseInsensitiveASCII(c->name, name)) {
++      return c->id;
++    }
++  }
++  return std::nullopt;
++}
++
++inline std::optional<content::StoragePartitionConfig>
++MakeContainerPartitionConfig(Profile* profile,
++                             const std::string& container_id,
++                             bool is_temporary) {
++  if (!profile || container_id.empty() ||
++      !::containers::IsValidStoragePartitionKeyComponent(container_id)) {
++    return std::nullopt;
++  }
++  return content::StoragePartitionConfig::Create(
++      profile, ::containers::kContainersStoragePartitionDomain, container_id,
++      /*in_memory=*/profile->IsOffTheRecord() || is_temporary);
++}
++
++inline void OpenUrlInContainer(BrowserWindowInterface* browser,
++                               const GURL& url,
++                               const std::string& container_id,
++                               bool is_temporary) {
++  if (!browser || !url.is_valid()) {
++    return;
++  }
++  Profile* profile = browser->GetProfile();
++  NavigateParams nav(browser, url, ui::PAGE_TRANSITION_LINK);
++  nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
++  nav.initiator_origin = url::Origin();
++  if (!container_id.empty()) {
++    nav.storage_partition_config =
++        MakeContainerPartitionConfig(profile, container_id, is_temporary);
++  }
++  Navigate(&nav);
++}
++
++inline void OpenNewTabInContainer(BrowserWindowInterface* browser,
++                                  const std::string& container_id,
++                                  bool is_temporary) {
++  OpenUrlInContainer(browser, GURL("chrome://newtab"), container_id,
++                     is_temporary);
++}
++
++#endif  // BUILDFLAG(ENABLE_CONTAINERS)
++
++}  // namespace pearmium::containers_ui
++
++#endif  // CHROME_BROWSER_UI_PEARMIUM_CONTAINER_UTILS_H_
+diff --git a/chrome/browser/ui/pearmium_container_icon.h b/chrome/browser/ui/pearmium_container_icon.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/pearmium_container_icon.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_PEARMIUM_CONTAINER_ICON_H_
++#define CHROME_BROWSER_UI_PEARMIUM_CONTAINER_ICON_H_
++
++#include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/models/image_model.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/image/image_skia.h"
++
++namespace pearmium::containers_ui {
++
++inline ui::ImageModel MakeContainerColorDot(SkColor color, int size = 12) {
++  gfx::Canvas canvas(gfx::Size(size, size), /*image_scale=*/2.0f,
++                     /*is_opaque=*/false);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kFill_Style);
++  flags.setColor(color);
++  const float r = (size / 2.0f) - 1.0f;
++  canvas.DrawCircle(gfx::PointF(size / 2.0f, size / 2.0f), r, flags);
++  return ui::ImageModel::FromImageSkia(
++      gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), 2.0f));
++}
++
++}  // namespace pearmium::containers_ui
++
++#endif  // CHROME_BROWSER_UI_PEARMIUM_CONTAINER_ICON_H_
+diff --git a/chrome/browser/ui/navigator/browser_navigator_params.h b/chrome/browser/ui/navigator/browser_navigator_params.h
+--- a/chrome/browser/ui/navigator/browser_navigator_params.h
++++ b/chrome/browser/ui/navigator/browser_navigator_params.h
+@@ -24,6 +24,7 @@
+ #include "content/public/browser/reload_type.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/common/referrer.h"
+ #include "services/network/public/cpp/resource_request_body.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+@@ -336,6 +337,9 @@
+   // an about:blank or a data url navigation.
+   scoped_refptr<content::SiteInstance> source_site_instance;
+ 
++  // Optional StoragePartitionConfig override for Container Tabs.
++  std::optional<content::StoragePartitionConfig> storage_partition_config;
++
+   // Optional URLLoaderFactory to facilitate blob URL loading.
+   scoped_refptr<network::SharedURLLoaderFactory> blob_url_loader_factory;
+ 
+diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -76,6 +76,14 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/common/features.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
++#endif
+ #include "content/public/browser/site_isolation_policy.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -584,6 +592,24 @@
+       params.opener ? params.opener->GetSiteInstance()
+                     : tab_util::GetSiteInstanceForNewTab(
+                           params.browser->GetProfile(), url);
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (base::FeatureList::IsEnabled(containers::features::kContainers)) {
++    std::optional<content::StoragePartitionConfig> container_partition;
++    if (params.storage_partition_config) {
++      container_partition = containers::MaybeInheritStoragePartition(
++          *params.storage_partition_config);
++    } else if (params.source_site_instance) {
++      container_partition = containers::MaybeInheritStoragePartition(
++          params.source_site_instance->GetSecurityPrincipal()
++              .GetStoragePartitionConfig());
++    }
++    if (container_partition && !container_partition->is_default()) {
++      initial_site_instance_for_new_contents =
++          content::SiteInstance::CreateForFixedStoragePartition(
++              params.browser->GetProfile(), url, *container_partition);
++    }
++  }
++#endif
+ 
+   WebContents::CreateParams create_params(
+       params.browser->GetProfile(), initial_site_instance_for_new_contents);
+diff --git a/chrome/browser/ui/navigator/BUILD.gn b/chrome/browser/ui/navigator/BUILD.gn
+--- a/chrome/browser/ui/navigator/BUILD.gn
++++ b/chrome/browser/ui/navigator/BUILD.gn
+@@ -87,6 +87,9 @@
+     ]
+ 
+     deps += [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/common",
+       "//chrome/browser/apps/app_service",
+       "//chrome/browser/apps/link_capturing",
+       "//chrome/browser/ui:browser_init_state",
+diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/browser_live_tab_context.cc
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -18,6 +18,11 @@
+ #include "base/values.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/common/features.h"
++#endif
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
+ #include "chrome/browser/performance_manager/public/background_tab_loading_policy.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -207,6 +212,16 @@
+     extra_data.merge(contextual_tasks_controller->GetTabRestoreData(tab));
+   }
+ 
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (tab && tab->GetContents() &&
++      base::FeatureList::IsEnabled(containers::features::kContainers)) {
++    const std::string cid =
++        containers::GetContainerIdForWebContents(tab->GetContents());
++    if (!cid.empty()) {
++      extra_data["pearmium.container_id"] = cid;
++    }
++  }
++#endif
+   return extra_data;
+ }
+ 
+diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -12,6 +12,14 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_tab_restore_data.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/temporary_container.h"
++#include "brave/components/containers/core/common/features.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
++#endif
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_restore.h"
+@@ -72,6 +80,27 @@
+       content::CreateMapWithDefaultSessionStorageNamespace(
+           browser->GetProfile(), session_storage_namespace);
+   WebContents::CreateParams create_params(browser->GetProfile());
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (base::FeatureList::IsEnabled(containers::features::kContainers) &&
++      !browser->GetProfile()->IsOffTheRecord()) {
++    if (auto it = extra_data.find("pearmium.container_id");
++        it != extra_data.end() &&
++        containers::IsValidStoragePartitionKeyComponent(it->second)) {
++      const bool is_temp = containers::IsTemporaryContainerId(it->second);
++      auto partition_config = content::StoragePartitionConfig::Create(
++          browser->GetProfile(), containers::kContainersStoragePartitionDomain,
++          it->second, /*in_memory=*/is_temp);
++      const GURL selected_url =
++          (selected_navigation >= 0 &&
++           static_cast<size_t>(selected_navigation) < navigations.size())
++              ? navigations[selected_navigation].virtual_url()
++              : GURL("about:blank");
++      create_params.site_instance =
++          content::SiteInstance::CreateForFixedStoragePartition(
++              browser->GetProfile(), selected_url, partition_config);
++    }
++  }
++#endif
+   create_params.initially_hidden = initially_hidden;
+   create_params.desired_renderer_state =
+       WebContents::CreateParams::kNoRendererProcess;
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -487,6 +487,10 @@
+     sources = [ "browser_tabrestore.cc" ]
+     public_deps = [ ":browser_tabrestore" ]
+     deps = [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
+       ":browser_window_header",
+       ":tab_ui_helper",
+       "//base",
+@@ -547,6 +551,9 @@
+     sources = [ "browser_live_tab_context.cc" ]
+     public_deps = [ ":browser_live_tab_context" ]
+     deps = [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/common",
+       ":browser_commands",
+       ":browser_init_state",
+       ":browser_tab_strip",
+diff --git a/chrome/browser/sessions/session_service.cc b/chrome/browser/sessions/session_service.cc
+--- a/chrome/browser/sessions/session_service.cc
++++ b/chrome/browser/sessions/session_service.cc
+@@ -3,6 +3,11 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/sessions/session_service.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/common/features.h"
++#endif
+ 
+ #include <stddef.h>
+ 
+@@ -681,6 +686,16 @@
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreateSplitTabCommand(session_id, std::move(split)));
+   }
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (base::FeatureList::IsEnabled(containers::features::kContainers)) {
++    const std::string cid = containers::GetContainerIdForWebContents(tab);
++    if (!cid.empty()) {
++      command_storage_manager()->AppendRebuildCommand(
++          sessions::CreateAddTabExtraDataCommand(
++              session_id, "pearmium.container_id", cid));
++    }
++  }
++#endif
+ }
+ 
+ void SessionService::ScheduleResetCommands() {
+diff --git a/chrome/browser/sessions/BUILD.gn b/chrome/browser/sessions/BUILD.gn
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -139,6 +139,9 @@
+     ]
+ 
+     deps += [
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/common",
+       "//chrome/browser:after_startup_task_utils",
+       "//chrome/browser/content_settings:content_settings_factory",
+       "//chrome/browser/devtools",
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -3,6 +3,10 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
++#include "brave/components/containers/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_CONTAINERS)
++#include "chrome/browser/ui/pearmium_container_utils.h"
++#endif
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -17,6 +21,7 @@
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/no_destructor.h"
+ #include "base/not_fatal_until.h"
+ #include "base/time/time.h"
+ #include "base/version.h"
+@@ -442,6 +447,37 @@
+     }
+ 
+     NavigateParams params(browser, tab.url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
++#if BUILDFLAG(ENABLE_CONTAINERS)
++    if (base::FeatureList::IsEnabled(containers::features::kContainers) &&
++        !profile_->IsOffTheRecord()) {
++      static base::NoDestructor<std::string> cli_container_id;
++      static bool cli_container_is_temp = false;
++      static bool cli_container_resolved = false;
++      if (!cli_container_resolved) {
++        cli_container_resolved = true;
++        const std::string cname =
++            command_line_->GetSwitchValueUTF8("container");
++        if (command_line_->HasSwitch("temporary-container")) {
++          cli_container_is_temp = true;
++          *cli_container_id =
++              pearmium::containers_ui::RegisterTemporaryContainer(
++                  profile_, cname.empty()
++                                ? std::nullopt
++                                : std::optional<std::string_view>(cname));
++        } else if (!cname.empty()) {
++          if (auto found = pearmium::containers_ui::FindContainerIdByName(
++                  profile_, cname)) {
++            *cli_container_id = std::move(*found);
++          }
++        }
++      }
++      if (!cli_container_id->empty()) {
++        params.storage_partition_config =
++            pearmium::containers_ui::MakeContainerPartitionConfig(
++                profile_, *cli_container_id, cli_container_is_temp);
++      }
++    }
++#endif
+     if (tab.is_untrusted_launch) {
+       // Force an opaque initiator origin for custom scheme launches triggered
+       // externally (e.g., from another browser). This prevents downstream
+diff --git a/chrome/browser/ui/startup/BUILD.gn b/chrome/browser/ui/startup/BUILD.gn
+--- a/chrome/browser/ui/startup/BUILD.gn
++++ b/chrome/browser/ui/startup/BUILD.gn
+@@ -211,6 +211,10 @@
+     ]
+     deps += [
+       ":startup_tab",
++      "//brave/components/containers/buildflags",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
+       "//apps",
+       "//base:i18n",
+       "//build:branding_buildflags",
