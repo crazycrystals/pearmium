@@ -1,0 +1,107 @@
+Helium-style IPC propagation of browser-vended per-site noise tokens.
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/third_party/blink/public/mojom/navigation/navigation_params.mojom b/third_party/blink/public/mojom/navigation/navigation_params.mojom
+--- a/third_party/blink/public/mojom/navigation/navigation_params.mojom
++++ b/third_party/blink/public/mojom/navigation/navigation_params.mojom
+@@ -418,6 +418,14 @@
+   kNavigationProtection,
+ };
+ 
++// Per-site, per-session anti-fingerprinting noise tokens vended by the browser
++// process so all frames/workers for the same top-level site share consistent noise.
++struct HeliumNoiseTokens {
++  uint64 canvas;
++  uint64 audio;
++  uint64 hardware;
++};
++
+ // Used by commit IPC messages. Holds the parameters needed by the renderer to
+ // commit a navigation besides those in CommonNavigationParams.
+ struct CommitNavigationParams {
+@@ -607,6 +615,9 @@
+   // Resources preloaded by Early Hints responses, represented as LinkHeader
+   // structs containing the parsed href, as, and crossorigin attributes.
+   array<network.mojom.LinkHeader> early_hints_preloaded_resources;
++
++  // Optional browser-vended per-site noise tokens for this navigation.
++  HeliumNoiseTokens? helium_noise_tokens;
+ 
+   // Origins preconnected to by Early Hints responses, represented as LinkHeader
+   // structs containing the parsed href and crossorigin attribute. Deduped by
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -16,6 +16,7 @@
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "content/browser/helium_noise_token_store.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/i18n/rtl.h"
+ #include "base/json/json_writer.h"
+@@ -7578,6 +7579,19 @@
+   commit_params_->storage_key = GetRenderFrameHost()->CalculateStorageKey(
+       origin_to_commit,
+       commit_params_->storage_key.nonce() ? &*commit_params_->storage_key.nonce()
+                                           : nullptr);
++  if (auto* noise_store = HeliumNoiseTokenStore::FromBrowserContext(
++          frame_tree_node_->navigator().controller().GetBrowserContext())) {
++    const net::SchemefulSite top_level_site =
++        commit_params_->storage_key
++            .CopyWithForceEnabledThirdPartyStoragePartitioning()
++            .top_level_site();
++    const HeliumNoiseTokens tokens = noise_store->GetTokensForSite(
++        GetRenderFrameHost()->GetStoragePartition()->GetConfig(),
++        top_level_site);
++    commit_params_->helium_noise_tokens =
++        blink::mojom::HeliumNoiseTokens::New(tokens.canvas, tokens.audio,
++                                             tokens.hardware);
++  }
+ 
+   url::Origin origin_to_commit_for_commit = origin_to_commit;
+diff --git a/third_party/blink/renderer/core/workers/global_scope_creation_params.h b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+--- a/third_party/blink/renderer/core/workers/global_scope_creation_params.h
++++ b/third_party/blink/renderer/core/workers/global_scope_creation_params.h
+@@ -5,6 +5,7 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_GLOBAL_SCOPE_CREATION_PARAMS_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_WORKERS_GLOBAL_SCOPE_CREATION_PARAMS_H_
+ 
++#include <array>
+ #include <memory>
+ #include <optional>
+ #include <vector>
+@@ -265,6 +266,9 @@
+   mojo::PendingReceiver<mojom::blink::ReportingObserver>
+       coep_reporting_observer;
+   mojo::PendingReceiver<mojom::blink::ReportingObserver> dip_reporting_observer;
++
++  // Optional browser-vended per-site noise tokens inherited by this worker.
++  std::optional<std::array<uint64_t, 3>> helium_noise_tokens;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/workers/worker_thread.cc b/third_party/blink/renderer/core/workers/worker_thread.cc
+--- a/third_party/blink/renderer/core/workers/worker_thread.cc
++++ b/third_party/blink/renderer/core/workers/worker_thread.cc
+@@ -10,5 +10,6 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/ptr_util.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/no_destructor.h"
+@@ -579,6 +580,11 @@
+     const std::optional<WorkerBackingThreadStartupData>& thread_startup_data,
+     std::unique_ptr<WorkerDevToolsParams> devtools_params) {
+   DCHECK(IsCurrentThread());
++  if (global_scope_creation_params &&
++      global_scope_creation_params->helium_noise_tokens.has_value()) {
++    const auto& toks = *global_scope_creation_params->helium_noise_tokens;
++    SetHeliumThreadNoiseTokens(toks[0], toks[1], toks[2]);
++  }
+   if (IsOwningBackingThread()) {
+     DCHECK(thread_startup_data);
+   }

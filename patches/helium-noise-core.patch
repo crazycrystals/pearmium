@@ -18,7 +18,7 @@ diff --git a/third_party/blink/renderer/platform/helium_noise.h b/third_party/bl
 new file mode 100644
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/helium_noise.h
-@@ -0,0 +1,72 @@
+@@ -0,2 +1,80 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -61,8 +61,16 @@ new file mode 100644
 +PLATFORM_EXPORT uint64_t DeriveHeliumToken(HeliumNoiseFeature feature,
 +                                           std::string_view site_key = {});
 +
-+// Resets the in-memory session seed (e.g., when site data is cleared).
-+PLATFORM_EXPORT void ResetHeliumSessionSeed();
++// Sets/gets thread-local browser-vended noise tokens for the active execution
++// context (frame or worker thread). Passing 0 leaves a feature on fallback.
++PLATFORM_EXPORT void SetHeliumThreadNoiseTokens(uint64_t canvas,
++                                                uint64_t audio,
++                                                uint64_t hardware);
++PLATFORM_EXPORT bool GetHeliumThreadNoiseToken(HeliumNoiseFeature feature,
++                                               uint64_t* out_token);
++
+ // Resets the in-memory session seed (e.g., when site data is cleared).
+ PLATFORM_EXPORT void ResetHeliumSessionSeed();
 +
 +// Applies deterministic dual content+coordinate perturbation to RGBA/BGRA 8888
 +// pixels in place. origin_x/origin_y let sub-rect reads match full reads.
@@ -95,7 +103,7 @@ diff --git a/third_party/blink/renderer/platform/helium_noise.cc b/third_party/b
 new file mode 100644
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/helium_noise.cc
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,309 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -177,8 +185,47 @@ new file mode 100644
 +         base::FeatureList::IsEnabled(kHeliumHardwareConcurrencyNoise);
 +}
 +
++thread_local uint64_t g_thread_canvas_token = 0;
++thread_local uint64_t g_thread_audio_token = 0;
++thread_local uint64_t g_thread_hardware_token = 0;
++
++void SetHeliumThreadNoiseTokens(uint64_t canvas,
++                                uint64_t audio,
++                                uint64_t hardware) {
++  g_thread_canvas_token = canvas;
++  g_thread_audio_token = audio;
++  g_thread_hardware_token = hardware;
++}
++
++bool GetHeliumThreadNoiseToken(HeliumNoiseFeature feature,
++                               uint64_t* out_token) {
++  uint64_t tok = 0;
++  switch (feature) {
++    case HeliumNoiseFeature::kCanvas:
++      tok = g_thread_canvas_token;
++      break;
++    case HeliumNoiseFeature::kAudio:
++      tok = g_thread_audio_token;
++      break;
++    case HeliumNoiseFeature::kHardwareConcurrency:
++      tok = g_thread_hardware_token;
++      break;
++  }
++  if (tok == 0) {
++    return false;
++  }
++  if (out_token) {
++    *out_token = tok;
++  }
++  return true;
++}
++
 +uint64_t DeriveHeliumToken(HeliumNoiseFeature feature,
 +                           std::string_view site_key) {
++  uint64_t thread_tok = 0;
++  if (GetHeliumThreadNoiseToken(feature, &thread_tok)) {
++    return thread_tok;
++  }
 +  uint64_t h = SessionSeedStorage().load(std::memory_order_relaxed) ^
 +               static_cast<uint64_t>(feature);
 +  if (!site_key.empty()) {
