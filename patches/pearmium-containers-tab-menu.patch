@@ -141,3 +141,26 @@ diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/t
 +  }
 +#endif  // BUILDFLAG(ENABLE_CONTAINERS)
  }
+@@ -825,6 +825,11 @@
+     return matcher->IsCommandIdChecked(GetCommandIdAt(index));
+   }
+ #endif
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (GetCommandIdAt(index) == 50665) {
++    return false;
++  }
++#endif
+   return ui::SimpleMenuModel::IsItemCheckedAt(index);
+ }
+ 
+@@ -837,5 +842,10 @@
+     return matcher->IsCommandIdEnabled(GetCommandIdAt(index));
+   }
+ #endif
++#if BUILDFLAG(ENABLE_CONTAINERS)
++  if (GetCommandIdAt(index) == 50665) {
++    return true;
++  }
++#endif
+   return ui::SimpleMenuModel::IsEnabledAt(index);
+ }
