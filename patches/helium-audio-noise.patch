@@ -6,10 +6,11 @@ specification only, with no reference to Helium (GPLv3) source code or patches.
 diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/third_party/blink/renderer/modules/webaudio/audio_context.cc
 --- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
-@@ -10,5 +10,6 @@
+@@ -10,5 +10,7 @@
  #include "base/functional/callback_helpers.h"
  #include "base/metrics/histogram_functions.h"
 +#include "third_party/blink/renderer/platform/helium_noise.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
  #include "base/metrics/histogram_macros.h"
  #include "base/strings/strcat.h"
  #include "base/strings/to_string.h"
@@ -27,11 +28,12 @@ diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/thir
 diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
 --- a/third_party/blink/renderer/modules/webaudio/analyser_node.cc
 +++ b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
-@@ -28,6 +28,7 @@
+@@ -28,6 +28,8 @@
  #include "third_party/blink/renderer/bindings/modules/v8/v8_analyser_options.h"
  #include "third_party/blink/renderer/modules/webaudio/analyser_handler.h"
  #include "third_party/blink/renderer/modules/webaudio/audio_graph_tracer.h"
 +#include "third_party/blink/renderer/platform/helium_noise.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
  #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
  
  namespace blink {
@@ -86,11 +88,12 @@ diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/thir
 diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 --- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,8 @@
  #include "base/metrics/histogram_functions.h"
  #include "base/metrics/histogram_macros.h"
  #include "base/numerics/safe_conversions.h"
 +#include "third_party/blink/renderer/platform/helium_noise.h"
++#include "third_party/blink/renderer/platform/weborigin/security_origin.h"
  #include "media/base/audio_glitch_info.h"
  #include "third_party/blink/public/platform/platform.h"
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
