@@ -31,6 +31,26 @@ diff --git a/third_party/blink/public/mojom/navigation/navigation_params.mojom b
  
    // Origins preconnected to by Early Hints responses, represented as LinkHeader
    // structs containing the parsed href and crossorigin attribute. Deduped by
+diff --git a/content/browser/renderer_host/navigation_controller_impl.cc b/content/browser/renderer_host/navigation_controller_impl.cc
+--- a/content/browser/renderer_host/navigation_controller_impl.cc
++++ b/content/browser/renderer_host/navigation_controller_impl.cc
+@@ -4876,5 +4876,6 @@
+           blink::mojom::NavigationApiHistoryEntryArrays::New(),
+           /*early_hints_preloaded_resources=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
++          /*helium_noise_tokens=*/nullptr,
+           /*early_hints_preconnects=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
+diff --git a/content/browser/renderer_host/navigation_entry_impl.cc b/content/browser/renderer_host/navigation_entry_impl.cc
+--- a/content/browser/renderer_host/navigation_entry_impl.cc
++++ b/content/browser/renderer_host/navigation_entry_impl.cc
+@@ -1071,5 +1071,6 @@
+           blink::mojom::NavigationApiHistoryEntryArrays::New(),
+           /*early_hints_preloaded_resources=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
++          /*helium_noise_tokens=*/nullptr,
+           /*early_hints_preconnects=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
 diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
@@ -42,6 +62,20 @@ diff --git a/content/browser/renderer_host/navigation_request.cc b/content/brows
  #include "base/debug/dump_without_crashing.h"
  #include "base/feature_list.h"
  #include "base/files/file_path.h"
+@@ -1455,5 +1456,6 @@
+           blink::mojom::NavigationApiHistoryEntryArrays::New(),
+           /*early_hints_preloaded_resources=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
++          /*helium_noise_tokens=*/nullptr,
+           /*early_hints_preconnects=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
+@@ -1629,5 +1631,6 @@
+           blink::mojom::NavigationApiHistoryEntryArrays::New(),
+           /*early_hints_preloaded_resources=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
++          /*helium_noise_tokens=*/nullptr,
+           /*early_hints_preconnects=*/
+           std::vector<network::mojom::LinkHeaderPtr>(),
 @@ -7578,4 +7579,17 @@
    commit_params_->storage_key = GetRenderFrameHost()->CalculateStorageKey(
        origin_to_commit, base::OptionalToPtr(nonce));
