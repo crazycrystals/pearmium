@@ -1,0 +1,337 @@
+Helium-style noise core (session-scoped deterministic anti-fingerprinting).
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1609,5 +1609,7 @@
+     "theme/web_theme_engine_helper.cc",
+     "theme/web_theme_engine_helper.h",
++    "helium_noise.cc",
++    "helium_noise.h",
+     "timer.cc",
+     "timer.h",
+     "tracked_element_id.h",
+diff --git a/third_party/blink/renderer/platform/helium_noise.h b/third_party/blink/renderer/platform/helium_noise.h
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/platform/helium_noise.h
+@@ -0,0 +1,68 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Cleanroom implementation: written independently from a high-level behavioral
++// specification only, with no reference to Helium (GPLv3) source code or patches.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_HELIUM_NOISE_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_HELIUM_NOISE_H_
++
++#include <cstdint>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "base/feature_list.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++
++class SkPixmap;
++
++namespace blink {
++
++PLATFORM_EXPORT BASE_DECLARE_FEATURE(kHeliumNoise);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE(kHeliumCanvasNoise);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE(kHeliumAudioNoise);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE(kHeliumHardwareConcurrencyNoise);
++
++enum class HeliumNoiseFeature : uint64_t {
++  kCanvas = 0x43414E5641533031ULL,
++  kAudio = 0x415544494F303031ULL,
++  kHardwareConcurrency = 0x4857434F52453031ULL,
++};
++
++PLATFORM_EXPORT bool IsHeliumCanvasNoiseEnabled();
++PLATFORM_EXPORT bool IsHeliumAudioNoiseEnabled();
++PLATFORM_EXPORT bool IsHeliumHardwareConcurrencyNoiseEnabled();
++
++// Derives a stable per-session, per-site, per-feature 64-bit token.
++// Passing an empty site_key falls back to the process session seed only.
++PLATFORM_EXPORT uint64_t DeriveHeliumToken(HeliumNoiseFeature feature,
++                                           std::string_view site_key = {});
++
++// Resets the in-memory session seed (e.g., when site data is cleared).
++PLATFORM_EXPORT void ResetHeliumSessionSeed();
++
++// Applies deterministic dual content+coordinate perturbation to RGBA/BGRA 8888
++// pixels in place. origin_x/origin_y let sub-rect reads match full reads.
++PLATFORM_EXPORT void ApplyHeliumCanvasNoise(const SkPixmap& pixmap,
++                                            uint64_t token,
++                                            int origin_x = 0,
++                                            int origin_y = 0);
++
++// Applies whole-buffer-hashed multiplicative jitter within +/-0.01%.
++PLATFORM_EXPORT void ApplyHeliumAudioFloatJitter(base::span<float> samples,
++                                                 uint64_t token);
++PLATFORM_EXPORT void ApplyHeliumAudioByteJitter(base::span<uint8_t> samples,
++                                                uint64_t token);
++
++// Rounds AudioContext.baseLatency (seconds) to the nearest 10 ms.
++PLATFORM_EXPORT double RoundHeliumBaseLatency(double seconds);
++
++// Clamps real_cores to even [2, 16] and deterministically picks from
++// {clamped, clamped - 2, clamped - 4} (bounded below by 2).
++PLATFORM_EXPORT unsigned GetHeliumHardwareConcurrency(unsigned real_cores,
++                                                      uint64_t token);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_HELIUM_NOISE_H_
+diff --git a/third_party/blink/renderer/platform/helium_noise.cc b/third_party/blink/renderer/platform/helium_noise.cc
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/platform/helium_noise.cc
+@@ -0,0 +1,243 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Cleanroom implementation: written independently from a high-level behavioral
++// specification only, with no reference to Helium (GPLv3) source code or patches.
++
++#include "third_party/blink/renderer/platform/helium_noise.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstring>
++#include <vector>
++
++#include "base/rand_util.h"
++#include "third_party/skia/include/core/SkColorType.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++
++namespace blink {
++
++BASE_FEATURE(kHeliumNoise, "HeliumNoise", base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kHeliumCanvasNoise,
++             "HeliumCanvasNoise",
++             base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kHeliumAudioNoise,
++             "HeliumAudioNoise",
++             base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kHeliumHardwareConcurrencyNoise,
++             "HeliumHardwareConcurrencyNoise",
++             base::FEATURE_ENABLED_BY_DEFAULT);
++
++namespace {
++
++std::atomic<uint64_t>& SessionSeedStorage() {
++  static std::atomic<uint64_t> seed{base::RandUint64() | 1ULL};
++  return seed;
++}
++
++uint64_t SplitMix64(uint64_t x) {
++  x += 0x9e3779b97f4a7c15ULL;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++  return x ^ (x >> 31);
++}
++
++uint64_t HashBytes(uint64_t seed, base::span<const uint8_t> data) {
++  uint64_t h = seed ^ 0xcbf29ce484222325ULL;
++  for (uint8_t b : data) {
++    h ^= b;
++    h *= 0x100000001b3ULL;
++  }
++  return SplitMix64(h);
++}
++
++uint8_t ClampAdd(uint8_t v, int delta) {
++  return static_cast<uint8_t>(std::clamp(static_cast<int>(v) + delta, 0, 255));
++}
++
++int SignedRange(uint64_t h, int max_abs) {
++  const int span = max_abs * 2 + 1;
++  return static_cast<int>(h % static_cast<uint64_t>(span)) - max_abs;
++}
++
++}  // namespace
++
++bool IsHeliumCanvasNoiseEnabled() {
++  return base::FeatureList::IsEnabled(kHeliumNoise) &&
++         base::FeatureList::IsEnabled(kHeliumCanvasNoise);
++}
++
++bool IsHeliumAudioNoiseEnabled() {
++  return base::FeatureList::IsEnabled(kHeliumNoise) &&
++         base::FeatureList::IsEnabled(kHeliumAudioNoise);
++}
++
++bool IsHeliumHardwareConcurrencyNoiseEnabled() {
++  return base::FeatureList::IsEnabled(kHeliumNoise) &&
++         base::FeatureList::IsEnabled(kHeliumHardwareConcurrencyNoise);
++}
++
++uint64_t DeriveHeliumToken(HeliumNoiseFeature feature,
++                           std::string_view site_key) {
++  uint64_t h = SessionSeedStorage().load(std::memory_order_relaxed) ^
++               static_cast<uint64_t>(feature);
++  if (!site_key.empty()) {
++    h = HashBytes(h, base::as_byte_span(site_key));
++  } else {
++    h = SplitMix64(h);
++  }
++  return h;
++}
++
++void ResetHeliumSessionSeed() {
++  SessionSeedStorage().store(base::RandUint64() | 1ULL,
++                             std::memory_order_relaxed);
++}
++
++void ApplyHeliumCanvasNoise(const SkPixmap& pixmap,
++                            uint64_t token,
++                            int origin_x,
++                            int origin_y) {
++  const SkColorType ct = pixmap.colorType();
++  if (ct != kRGBA_8888_SkColorType && ct != kBGRA_8888_SkColorType) {
++    return;
++  }
++  const int width = pixmap.width();
++  const int height = pixmap.height();
++  if (width <= 0 || height <= 0 || !pixmap.writable_addr()) {
++    return;
++  }
++
++  const bool is_bgra = (ct == kBGRA_8888_SkColorType);
++  const size_t row_bytes = pixmap.rowBytes();
++  const auto* src_base = static_cast<const uint8_t*>(pixmap.addr());
++  auto* dst_base = static_cast<uint8_t*>(pixmap.writable_addr());
++
++  // Snapshot original unnoised pixels so 3x3 neighborhood hashes depend only
++  // on the input image and never on already-perturbed neighbors.
++  std::vector<uint8_t> orig(static_cast<size_t>(height) *
++                            static_cast<size_t>(width) * 4u);
++  for (int y = 0; y < height; ++y) {
++    std::memcpy(orig.data() + static_cast<size_t>(y) * width * 4u,
++                src_base + static_cast<size_t>(y) * row_bytes,
++                static_cast<size_t>(width) * 4u);
++  }
++
++  auto pixel_at = [&](int x, int y) -> const uint8_t* {
++    const int cx = std::clamp(x, 0, width - 1);
++    const int cy = std::clamp(y, 0, height - 1);
++    return orig.data() + (static_cast<size_t>(cy) * width + cx) * 4u;
++  };
++
++  for (int y = 0; y < height; ++y) {
++    uint8_t* row = dst_base + static_cast<size_t>(y) * row_bytes;
++    for (int x = 0; x < width; ++x) {
++      const uint8_t* p = pixel_at(x, y);
++      if (p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0) {
++        continue;  // Leave fully empty transparent pixels untouched.
++      }
++
++      // 3x3 neighborhood hash (content-dependent) + spread detection.
++      uint64_t content_h = token ^ 0xa5a5a5a5a5a5a5a5ULL;
++      uint8_t min_rgb = 255;
++      uint8_t max_rgb = 0;
++      for (int dy = -1; dy <= 1; ++dy) {
++        for (int dx = -1; dx <= 1; ++dx) {
++          const uint8_t* nb = pixel_at(x + dx, y + dy);
++          const uint32_t packed = static_cast<uint32_t>(nb[0]) |
++                                  (static_cast<uint32_t>(nb[1]) << 8) |
++                                  (static_cast<uint32_t>(nb[2]) << 16) |
++                                  (static_cast<uint32_t>(nb[3]) << 24);
++          content_h = SplitMix64(content_h ^ packed);
++          min_rgb = std::min({min_rgb, nb[0], nb[1], nb[2]});
++          max_rgb = std::max({max_rgb, nb[0], nb[1], nb[2]});
++        }
++      }
++
++      // Coordinate hash (avalanched) defeats calibration subtraction.
++      const uint64_t gx = static_cast<uint64_t>(static_cast<int64_t>(origin_x + x));
++      const uint64_t gy = static_cast<uint64_t>(static_cast<int64_t>(origin_y + y));
++      const uint64_t coord_h =
++          SplitMix64(token ^ SplitMix64(gx) ^ (SplitMix64(gy) << 1));
++      const uint64_t mix = SplitMix64(content_h ^ coord_h);
++
++      uint8_t* out = row + static_cast<size_t>(x) * 4u;
++      const bool smooth = (max_rgb - min_rgb) <= 2;
++      if (smooth) {
++        // Sparse single-channel +/-1 (~1 in 4 pixels) to avoid banding.
++        if ((mix & 3u) == 0u) {
++          const int ch = static_cast<int>((mix >> 2) % 3u);
++          const int delta = ((mix >> 4) & 1u) ? 1 : -1;
++          const int idx = is_bgra ? (2 - ch) : ch;
++          out[idx] = ClampAdd(p[idx], delta);
++        }
++      } else {
++        // Textured region: per-channel +/-2.
++        out[0] = ClampAdd(p[0], SignedRange(SplitMix64(mix + 1), 2));
++        out[1] = ClampAdd(p[1], SignedRange(SplitMix64(mix + 2), 2));
++        out[2] = ClampAdd(p[2], SignedRange(SplitMix64(mix + 3), 2));
++      }
++
++      // Preserve 0/255 alpha boundaries; semi-transparent perturbed +/-1.
++      if (p[3] > 0 && p[3] < 255) {
++        const int da = SignedRange(SplitMix64(mix + 4), 1);
++        out[3] = static_cast<uint8_t>(
++            std::clamp(static_cast<int>(p[3]) + da, 1, 254));
++      }
++    }
++  }
++}
++
++void ApplyHeliumAudioFloatJitter(base::span<float> samples, uint64_t token) {
++  if (samples.empty()) {
++    return;
++  }
++  const uint64_t buf_hash =
++      HashBytes(token, base::as_bytes(samples));
++  for (size_t i = 0; i < samples.size(); ++i) {
++    const uint64_t h = SplitMix64(buf_hash ^ static_cast<uint64_t>(i));
++    // Map to [-1.0, +1.0] * 0.0001 (+/-0.01% relative jitter).
++    const double unit =
++        (static_cast<double>(h & 0xFFFFFFULL) / 8388607.5) - 1.0;
++    samples[i] = static_cast<float>(static_cast<double>(samples[i]) *
++                                    (1.0 + unit * 0.0001));
++  }
++}
++
++void ApplyHeliumAudioByteJitter(base::span<uint8_t> samples, uint64_t token) {
++  if (samples.empty()) {
++    return;
++  }
++  const uint64_t buf_hash = HashBytes(token, samples);
++  for (size_t i = 0; i < samples.size(); ++i) {
++    if (samples[i] == 0) {
++      continue;
++    }
++    const uint64_t h = SplitMix64(buf_hash ^ static_cast<uint64_t>(i));
++    const int delta = ((h & 3u) == 0u) ? (((h >> 2) & 1u) ? 1 : -1) : 0;
++    samples[i] = ClampAdd(samples[i], delta);
++  }
++}
++
++double RoundHeliumBaseLatency(double seconds) {
++  return std::round(seconds * 100.0) / 100.0;
++}
++
++unsigned GetHeliumHardwareConcurrency(unsigned real_cores, uint64_t token) {
++  unsigned clamped = std::clamp(real_cores, 2u, 16u);
++  clamped &= ~1u;  // Floor odd core counts to nearest even number.
++  unsigned candidates[3] = {clamped, clamped, clamped};
++  size_t count = 1;
++  if (clamped > 2u) {
++    candidates[count++] = clamped - 2u;
++  }
++  if (clamped > 4u) {
++    candidates[count++] = clamped - 4u;
++  }
++  const uint64_t pick = SplitMix64(token ^ static_cast<uint64_t>(real_cores));
++  return candidates[pick % count];
++}
++
++}  // namespace blink

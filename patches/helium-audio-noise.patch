@@ -1,0 +1,115 @@
+Helium-style Web Audio readback jitter and baseLatency rounding.
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+@@ -10,5 +10,6 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/metrics/histogram_functions.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/to_string.h"
+@@ -1414,7 +1415,10 @@
+ double AudioContext::baseLatency() const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
+   DCHECK(destinationNode());
+ 
++  if (IsHeliumAudioNoiseEnabled()) {
++    return RoundHeliumBaseLatency(base_latency_);
++  }
+   return base_latency_;
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+--- a/third_party/blink/renderer/modules/webaudio/analyser_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+@@ -28,6 +28,7 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_analyser_options.h"
+ #include "third_party/blink/renderer/modules/webaudio/analyser_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_graph_tracer.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
+ 
+ namespace blink {
+@@ -126,19 +127,47 @@
+ void AnalyserNode::getFloatFrequencyData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatFrequencyData(array.Get(),
+                                              context()->currentTime());
++  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
++    auto* ctx = GetExecutionContext();
++    const std::string key =
++        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++    ApplyHeliumAudioFloatJitter(
++        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
++  }
+ }
+ 
+ void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
+   GetAnalyserHandler().GetByteFrequencyData(array.Get(),
+                                             context()->currentTime());
++  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
++    auto* ctx = GetExecutionContext();
++    const std::string key =
++        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++    ApplyHeliumAudioByteJitter(
++        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
++  }
+ }
+ 
+ void AnalyserNode::getFloatTimeDomainData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatTimeDomainData(array.Get());
++  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
++    auto* ctx = GetExecutionContext();
++    const std::string key =
++        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++    ApplyHeliumAudioFloatJitter(
++        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
++  }
+ }
+ 
+ void AnalyserNode::getByteTimeDomainData(NotShared<DOMUint8Array> array) {
+   GetAnalyserHandler().GetByteTimeDomainData(array.Get());
++  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
++    auto* ctx = GetExecutionContext();
++    const std::string key =
++        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++    ApplyHeliumAudioByteJitter(
++        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
++  }
+ }
+ 
+ void AnalyserNode::ReportDidCreate() {
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -30,6 +30,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/numerics/safe_conversions.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "media/base/audio_glitch_info.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+@@ -649,7 +650,18 @@
+     DCHECK(rendered_buffer);
+     if (!rendered_buffer) {
+       return;
+     }
++    if (IsHeliumAudioNoiseEnabled()) {
++      const std::string key =
++          GetExecutionContext()->GetSecurityOrigin()->ToString().Utf8();
++      const uint64_t token = DeriveHeliumToken(HeliumNoiseFeature::kAudio, key);
++      for (unsigned ch = 0; ch < rendered_buffer->numberOfChannels(); ++ch) {
++        NotShared<DOMFloat32Array> data = rendered_buffer->getChannelData(ch);
++        if (data && data->Data()) {
++          ApplyHeliumAudioFloatJitter(data->AsSpan(), token);
++        }
++      }
++    }
+ 
+     // Call the offline rendering completion event listener.
+     DispatchEvent(*OfflineAudioCompletionEvent::Create(rendered_buffer));

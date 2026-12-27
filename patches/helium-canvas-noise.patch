@@ -1,0 +1,92 @@
+Helium-style Canvas 2D readback & export perturbation.
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -37,6 +37,7 @@
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/types/optional_util.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+@@ -44,6 +46,7 @@
+ #include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkSurface.h"
++#include "third_party/skia/include/core/SkBitmap.h"
+ #include "ui/gfx/hdr_metadata.h"
+ #include "ui/gfx/skia_span_util.h"
+ 
+@@ -149,20 +152,40 @@
+ bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
+                                   const double& quality,
+                                   Vector<unsigned char>* encoded_image) const {
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
++  if (IsHeliumCanvasNoiseEnabled()) {
++    SkBitmap copy;
++    if (copy.tryAllocPixels(pixmap_.info()) &&
++        pixmap_.readPixels(copy.info(), copy.getPixels(), copy.rowBytes(), 0, 0)) {
++      ApplyHeliumCanvasNoise(
++          copy.pixmap(), DeriveHeliumToken(HeliumNoiseFeature::kCanvas));
++      return ImageEncoder::Encode(encoded_image, copy.pixmap(),
++                                  base::OptionalToPtr(hdr_metadata), mime_type,
++                                  quality);
++    }
++  }
+   return ImageEncoder::Encode(encoded_image, pixmap_,
+                               base::OptionalToPtr(hdr_metadata), mime_type,
+                               quality);
+ }
+ 
+ String ImageDataBuffer::ToDataURL(const ImageEncodingMimeType mime_type,
+                                   const double& quality) const {
+   DCHECK(is_valid_);
+   Vector<unsigned char> result;
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
+-  if (!ImageEncoder::Encode(&result, pixmap_, base::OptionalToPtr(hdr_metadata),
++  SkPixmap encode_pixmap = pixmap_;
++  SkBitmap copy;
++  if (IsHeliumCanvasNoiseEnabled() && copy.tryAllocPixels(pixmap_.info()) &&
++      pixmap_.readPixels(copy.info(), copy.getPixels(), copy.rowBytes(), 0, 0)) {
++    ApplyHeliumCanvasNoise(copy.pixmap(),
++                           DeriveHeliumToken(HeliumNoiseFeature::kCanvas));
++    encode_pixmap = copy.pixmap();
++  }
++  if (!ImageEncoder::Encode(&result, encode_pixmap,
++                            base::OptionalToPtr(hdr_metadata),
+                             mime_type, quality)) {
+     return "data:,";
+   }
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -16,6 +16,7 @@
+ #include <utility>
+ 
+ #include "base/byte_size.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ #include "base/check.h"
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
+@@ -1512,7 +1513,14 @@
+     if (!read_pixels_successful) {
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
++    } else if (IsHeliumCanvasNoiseEnabled()) {
++      const auto* ctx = GetTopExecutionContext();
++      const std::string site_key =
++          ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++      ApplyHeliumCanvasNoise(
++          image_data_pixmap,
++          DeriveHeliumToken(HeliumNoiseFeature::kCanvas, site_key), sx, sy);
+     }
+   }
+ 

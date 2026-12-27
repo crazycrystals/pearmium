@@ -239,6 +239,12 @@ apply_pear_patch "$PEAR_PATCHES/pearmium-win-tier3-cookie-zeroize-and-watchdog.p
 # chrome://pearmium-faq page.
 apply_pear_patch "$PEAR_PATCHES/pearmium-faq-page.patch"
 
+# Cleanroom Helium-style anti-fingerprinting (session-scoped noise, default ON).
+apply_pear_patch "$PEAR_PATCHES/helium-noise-core.patch"
+apply_pear_patch "$PEAR_PATCHES/helium-canvas-noise.patch"
+apply_pear_patch "$PEAR_PATCHES/helium-audio-noise.patch"
+apply_pear_patch "$PEAR_PATCHES/helium-hardware-concurrency.patch"
+
 # Chromium 156+ v8/BUILD.gn regression: snapshot_blob.bin needs :v8_snapshot in public_deps.
 if grep -qF '":v8_snapshot"' "$PEAR_SRC/v8/BUILD.gn"; then
   pear_v8_fix=$(cd "$PEAR_SRC" && python3 -c "

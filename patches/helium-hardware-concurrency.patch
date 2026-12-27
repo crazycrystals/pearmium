@@ -1,0 +1,28 @@
+Helium-style even-clamped navigator.hardwareConcurrency randomization.
+
+Cleanroom implementation: written independently from a high-level behavioral
+specification only, with no reference to Helium (GPLv3) source code or patches.
+
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -5,11 +5,18 @@
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
+ #include "base/system/sys_info.h"
++#include "third_party/blink/renderer/platform/helium_noise.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
+-  return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
++  const unsigned real =
++      static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
++  if (IsHeliumHardwareConcurrencyNoiseEnabled()) {
++    return GetHeliumHardwareConcurrency(
++        real, DeriveHeliumToken(HeliumNoiseFeature::kHardwareConcurrency));
++  }
++  return real;
+ }
+ 
+ }  // namespace blink
