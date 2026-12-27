@@ -35,6 +35,8 @@ $PEAR_TIER2_USER = 'PearmiumBrowser'
 $PEAR_ELEV_SVC = 'ChromiumElevationService'
 $PEAR_PS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
+$pearProgDataUrl = ($env:ProgramData -replace '\\', '/').TrimEnd('/')
+$pearProgDrive = if ($pearProgDataUrl -match '^([A-Za-z]:)') { $Matches[1] } else { 'C:' }
 $PEAR_LOCKED_POLICY_NOTE = @(
   'Always locked in HKLM:\SOFTWARE\Policies\Chromium:',
   '  ApplicationBoundEncryptionEnabled = 1',
@@ -43,13 +45,13 @@ $PEAR_LOCKED_POLICY_NOTE = @(
   '  DynamicCodeSettings = 1',
   '  RemoteDebuggingAllowed = 0',
   '  NativeMessagingUserLevelHosts = 0',
-  '  URLBlocklist = file:///C:/ProgramData/Pearmium/{Profiles,BrokerState}'
+  "  URLBlocklist = file:///$pearProgDataUrl/Pearmium/{Profiles,BrokerState}"
 ) -join [Environment]::NewLine
 $PEAR_URL_BLOCKLIST = @(
-  'file:///C:/ProgramData/Pearmium/Profiles',
-  'file:///C:/PROGRA~3/Pearmium/Profiles',
-  'file:///C:/ProgramData/Pearmium/BrokerState',
-  'file:///C:/PROGRA~3/Pearmium/BrokerState'
+  "file:///$pearProgDataUrl/Pearmium/Profiles",
+  "file:///$pearProgDrive/PROGRA~3/Pearmium/Profiles",
+  "file:///$pearProgDataUrl/Pearmium/BrokerState",
+  "file:///$pearProgDrive/PROGRA~3/Pearmium/BrokerState"
 )
 
 $PEAR_BUILTIN_EXCLUDED_USERS = @(

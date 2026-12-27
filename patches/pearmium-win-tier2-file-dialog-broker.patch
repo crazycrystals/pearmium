@@ -50,7 +50,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  #include "base/types/expected.h"
  #include "base/version_info/version_info.h"
  #include "base/win/access_control_list.h"
-@@ -644,12 +649,23 @@
+@@ -644,12 +649,26 @@
    const base::FilePath downloads_dir = caller_dropbox.Append(L"Downloads");
    const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
    const base::FilePath app_icons_dir = caller_dropbox.Append(L"AppIcons");
@@ -60,9 +60,12 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      caller_dropbox.Append(L"BrokerPrivate");
 +  // Strictly excludes browser_sid so PearmiumBrowser cannot read, forge, or
 +  // race validated dialog requests (.req.json) or user selections (.dlg.json).
++  // Deny DELETE on BrokerPrivate itself (0x1201bf on dir, 0x1301bf on
++  // children only) so caller_sid cannot rename/replace it with a junction.
 +  const std::wstring broker_private_sddl = base::StrCat(
-+      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;",
-+       caller_sid, L")"});
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
++       L"(A;;0x1201bf;;;",
++       caller_sid, L")(A;OICIIO;0x1301bf;;;", caller_sid, L")"});
  
    if (!CreateAndSecureDirectory(dropbox_root, dropbox_root_sddl) ||
        !CreateAndSecureDirectory(caller_dropbox, dropbox_user_sddl) ||
@@ -75,7 +78,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2079,1135 @@
+@@ -2063,9 +2082,1196 @@
    return S_OK;
  }
  
@@ -492,8 +495,21 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  base::win::ScopedHandle dst;
 +  if (!final_dest.empty()) {
 +    // The user picked this exact path (and confirmed any overwrite prompt).
++    // Refuse reparse points/directories and unlink any existing entry before
++    // opening with CREATE_NEW so a pre-existing hardlink target is never
++    // truncated before nNumberOfLinks is verified.
++    const DWORD existing_attrs = ::GetFileAttributesW(final_dest.value().c_str());
++    if (existing_attrs != INVALID_FILE_ATTRIBUTES) {
++      if ((existing_attrs &
++           (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
++        return false;
++      }
++      if (!::DeleteFileW(final_dest.value().c_str())) {
++        return false;
++      }
++    }
 +    HANDLE raw = ::CreateFileW(
-+        final_dest.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++        final_dest.value().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
 +        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 +    if (raw == INVALID_HANDLE_VALUE) {
 +      return false;
@@ -754,9 +770,12 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  const base::FilePath uploads_dir = caller_dropbox.Append(L"Uploads");
 +  const base::FilePath broker_private_dir =
 +      caller_dropbox.Append(L"BrokerPrivate");
++  // Deny DELETE on BrokerPrivate itself (0x1201bf on dir, 0x1301bf on
++  // children only) so caller_sid cannot rename/replace it with a junction.
 +  const std::wstring broker_private_sddl = base::StrCat(
-+      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;",
-+       caller_sid, L")"});
++      {L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
++       L"(A;;0x1201bf;;;",
++       caller_sid, L")(A;OICIIO;0x1301bf;;;", caller_sid, L")"});
 +  if (!RejectReparsePoint(caller_dropbox) || !RejectReparsePoint(broker_dir) ||
 +      !RejectReparsePoint(broker_private_dir) ||
 +      !RejectReparsePoint(downloads_dir) || !RejectReparsePoint(uploads_dir) ||
@@ -776,8 +795,6 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  }
 +  const base::FilePath out_path = broker_dir.Append(job_id + kBrokerOutSuffix);
 +  const base::FilePath state_path = GetBrokerStatePath(pear_root, caller_sid);
-+  base::AutoLock state_lock(GetBrokerStateLock());
-+  base::DictValue state = LoadBrokerState(state_path);
 +
 +  if (*action == "select_file") {
 +    const int type = request->FindInt("type").value_or(0);
@@ -785,31 +802,45 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      return E_INVALIDARG;
 +    }
 +    // Write a validated snapshot of the request into BrokerPrivate (unwritable
-+    // and unreadable by PearmiumBrowser) so the helper cannot observe a TOCTOU
-+    // mutation and PearmiumBrowser cannot forge <job_id>.dlg.json.
++    // and unreadable by PearmiumBrowser) while impersonating user_token so
++    // LocalSystem never writes or deletes inside a user-writable directory.
 +    const base::FilePath private_req_path =
 +        broker_private_dir.Append(job_id + kBrokerReqSuffix);
 +    const base::FilePath dlg_path =
 +        broker_private_dir.Append(job_id + kBrokerDlgSuffix);
-+    ::DeleteFileW(private_req_path.value().c_str());
-+    ::DeleteFileW(dlg_path.value().c_str());
-+    if (!WriteBrokerJson(private_req_path, *request)) {
-+      return E_FAIL;
++    {
++      ScopedTokenImpersonation as_user(user_token.get());
++      if (!as_user.ok()) {
++        return E_ACCESSDENIED;
++      }
++      ::DeleteFileW(private_req_path.value().c_str());
++      ::DeleteFileW(dlg_path.value().c_str());
++      if (!WriteBrokerJson(private_req_path, *request)) {
++        return E_FAIL;
++      }
 +    }
 +    const bool helper_ok = SpawnUserBrokerHelper(
 +        user_token.get(), private_req_path, *action, base::FilePath(),
 +        /*timeout_ms=*/2 * 60 * 60 * 1000);
-+    ::DeleteFileW(private_req_path.value().c_str());
++    {
++      ScopedTokenImpersonation as_user(user_token.get());
++      if (as_user.ok()) {
++        ::DeleteFileW(private_req_path.value().c_str());
++        if (!helper_ok) {
++          ::DeleteFileW(dlg_path.value().c_str());
++        }
++      }
++    }
 +    if (!helper_ok) {
-+      ::DeleteFileW(dlg_path.value().c_str());
 +      return E_FAIL;
 +    }
 +    base::DictValue out;
 +    base::ListValue out_paths;
++    std::optional<std::pair<base::FilePath, base::FilePath>> pending_save;
++    std::optional<std::string> pending_commit_dir;
 +    {
 +      ScopedTokenImpersonation as_user(user_token.get());
 +      if (!as_user.ok()) {
-+        ::DeleteFileW(dlg_path.value().c_str());
 +        return E_ACCESSDENIED;
 +      }
 +      std::string raw_dlg;
@@ -847,7 +878,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +            // commit step copies it to the user's chosen destination.
 +            const base::FilePath staged =
 +                stage_job.Append(user_path.BaseName());
-+            PutBrokerEntry(state, "saves", staged, user_path);
++            pending_save = std::make_pair(staged, user_path);
 +            out_paths.Append(base::WideToUTF8(staged.value()));
 +            break;
 +          }
@@ -855,7 +886,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +            // SELECT_FOLDER picks (e.g. the download location setting) cannot
 +            // be written by PearmiumBrowser; remember the folder for commits
 +            // and hand the browser its writable Dropbox folder instead.
-+            state.Set("commit_dir", base::WideToUTF8(user_path.value()));
++            pending_commit_dir = base::WideToUTF8(user_path.value());
 +            out_paths.Append(base::WideToUTF8(downloads_dir.value()));
 +            break;
 +          }
@@ -885,11 +916,21 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +        return E_FAIL;
 +      }
 +    }
-+    // SaveBrokerState writes to SY/BA-only BrokerState\; must run after
-+    // reverting user impersonation so standard users do not fail silently.
-+    if (!SaveBrokerState(state_path, state)) {
-+      WriteBrokerDiag(pear_root, "save_state", ::GetLastError());
-+      return E_FAIL;
++    // Persist BrokerState under a short lock (never held across UI/copy I/O).
++    if (pending_save || pending_commit_dir) {
++      base::AutoLock state_lock(GetBrokerStateLock());
++      base::DictValue state = LoadBrokerState(state_path);
++      if (pending_save) {
++        PutBrokerEntry(state, "saves", pending_save->first,
++                       pending_save->second);
++      }
++      if (pending_commit_dir) {
++        state.Set("commit_dir", *pending_commit_dir);
++      }
++      if (!SaveBrokerState(state_path, state)) {
++        WriteBrokerDiag(pear_root, "save_state", ::GetLastError());
++        return E_FAIL;
++      }
 +    }
 +    return S_OK;
 +  }
@@ -903,30 +944,43 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    if (!IsStrictlyUnder(downloads_dir, req_target)) {
 +      return E_ACCESSDENIED;
 +    }
-+    const base::FilePath chosen =
-+        TakeBrokerEntry(state, "saves", req_target, /*remove=*/true);
-+    const std::string* commit_dir = state.FindString("commit_dir");
++    base::FilePath chosen;
++    base::FilePath commit_dir_path;
++    {
++      base::AutoLock state_lock(GetBrokerStateLock());
++      base::DictValue state = LoadBrokerState(state_path);
++      chosen = TakeBrokerEntry(state, "saves", req_target, /*remove=*/true);
++      if (const std::string* commit_dir = state.FindString("commit_dir")) {
++        commit_dir_path = base::FilePath(base::UTF8ToWide(*commit_dir));
++      }
++      SaveBrokerState(state_path, state);
++    }
 +    base::FilePath final_dest;
 +    {
 +      ScopedTokenImpersonation as_user(user_token.get());
 +      if (!as_user.ok() ||
-+          !CommitDownloadAsUser(
-+              user_token.get(), req_target, chosen,
-+              commit_dir ? base::FilePath(base::UTF8ToWide(*commit_dir))
-+                         : base::FilePath(),
-+              &final_dest)) {
++          !CommitDownloadAsUser(user_token.get(), req_target, chosen,
++                                commit_dir_path, &final_dest)) {
 +        return E_FAIL;
 +      }
 +      PruneStaleFilesAsUser(downloads_dir, /*depth=*/kBrokerMaxStageDepth);
 +    }
-+    PutBrokerEntry(state, "done", req_target, final_dest);
-+    SaveBrokerState(state_path, state);
++    {
++      base::AutoLock state_lock(GetBrokerStateLock());
++      base::DictValue state = LoadBrokerState(state_path);
++      PutBrokerEntry(state, "done", req_target, final_dest);
++      SaveBrokerState(state_path, state);
++    }
 +    return S_OK;
 +  }
 +
 +  if (*action == "show_in_folder" || *action == "open_item") {
-+    base::FilePath resolved =
-+        TakeBrokerEntry(state, "done", req_target, /*remove=*/false);
++    base::FilePath resolved;
++    {
++      base::AutoLock state_lock(GetBrokerStateLock());
++      base::DictValue state = LoadBrokerState(state_path);
++      resolved = TakeBrokerEntry(state, "done", req_target, /*remove=*/false);
++    }
 +    std::string helper_action = *action;
 +    if (resolved.empty()) {
 +      // Uncommitted Dropbox files lack broker-applied MOTW; never ShellExecute
@@ -940,7 +994,13 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      }
 +    }
 +    if (helper_action == "open_item") {
-+      const DWORD attrs = ::GetFileAttributesW(resolved.value().c_str());
++      DWORD attrs = INVALID_FILE_ATTRIBUTES;
++      {
++        ScopedTokenImpersonation as_user(user_token.get());
++        if (as_user.ok()) {
++          attrs = ::GetFileAttributesW(resolved.value().c_str());
++        }
++      }
 +      if (attrs == INVALID_FILE_ATTRIBUTES ||
 +          (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
 +              0 ||
@@ -970,10 +1030,14 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  }
 +
 +  if (*action == "open_downloads_folder") {
-+    const std::string* commit_dir = state.FindString("commit_dir");
-+    base::FilePath target =
-+        commit_dir ? base::FilePath(base::UTF8ToWide(*commit_dir))
-+                   : base::FilePath();
++    base::FilePath target;
++    {
++      base::AutoLock state_lock(GetBrokerStateLock());
++      base::DictValue state = LoadBrokerState(state_path);
++      if (const std::string* commit_dir = state.FindString("commit_dir")) {
++        target = base::FilePath(base::UTF8ToWide(*commit_dir));
++      }
++    }
 +    {
 +      ScopedTokenImpersonation as_user(user_token.get());
 +      if (target.empty() || !base::DirectoryExists(target)) {
@@ -1214,7 +1278,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  // static
 --- a/chrome/elevation_service/elevator.h
 +++ b/chrome/elevation_service/elevator.h
-@@ -12,6 +1108,8 @@
+@@ -12,6 +1218,8 @@
  #include <cstdint>
  #include <string>
  
@@ -1223,7 +1287,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  #include "base/gtest_prod_util.h"
  #include "chrome/elevation_service/elevation_service_idl.h"
  
-@@ -52,6 +1150,9 @@
+@@ -52,6 +1260,9 @@
  inline constexpr char kAllowUntrustedRecoveryHashForTesting[] =
      "elevator-allow-untrusted-recovery-hash-for-testing";
  inline constexpr char kGrantWinStaAclSwitch[] = "grant-winsta-acl";
@@ -1233,7 +1297,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  }  // namespace switches
  
  // Grants the specified SID minimal interactive access to the current session's
-@@ -59,6 +1160,10 @@
+@@ -59,6 +1270,10 @@
  // the target interactive terminal session.
  bool GrantWindowStationAndDesktopAccess(const std::wstring& sid_string);
  
@@ -1246,7 +1310,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  // Deprecated flag. Do not reuse value.
 --- a/chrome/elevation_service/elevation_service.cc
 +++ b/chrome/elevation_service/elevation_service.cc
-@@ -23,6 +1128,10 @@
+@@ -23,6 +1238,10 @@
          elevation_service::switches::kGrantWinStaAclSwitch);
      return elevation_service::GrantWindowStationAndDesktopAccess(sid) ? 0 : 1;
    }
@@ -1259,7 +1323,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
 --- a/chrome/elevation_service/BUILD.gn
 +++ b/chrome/elevation_service/BUILD.gn
-@@ -82,9 +1191,13 @@
+@@ -82,9 +1301,13 @@
    libs = [
      "advapi32.lib",
      "crypt32.lib",
@@ -1275,7 +1339,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
 --- a/chrome/browser/win/isolated_browser/BUILD.gn
 +++ b/chrome/browser/win/isolated_browser/BUILD.gn
-@@ -8,6 +1121,8 @@
+@@ -8,6 +1231,8 @@
    sources = [
      "isolated_browser_support.cc",
      "isolated_browser_support.h",
@@ -1286,7 +1350,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
    deps = [
 --- a/chrome/browser/win/BUILD.gn
 +++ b/chrome/browser/win/BUILD.gn
-@@ -116,6 +1231,7 @@
+@@ -116,6 +1341,7 @@
      "//chrome/browser/sessions",
      "//chrome/browser/themes",
      "//chrome/browser/win/conflicts:module_info",
@@ -1296,7 +1360,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      "//chrome/chrome_elf:third_party_shared_defines",
 --- a/chrome/browser/download/BUILD.gn
 +++ b/chrome/browser/download/BUILD.gn
-@@ -355,6 +1471,7 @@
+@@ -355,6 +1581,7 @@
        "download_status_updater_win.cc",
        "trusted_sources_manager_win.cc",
      ]
@@ -1306,7 +1370,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
    if (is_mac) {
 --- a/chrome/browser/win/chrome_select_file_dialog_factory.cc
 +++ b/chrome/browser/win/chrome_select_file_dialog_factory.cc
-@@ -10,7 +1127,10 @@
+@@ -10,7 +1237,10 @@
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
  #include "base/strings/utf_string_conversions.h"
@@ -1317,7 +1381,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  #include "chrome/browser/win/util_win_service.h"
  #include "chrome/services/util_win/public/mojom/util_win.mojom.h"
  #include "mojo/public/cpp/bindings/remote.h"
-@@ -134,6 +1254,43 @@
+@@ -134,6 +1364,43 @@
      const std::wstring& default_extension,
      HWND owner,
      ui::OnSelectFileExecutedCallback on_select_file_executed_callback) {
@@ -1363,7 +1427,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
                                     std::move(on_select_file_executed_callback));
 --- a/chrome/browser/download/download_status_updater.cc
 +++ b/chrome/browser/download/download_status_updater.cc
-@@ -10,6 +1167,11 @@
+@@ -10,6 +1277,11 @@
  
  #include "base/memory/ptr_util.h"
  #include "build/build_config.h"
@@ -1375,7 +1439,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  #include "chrome/browser/download/download_prefs.h"
  #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
  #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
-@@ -130,6 +1292,16 @@
+@@ -130,6 +1402,16 @@
      if (!WasInProgressData::Get(item))
        return;
      WasInProgressData::Clear(item);
@@ -1394,7 +1458,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
    UpdateProfileKeepAlive(manager);
 --- a/chrome/browser/platform_util_win.cc
 +++ b/chrome/browser/platform_util_win.cc
-@@ -29,6 +1201,7 @@
+@@ -29,6 +1311,7 @@
  #include "base/win/scoped_co_mem.h"
  #include "chrome/browser/platform_util_internal.h"
  #include "chrome/browser/win/isolated_browser/isolated_browser_support.h"
@@ -1402,7 +1466,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  #include "content/public/browser/browser_thread.h"
  #include "ui/base/win/shell.h"
  #include "url/gurl.h"
-@@ -164,6 +1337,10 @@
+@@ -164,6 +1447,10 @@
  }  // namespace
  
  void ShowItemInFolder(Profile* profile, const base::FilePath& full_path) {
@@ -1413,7 +1477,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
    base::ThreadPool::CreateCOMSTATaskRunner(
        {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN})
-@@ -190,6 +1367,15 @@
+@@ -190,6 +1477,15 @@
    // May result in an interactive dialog.
    base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
                                                  base::BlockingType::MAY_BLOCK);
@@ -1645,7 +1709,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +}  // namespace pearmium::tier2_broker
 --- a/chrome/browser/shell_integration_win.cc
 +++ b/chrome/browser/shell_integration_win.cc
-@@ -3,6 +1395,7 @@
+@@ -3,6 +1507,7 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/shell_integration_win.h"
@@ -1653,7 +1717,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
  #include <objbase.h>
  
-@@ -876,6 +2269,10 @@
+@@ -876,6 +2381,10 @@
    static constexpr std::wstring_view kSchemes[] = {L"http", L"https"};
    OpenSystemSettingsHelper::Begin(kSchemes, std::move(on_finished_callback));
  

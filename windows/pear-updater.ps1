@@ -217,9 +217,10 @@ function Pear-SecureDataDir {
       Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
       continue
     }
-    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    & $icacls $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
-    & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
+    & $icacls $child.FullName /reset /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
   if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE | Out-Null }
@@ -613,7 +614,7 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
     Move-Item -LiteralPath $tree -Destination $PEAR_APP
     # Same-volume moves preserve the source DACL; reset so Application\ inherits
     # Program Files ACLs (including ALL APPLICATION PACKAGES for AppContainer).
-    & icacls.exe $PEAR_APP /reset /T /Q /L | Out-Null
+    & (Join-Path $env:SystemRoot 'System32\icacls.exe') $PEAR_APP /reset /T /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset on $PEAR_APP failed ($LASTEXITCODE)" }
     # Re-verify where it LANDED. Antivirus quarantining one freshly written DLL,
     # or a cross-volume move that stopped half way, both show up here and nowhere

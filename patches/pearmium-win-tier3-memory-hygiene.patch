@@ -26,7 +26,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_process_impl.cc
 --- a/chrome/browser/browser_process_impl.cc
 +++ b/chrome/browser/browser_process_impl.cc
-@@ -1747,30 +1747,37 @@
+@@ -1747,30 +1747,38 @@
            if (!b64.empty()) {
              if (auto enc_bytes = base::Base64Decode(b64)) {
                if (auto plain = encryptor->DecryptData(*enc_bytes);
@@ -55,6 +55,7 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
 +            if (enc) {
                ls->SetString("pearmium.leveldb_key", base::Base64Encode(*enc));
              } else {
++              OPENSSL_cleanse(key.data(), key.size());
                key.clear();
              }
            }
@@ -148,7 +149,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
                                const BSTR plaintext,
                                BSTR* ciphertext,
-@@ -1827,6 +1871,7 @@
+@@ -1827,6 +1898,7 @@
      return E_INVALIDARG;
  
    std::string plaintext_str(reinterpret_cast<char*>(plaintext), length);
@@ -156,7 +157,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
    InternalFlags pre_process_flags;
    auto pre_process_result = PreProcessData(plaintext_str, &pre_process_flags);
-@@ -1853,6 +1898,8 @@
+@@ -1853,6 +1925,8 @@
      std::string data_to_encrypt;
      AppendStringWithLength(data, data_to_encrypt);
      AppendStringWithLength(plaintext_str, data_to_encrypt);
@@ -165,7 +166,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
      DATA_BLOB input = {};
      input.cbData = base::checked_cast<DWORD>(data_to_encrypt.length());
-@@ -1877,6 +1924,7 @@
+@@ -1877,6 +1951,7 @@
    DATA_BLOB output = {};
    {
      base::win::ScopedLocalAlloc intermediate_freer(intermediate.pbData);
@@ -173,7 +174,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
      if (!::CryptProtectData(
              &intermediate,
-@@ -1889,6 +1937,7 @@
+@@ -1889,6 +1964,7 @@
      }
    }
    base::win::ScopedLocalAlloc output_freer(output.pbData);
@@ -181,7 +182,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
    *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
                                          output.cbData);
-@@ -1920,6 +1969,7 @@
+@@ -1920,6 +1996,7 @@
    }
  
    base::win::ScopedLocalAlloc intermediate_freer(intermediate.pbData);
@@ -189,7 +190,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
    std::string plaintext_str;
    bool should_reencrypt = false;
-@@ -1934,9 +1984,11 @@
+@@ -1934,9 +2011,11 @@
        return kErrorCouldNotDecryptWithUserContext;
      }
      base::win::ScopedLocalAlloc output_freer(output.pbData);
@@ -201,7 +202,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  
      const std::string validation_data = PopFromStringFront(mutable_plaintext);
      if (validation_data.empty()) {
-@@ -1977,6 +2030,7 @@
+@@ -1977,6 +2056,7 @@
    }
  #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
  

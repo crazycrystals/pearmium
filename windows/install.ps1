@@ -445,7 +445,7 @@ function Pear-RemoveElevationServiceAndCom {
           $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
         } catch { }
       }
-      & sc.exe delete $PEAR_ELEV_SVC | Out-Null
+      & (Join-Path $env:SystemRoot 'System32\sc.exe') delete $PEAR_ELEV_SVC | Out-Null
     }
   }
   foreach ($k in "HKLM:\SOFTWARE\Classes\CLSID\$PEAR_ELEV_CLSID",

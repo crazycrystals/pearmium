@@ -23,7 +23,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include <ntsecapi.h>
  #include <oleauto.h>
  #include <propsys.h>
-@@ -1859,6 +1861,354 @@
+@@ -1859,6 +1861,360 @@
    bool wer_excluded_ = false;
  };
  
@@ -206,6 +206,9 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                                      in_len, &auth_info, nullptr, 0,
 +                                      out_bytes->data(), in_len, &out_len, 0);
 +  if (!BCRYPT_SUCCESS(st)) {
++    if (!out_bytes->empty()) {
++      ::SecureZeroMemory(out_bytes->data(), out_bytes->size());
++    }
 +    out_bytes->clear();
 +    return false;
 +  }
@@ -400,7 +403,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
                                          output.cbData);
  
-@@ -1959,6 +2259,28 @@
+@@ -1959,6 +2259,27 @@
    input.cbData = length;
    input.pbData = reinterpret_cast<BYTE*>(ciphertext);
  

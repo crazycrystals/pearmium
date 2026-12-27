@@ -9,7 +9,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
  #include <vector>
  
  #include "base/at_exit.h"
-@@ -328,6 +329,120 @@
+@@ -328,6 +329,190 @@
                        kWerDisableSnapshotHang);
        }
      }
@@ -20,12 +20,18 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +    //   debugger or PROCESS_VM_READ handle.
 +    if (command_line->HasSwitch("isolated")) {
 +      DWORD mode = 1;
-+      DWORD sz = sizeof(mode);
++      DWORD reg_val = 0;
++      DWORD reg_type = 0;
++      DWORD sz = sizeof(reg_val);
 +      HKEY hkey = nullptr;
 +      if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium", 0,
 +                          KEY_READ | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS) {
-+        ::RegQueryValueExW(hkey, L"AntiDumpMode", nullptr, nullptr,
-+                           reinterpret_cast<LPBYTE>(&mode), &sz);
++        if (::RegQueryValueExW(hkey, L"AntiDumpMode", nullptr, &reg_type,
++                               reinterpret_cast<LPBYTE>(&reg_val),
++                               &sz) == ERROR_SUCCESS &&
++            reg_type == REG_DWORD && sz == sizeof(reg_val)) {
++          mode = reg_val;
++        }
 +        ::RegCloseKey(hkey);
 +      }
 +      if (mode >= 1) {
@@ -51,6 +57,62 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            ULONG_PTR reserved;
 +            SystemHandleEntryEx handles[1];
 +          };
++          // Build canonical <System32>\csrss.exe path once so csrss.exe
++          // (which legitimately holds PROCESS_ALL_ACCESS to every Win32 GUI
++          // process in its session) does not cause immediate self-termination
++          // under AntiDumpMode=2.
++          wchar_t sys_dir[MAX_PATH] = {};
++          std::wstring expected_csrss;
++          if (UINT len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
++              len > 0 && len < MAX_PATH) {
++            expected_csrss.assign(sys_dir, len);
++            expected_csrss.append(L"\\csrss.exe");
++          }
++          auto is_verified_csrss = [&expected_csrss](ULONG_PTR pid) -> bool {
++            if (expected_csrss.empty() || pid == 0 || pid > 0xFFFFFFFFu) {
++              return false;
++            }
++            HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
++                                      static_cast<DWORD>(pid));
++            if (!hp) {
++              // Protected Process Light (PPL) csrss.exe denies
++              // PROCESS_QUERY_LIMITED_INFORMATION only if inaccessible; if
++              // OpenProcess fails with ACCESS_DENIED from a standard user
++              // token, check via NtQuerySystemInformation(ProcessImageName)
++              // is unavailable here, so fail closed unless path verified.
++              return false;
++            }
++            wchar_t img[MAX_PATH * 2] = {};
++            DWORD img_len = static_cast<DWORD>(std::size(img));
++            bool ok = ::QueryFullProcessImageNameW(hp, 0, img, &img_len) &&
++                      ::_wcsicmp(img, expected_csrss.c_str()) == 0;
++            if (ok) {
++              HANDLE tok = nullptr;
++              if (::OpenProcessToken(hp, TOKEN_QUERY, &tok)) {
++                BYTE user_buf[256] = {};
++                DWORD ret_len = 0;
++                BYTE sys_sid[SECURITY_MAX_SID_SIZE] = {};
++                DWORD sys_sid_len = sizeof(sys_sid);
++                ok = ::GetTokenInformation(tok, TokenUser, user_buf,
++                                           sizeof(user_buf), &ret_len) &&
++                     ::CreateWellKnownSid(WinLocalSystemSid, nullptr, sys_sid,
++                                          &sys_sid_len) &&
++                     ::EqualSid(
++                         reinterpret_cast<TOKEN_USER*>(user_buf)->User.Sid,
++                         sys_sid);
++                ::CloseHandle(tok);
++              } else {
++                // Standard user cannot open SYSTEM/PPL csrss.exe token
++                // (ERROR_ACCESS_DENIED); verified System32 image path suffices.
++                ok = (::GetLastError() == ERROR_ACCESS_DENIED);
++              }
++            }
++            ::CloseHandle(hp);
++            return ok;
++          };
++          constexpr ULONG kWatchedAccess =
++              PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_DUP_HANDLE |
++              PROCESS_CREATE_THREAD;
 +          PVOID self_object = nullptr;
 +          USHORT process_type_index = 0;
 +          std::vector<BYTE> buf(1 << 20);
@@ -85,7 +147,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +              buf.resize(needed + (1u << 16));
 +              continue;
 +            }
-+            if (st < 0) {
++            if (st < 0 || buf.size() < offsetof(SystemHandleInfoEx, handles)) {
 +              if (self_real) {
 +                ::CloseHandle(self_real);
 +              }
@@ -93,8 +155,13 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            }
 +            const auto* info =
 +                reinterpret_cast<const SystemHandleInfoEx*>(buf.data());
++            const ULONG_PTR max_entries =
++                (buf.size() - offsetof(SystemHandleInfoEx, handles)) /
++                sizeof(SystemHandleEntryEx);
++            const ULONG_PTR handle_count =
++                std::min(info->number_of_handles, max_entries);
 +            if (!self_object && self_real) {
-+              for (ULONG_PTR i = 0; i < info->number_of_handles; ++i) {
++              for (ULONG_PTR i = 0; i < handle_count; ++i) {
 +                const auto& e = info->handles[i];
 +                if (e.unique_process_id == self_pid &&
 +                    reinterpret_cast<HANDLE>(e.handle_value) == self_real) {
@@ -108,16 +175,19 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            if (!self_object) {
 +              continue;
 +            }
-+            for (ULONG_PTR i = 0; i < info->number_of_handles; ++i) {
++            for (ULONG_PTR i = 0; i < handle_count; ++i) {
 +              const auto& e = info->handles[i];
 +              if (e.object == self_object &&
 +                  e.object_type_index == process_type_index &&
 +                  e.unique_process_id != self_pid &&
 +                  e.unique_process_id != 4 /*System*/ &&
-+                  (e.granted_access & PROCESS_VM_READ)) {
++                  (e.granted_access & kWatchedAccess) &&
++                  !is_verified_csrss(e.unique_process_id)) {
 +                LOG(WARNING)
-+                    << "Pearmium AntiDump: foreign PROCESS_VM_READ handle from PID "
-+                    << e.unique_process_id;
++                    << "Pearmium AntiDump: foreign sensitive process handle "
++                       "(access=0x"
++                    << std::hex << e.granted_access << std::dec
++                    << ") from PID " << e.unique_process_id;
 +                if (mode >= 2) {
 +                  ::TerminateProcess(::GetCurrentProcess(), 0xDEAD0002);
 +                }
@@ -181,15 +251,19 @@ diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_reque
  #include "base/memory/ptr_util.h"
  #include "base/metrics/field_trial.h"
  #include "base/metrics/histogram_functions.h"
-@@ -512,6 +513,7 @@
+@@ -512,6 +513,11 @@
    if (transaction_) {
      DestroyTransaction();
    }
 +  request_info_.extra_headers.ScrubAndRemoveHeader(HttpRequestHeaders::kCookie);
++  request_info_.extra_headers.ScrubAndRemoveHeader(
++      HttpRequestHeaders::kAuthorization);
++  request_info_.extra_headers.ScrubAndRemoveHeader(
++      HttpRequestHeaders::kProxyAuthorization);
    URLRequestJob::Kill();
  }
  
-@@ -851,6 +853,7 @@
+@@ -851,6 +857,7 @@
          CanonicalCookie::BuildCookieLine(maybe_included_cookies);
      request_info_.extra_headers.SetHeader(HttpRequestHeaders::kCookie,
                                            cookie_line);
@@ -197,7 +271,7 @@ diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_reque
  
      size_t n_partitioned_cookies = 0;
  
-@@ -1366,7 +1369,8 @@
+@@ -1366,7 +1373,8 @@
    // Update the cookies, since the cookie store may have been updated from the
    // headers in the 401/407. Since cookies were already appended to
    // extra_headers, we need to strip them out before adding them again.
@@ -207,11 +281,15 @@ diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_reque
  
    // TODO(https://crbug.com/968327/): This is weird, as all other clearing is at
    // the URLRequest layer. Should this call into URLRequest so it can share
-@@ -2093,6 +2097,7 @@
+@@ -2093,6 +2101,11 @@
      return;
    }
    done_ = true;
 +  request_info_.extra_headers.ScrubAndRemoveHeader(HttpRequestHeaders::kCookie);
++  request_info_.extra_headers.ScrubAndRemoveHeader(
++      HttpRequestHeaders::kAuthorization);
++  request_info_.extra_headers.ScrubAndRemoveHeader(
++      HttpRequestHeaders::kProxyAuthorization);
  
    // Notify NetworkQualityEstimator, except for requests running under
    // simulated network conditions (see NotifyStartTransaction above).

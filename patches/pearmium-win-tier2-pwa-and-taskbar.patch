@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,426 @@
+@@ -887,6 +914,429 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -499,6 +499,9 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +        desc_read != desc_info.nFileSizeLow) {
 +      continue;
 +    }
++    // Close before base::DeleteFile(desc_path) below; desc_handle was opened
++    // without FILE_SHARE_DELETE and would otherwise cause ERROR_SHARING_VIOLATION.
++    desc_handle.Close();
 +    std::optional<base::DictValue> dict =
 +        base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
 +    if (!dict) {
@@ -538,7 +541,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
      const base::win::AccessToken& impersonation_token) {
    if (!EnsureTcbPrivilegeEnabled()) {
-@@ -900,6 +1347,7 @@
+@@ -900,6 +1350,7 @@
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
@@ -546,7 +549,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
    if (tier2_enabled) {
      // Fail closed if Tier 2 is enabled: never silently downgrade to Tier 1.
-@@ -963,13 +1411,16 @@
+@@ -963,13 +1414,16 @@
  
      if (!EnsureTier2Directories(*caller_sid_str, *browser_sid_str,
                                  &tier2_user_data_dir, &tier2_downloads_dir,
@@ -564,7 +567,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    } else {
      primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
      if (!primary) {
-@@ -1020,12 +1471,14 @@
+@@ -1020,12 +1474,14 @@
      return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
    }
  
@@ -580,7 +583,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +          tier2_enabled ? &caller_user_sid : nullptr);
    if (!process_sd) {
      PLOG(ERROR) << "Cannot build isolated process security descriptor.";
-@@ -1051,6 +1504,7 @@
+@@ -1051,6 +1507,7 @@
        .tier2_user_data_dir = std::move(tier2_user_data_dir),
        .tier2_downloads_dir = std::move(tier2_downloads_dir),
        .tier2_uploads_dir = std::move(tier2_uploads_dir),
@@ -588,7 +591,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    };
  }
  
-@@ -1404,6 +1858,8 @@
+@@ -1404,6 +1861,8 @@
                             iso_ctx->tier2_downloads_dir);
      extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
                             iso_ctx->tier2_uploads_dir);
@@ -599,7 +602,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
          iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -5,8 +461,14 @@
+@@ -5,8 +464,14 @@
  #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
  
  #include "base/command_line.h"
@@ -614,7 +617,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/win/windows_version.h"
 +#include "chrome/browser/web_applications/web_app_provider.h"
 +#include "chrome/browser/web_applications/web_app_registrar.h"
-@@ -74,6 +536,86 @@
+@@ -74,6 +539,86 @@
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(
                  profile->GetPath());
@@ -701,7 +704,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    // Apps set their relaunch details based on app's details.
    if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -86,29 +628,6 @@
+@@ -86,29 +631,6 @@
        ui::win::SetAppIdForWindow(app_id, hwnd_);
        web_app::UpdateRelaunchDetailsForApp(profile, extension, hwnd_);
        return;
@@ -733,7 +736,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
 --- a/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
 +++ b/chrome/browser/web_applications/os_integration/web_app_shortcut_win.cc
-@@ -20,7 +539,11 @@
+@@ -20,7 +542,11 @@
  #include "base/containers/span.h"
  #include "base/files/file_enumerator.h"
  #include "base/files/file_path.h"
@@ -745,7 +748,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
  #include "base/i18n/file_util_icu.h"
-@@ -172,6 +695,54 @@
+@@ -172,6 +698,54 @@
    std::wstring win_app_id(shell_integration::win::GetAppUserModelIdForApp(
        base::UTF8ToWide(app_name), shortcut_info.profile_path));
  

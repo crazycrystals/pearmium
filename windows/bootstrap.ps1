@@ -119,9 +119,10 @@ try {
       Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
       continue
     }
-    & icacls.exe $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
+    $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    & $icacls $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
-    & icacls.exe $child.FullName /reset /T /C /Q /L | Out-Null
+    & $icacls $child.FullName /reset /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
   if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }

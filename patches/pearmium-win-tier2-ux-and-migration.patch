@@ -84,7 +84,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
-@@ -588,6 +617,483 @@
+@@ -588,6 +617,493 @@
    return true;
  }
  
@@ -413,6 +413,16 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +  sys_in.cbData =
 +      base::checked_cast<DWORD>(raw_key->size() - sizeof(kAppBoundPrefix));
 +  sys_in.pbData = raw_key->data() + sizeof(kAppBoundPrefix);
++  static constexpr uint8_t kTpmPcrMagic[] = {'P', 'M', 'T', 'P',
++                                             'M', '0', '1', '\0'};
++  if (sys_in.cbData >= sizeof(kTpmPcrMagic) &&
++      std::equal(std::begin(kTpmPcrMagic), std::end(kTpmPcrMagic),
++                 sys_in.pbData)) {
++    LOG(ERROR)
++        << "Tier 2 migration: APPB key is Tier 3 TPM PCR-sealed (PMTPM01); "
++           "unwrap via TPM PCR key before SYSTEM CryptUnprotectData.";
++    return false;
++  }
 +  DATA_BLOB user_blob = {};
 +  if (!::CryptUnprotectData(&sys_in, nullptr, nullptr, nullptr, nullptr, 0,
 +                            &user_blob)) {
@@ -568,7 +578,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
      const base::win::AccessToken& impersonation_token) {
    if (!EnsureTcbPrivilegeEnabled()) {
-@@ -596,6 +1102,7 @@
+@@ -596,6 +1112,7 @@
    }
  
    const bool tier2_enabled = IsDedicatedIdentityEnabled();
@@ -576,7 +586,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    std::optional<base::win::AccessToken> primary;
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
-@@ -666,6 +1173,10 @@
+@@ -666,6 +1183,10 @@
                                  &tier2_uploads_dir)) {
        return base::unexpected(Elevator::kErrorTier2DirectorySetupFailed);
      }
@@ -587,7 +597,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    } else {
      primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
      if (!primary) {
-@@ -743,6 +1254,7 @@
+@@ -743,6 +1264,7 @@
        .process_sd = std::move(*process_sd),
        .thread_sd = std::move(*thread_sd),
        .is_tier2 = tier2_enabled,
@@ -595,7 +605,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
        .tier2_user_data_dir = std::move(tier2_user_data_dir),
        .tier2_downloads_dir = std::move(tier2_downloads_dir),
        .tier2_uploads_dir = std::move(tier2_uploads_dir),
-@@ -1099,6 +1611,9 @@
+@@ -1099,6 +1621,9 @@
                             iso_ctx->tier2_downloads_dir);
      extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
                             iso_ctx->tier2_uploads_dir);
@@ -607,7 +617,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
 --- a/chrome/installer/util/shell_util.cc
 +++ b/chrome/installer/util/shell_util.cc
-@@ -42,6 +557,7 @@
+@@ -42,6 +567,7 @@
  #include "base/strings/utf_string_conversions.h"
  #include "base/synchronization/atomic_flag.h"
  #include "base/values.h"
@@ -615,7 +625,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "base/win/default_apps_util.h"
  #include "base/win/registry.h"
  #include "base/win/scoped_co_mem.h"
-@@ -1848,6 +2364,22 @@
+@@ -1848,6 +2374,22 @@
  
  ShellUtil::DefaultState ShellUtil::GetChromeDefaultStateFromPath(
      const base::FilePath& chrome_exe) {
@@ -640,7 +650,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    // since the user may have changed their shell settings to cause HTML files
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -6,8 +538,11 @@
+@@ -6,8 +548,11 @@
  
  #include "base/command_line.h"
  #include "base/functional/bind.h"
@@ -652,7 +662,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/profiles/profile_manager.h"
-@@ -86,6 +621,29 @@
+@@ -86,6 +631,29 @@
      }
    }
  

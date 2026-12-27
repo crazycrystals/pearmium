@@ -296,7 +296,8 @@ function Pear-RunInstallUi {
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    foreach ($m in $main) { & taskkill.exe /PID $m.ProcessId 2>&1 | Out-Null }
+    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    foreach ($m in $main) { & $taskkill /PID $m.ProcessId 2>&1 | Out-Null }
   } finally {
     $ErrorActionPreference = $prevEap
   }
