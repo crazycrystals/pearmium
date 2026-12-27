@@ -18,7 +18,7 @@ diff --git a/third_party/blink/renderer/platform/helium_noise.h b/third_party/bl
 new file mode 100644
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/helium_noise.h
-@@ -0,2 +1,80 @@
+@@ -0,0 +1,80 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -69,8 +69,8 @@ new file mode 100644
 +PLATFORM_EXPORT bool GetHeliumThreadNoiseToken(HeliumNoiseFeature feature,
 +                                               uint64_t* out_token);
 +
- // Resets the in-memory session seed (e.g., when site data is cleared).
- PLATFORM_EXPORT void ResetHeliumSessionSeed();
++// Resets the in-memory session seed (e.g., when site data is cleared).
++PLATFORM_EXPORT void ResetHeliumSessionSeed();
 +
 +// Applies deterministic dual content+coordinate perturbation to RGBA/BGRA 8888
 +// pixels in place. origin_x/origin_y let sub-rect reads match full reads.
