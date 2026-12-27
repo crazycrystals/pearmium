@@ -122,9 +122,17 @@ fi
 
 echo "=== [4b/8] apply Pearmium app icon (override Assets.car / CFBundleIconName) ==="
 if [ -f "$PEAR_ROOT/assets/pearmium.icns" ]; then
-  cp -f "$PEAR_ROOT/assets/pearmium.icns" "$PEAR_APP/Contents/Resources/app.icns"
-  rm -f "$PEAR_APP/Contents/Resources/Assets.car"
-  python3 - "$PEAR_APP/Contents/Info.plist" <<'PY'
+  PEAR_ICON_COUNT=0
+  while IFS= read -r _pear_bundle; do
+    [ -d "$_pear_bundle/Contents" ] || continue
+    if [ "$_pear_bundle" = "$PEAR_APP" ] || \
+       [ -f "$_pear_bundle/Contents/Resources/app.icns" ] || \
+       [ -f "$_pear_bundle/Contents/Resources/Assets.car" ]; then
+      mkdir -p "$_pear_bundle/Contents/Resources"
+      cp -f "$PEAR_ROOT/assets/pearmium.icns" "$_pear_bundle/Contents/Resources/app.icns"
+      rm -f "$_pear_bundle/Contents/Resources/Assets.car"
+      if [ -f "$_pear_bundle/Contents/Info.plist" ]; then
+        python3 - "$_pear_bundle/Contents/Info.plist" <<'PY'
 import plistlib, sys
 p = sys.argv[1]
 with open(p, "rb") as f:
@@ -134,7 +142,14 @@ pl["CFBundleIconFile"] = "app.icns"
 with open(p, "wb") as f:
     plistlib.dump(pl, f, sort_keys=False)
 PY
-  echo "  replaced app.icns and cleared CFBundleIconName/Assets.car"
+      fi
+      PEAR_ICON_COUNT=$((PEAR_ICON_COUNT + 1))
+    fi
+  done <<EOF
+$PEAR_APP
+$(find "$PEAR_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
+EOF
+  echo "  replaced app.icns and cleared CFBundleIconName/Assets.car on $PEAR_ICON_COUNT bundle(s)"
 fi
 
 echo "=== [5/8] sign the bundle (on Linux, with rcodesign) ==="

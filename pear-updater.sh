@@ -923,6 +923,8 @@ fi
 PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1)
 if [ -n "$PEAR_SMOKE" ] && printf '%s' "$PEAR_SMOKE" | grep -qF "$PEAR_VERSION"; then
   pear_say "smoke test OK: $PEAR_SMOKE"
+  /usr/bin/touch "$PEAR_INSTALLED_APP" 2>/dev/null || true
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PEAR_INSTALLED_APP" >/dev/null 2>&1 || true
   pear_ready_clear "installed successfully"
   rm -rf "$PEAR_INSTALLED_APP.pear-old"
   rm -f "$PEAR_STAGE/$PEAR_FILE"
