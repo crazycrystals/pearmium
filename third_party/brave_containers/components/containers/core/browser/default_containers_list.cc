@@ -5,42 +5,25 @@
 
 #include "brave/components/containers/core/browser/default_containers_list.h"
 
-#include "brave/ui/color/nala/nala_color_id.h"
-#include "components/grit/brave_components_strings.h"
-#include "ui/base/l10n/l10n_util.h"
-#include "ui/color/color_provider.h"
-#include "ui/color/color_provider_manager.h"
+#include "third_party/skia/include/core/SkColor.h"
 
 namespace containers {
 
 std::vector<mojom::ContainerPtr> CreateDefaultContainersList() {
-  const auto* color_provider =
-      ui::ColorProviderManager::Get().GetColorProviderFor(
-          ui::ColorProviderKey());
-  CHECK(color_provider);
-
   std::vector<mojom::ContainerPtr> default_containers;
 
   default_containers.push_back(mojom::Container::New(
-      kDefaultContainerIds[0],
-      l10n_util::GetStringUTF8(IDS_CONTAINERS_DEFAULT_PERSONAL_NAME),
-      mojom::Icon::kPersonal,
-      color_provider->GetColor(nala::kColorPrimitiveBlue60)));
+      kDefaultContainerIds[0], "Personal", mojom::Icon::kPersonal,
+      SkColorSetRGB(0x3F, 0x39, 0xE8)));
   default_containers.push_back(mojom::Container::New(
-      kDefaultContainerIds[1],
-      l10n_util::GetStringUTF8(IDS_CONTAINERS_DEFAULT_WORK_NAME),
-      mojom::Icon::kWork,
-      color_provider->GetColor(nala::kColorPrimitiveRed60)));
+      kDefaultContainerIds[1], "Work", mojom::Icon::kWork,
+      SkColorSetRGB(0xDB, 0x16, 0x37)));
   default_containers.push_back(mojom::Container::New(
-      kDefaultContainerIds[2],
-      l10n_util::GetStringUTF8(IDS_CONTAINERS_DEFAULT_SOCIAL_NAME),
-      mojom::Icon::kSocial,
-      color_provider->GetColor(nala::kColorPrimitivePurple60)));
+      kDefaultContainerIds[2], "Social", mojom::Icon::kSocial,
+      SkColorSetRGB(0x8B, 0x2F, 0xC9)));
   default_containers.push_back(mojom::Container::New(
-      kDefaultContainerIds[3],
-      l10n_util::GetStringUTF8(IDS_CONTAINERS_DEFAULT_SCHOOL_NAME),
-      mojom::Icon::kSchool,
-      color_provider->GetColor(nala::kColorPrimitiveGreen60)));
+      kDefaultContainerIds[3], "School", mojom::Icon::kSchool,
+      SkColorSetRGB(0x16, 0x8F, 0x4E)));
 
   DCHECK_EQ(default_containers.size(), kDefaultContainerIds.size());
 

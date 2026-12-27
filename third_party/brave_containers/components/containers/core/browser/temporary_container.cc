@@ -17,35 +17,27 @@
 #include "base/uuid.h"
 #include "brave/components/containers/core/mojom/containers.mojom-shared.h"
 #include "brave/components/containers/core/mojom/containers.mojom.h"
-#include "brave/third_party/bip39wally-core-native/include/wally_bip39.h"
-#include "brave/ui/color/nala/nala_color_id.h"
 #include "third_party/skia/include/core/SkColor.h"
-#include "ui/color/color_provider.h"
-#include "ui/color/color_provider_manager.h"
 
 namespace containers {
 namespace {
 
-// Generates a random temporary container name using first two BIP39 mnemonic
-// words generated from random entropy. The first word is title cased.
+// Generates a random readable temporary container name without bip39wally.
 std::string GenerateTemporaryContainerName() {
-  std::array<uint8_t, 16> entropy;
-  base::RandBytes(entropy);
-  char* words_cstr = nullptr;
-  CHECK_EQ(bip39_mnemonic_from_bytes(nullptr, entropy.data(), entropy.size(),
-                                     &words_cstr),
-           WALLY_OK);
-  std::string mnemonic(words_cstr);
-  wally_free_string(words_cstr);
-
-  const auto words = base::SplitStringPiece(
-      mnemonic, " ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
-  CHECK_GE(words.size(), 2u);
-  std::string word_0(words[0]);
-  // Title case the first word.
-  CHECK(!word_0.empty());
-  word_0[0] = base::ToUpperASCII(word_0[0]);
-  return base::StrCat({word_0, " ", words[1]});
+  static constexpr auto kAdjectives = std::to_array<std::string_view>({
+      "Amber", "Birch", "Brave", "Cedar", "Clear", "Coral", "Crisp", "Drift",
+      "Ember", "Fable", "Frost", "Glass", "Grove", "Harbor", "Ivory", "Jade",
+      "Linen", "Maple", "Misty", "North", "Opal", "Quiet", "River", "Slate",
+      "Solar", "Stone", "Swift", "Tidal", "Velvet", "Willow", "Winter", "Wren",
+  });
+  static constexpr auto kNouns = std::to_array<std::string_view>({
+      "acorn", "anchor", "arch", "basin", "brook", "cairn", "cove", "crane",
+      "dune", "fern", "field", "finch", "flora", "glade", "heath", "inlet",
+      "isle", "knoll", "larch", "ledge", "marsh", "meadow", "moss", "peak",
+      "pine", "plume", "ridge", "shoal", "spruce", "trail", "vale", "wave",
+  });
+  return base::StrCat(
+      {base::RandomChoice(kAdjectives), " ", base::RandomChoice(kNouns)});
 }
 
 // Picks a random container icon from the available icons.
@@ -68,24 +60,17 @@ mojom::Icon PickTemporaryContainerIcon() {
 
 // Picks a random container background color from the available colors.
 SkColor PickTemporaryContainerBackground() {
-  const auto* color_provider =
-      ui::ColorProviderManager::Get().GetColorProviderFor(
-          ui::ColorProviderKey());
-  CHECK(color_provider);
-
-  // Keep in sync with
-  // brave/browser/resources/settings/brave_content_page/background_colors.ts.
-  static constexpr auto kBackgroundColorIds = std::to_array({
-      nala::kColorPrimitiveRed60,
-      nala::kColorPrimitiveOrange60,
-      nala::kColorPrimitiveYellow60,
-      nala::kColorPrimitiveGreen60,
-      nala::kColorPrimitiveTeal60,
-      nala::kColorPrimitiveBlue60,
-      nala::kColorPrimitivePurple60,
-      nala::kColorPrimitivePink60,
+  static constexpr auto kBackgroundColors = std::to_array<SkColor>({
+      SkColorSetRGB(0xDB, 0x16, 0x37),  // Red60
+      SkColorSetRGB(0xDC, 0x5D, 0x09),  // Orange60
+      SkColorSetRGB(0xC2, 0x8F, 0x00),  // Yellow60
+      SkColorSetRGB(0x16, 0x8F, 0x4E),  // Green60
+      SkColorSetRGB(0x0E, 0x8E, 0x8E),  // Teal60
+      SkColorSetRGB(0x3F, 0x39, 0xE8),  // Blue60
+      SkColorSetRGB(0x8B, 0x2F, 0xC9),  // Purple60
+      SkColorSetRGB(0xCC, 0x1D, 0x86),  // Pink60
   });
-  return color_provider->GetColor(base::RandomChoice(kBackgroundColorIds));
+  return base::RandomChoice(kBackgroundColors);
 }
 
 }  // namespace
