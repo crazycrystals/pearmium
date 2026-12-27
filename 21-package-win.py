@@ -95,7 +95,8 @@ def pe_has_signature(p):
     m_calc = re.search(r"Calculated message digest\s*:\s*([0-9A-Fa-f]+)", out)
     ms_chain_only = (
         m_cur and m_calc and m_cur.group(1).upper() == m_calc.group(1).upper()
-        and "Subject: CN=Microsoft Corporation," in out
+        and ("Subject: CN=Microsoft Corporation," in out
+             or ",O=Microsoft Corporation," in out)
         and "Issuer : CN=Microsoft Root Certificate Authority 2010," in out
         and "unable to get local issuer certificate" in out
         and "message digest mismatch" not in out.lower()
