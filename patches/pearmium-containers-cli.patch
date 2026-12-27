@@ -1,0 +1,19 @@
+Pearmium MIT-licensed Container Tabs CLI switch allowlist.
+
+Permits --container and --temporary-container through Pearmium's browser CLI
+flag allowlist so users can launch URLs directly into named or temporary
+containers.
+
+diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_startup_hardening.cc
+--- a/chrome/app/pearmium_startup_hardening.cc
++++ b/chrome/app/pearmium_startup_hardening.cc
+@@ -80,7 +80,9 @@
+     switches::kApp,
+     switches::kAppId,
+     switches::kAppLaunchUrlForShortcutsMenuItem,
+     switches::kAppRunOnOsLoginMode,
++    "container",
++    "temporary-container",
+ #if BUILDFLAG(IS_LINUX)
+     "class",
+ #endif  // BUILDFLAG(IS_LINUX)

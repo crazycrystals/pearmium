@@ -1,0 +1,287 @@
+Pearmium MIT-licensed chrome://pearmium-containers management WebUI.
+
+Provides full CRUD management (list, add, rename, recolor, delete) for custom
+containers backed directly by the vendored MPL-2.0 Brave Containers prefs
+(containers::GetContainersFromPrefs / SetContainersToPrefs). Zero GPL-3.0 code.
+
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+--- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
+@@ -58,4 +58,5 @@
+ #include "chrome/browser/ui/webui/sync_internals/sync_internals_ui.h"
+ #include "chrome/browser/ui/webui/translate_internals/translate_internals_ui.h"
+ #include "chrome/browser/ui/webui/pearmium_faq.h"
++#include "chrome/browser/ui/webui/pearmium_containers_ui.h"
+ #include "chrome/browser/ui/webui/usb_internals/usb_internals_ui.h"
+@@ -333,4 +334,5 @@
+   map.AddWebUIConfig(std::make_unique<SyncInternalsUIConfig>());
+   map.AddWebUIConfig(std::make_unique<TranslateInternalsUIConfig>());
+   map.AddWebUIConfig(std::make_unique<PearmiumFAQUIConfig>());
++  map.AddWebUIConfig(std::make_unique<PearmiumContainersUIConfig>());
+   map.AddWebUIConfig(std::make_unique<UsbInternalsUIConfig>());
+diff --git a/chrome/common/webui_url_constants.cc b/chrome/common/webui_url_constants.cc
+--- a/chrome/common/webui_url_constants.cc
++++ b/chrome/common/webui_url_constants.cc
+@@ -120,4 +120,5 @@
+ base::span<const base::cstring_view> ChromeURLHosts() {
+   static constexpr auto kChromeURLHosts = std::to_array<base::cstring_view>({
+       "pearmium-faq",
++      "pearmium-containers",
+       kChromeUIAboutHost,
+diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -55,3 +55,6 @@
+   deps = [
++    "//brave/components/containers/buildflags",
++    "//brave/components/containers/content/browser",
++    "//brave/components/containers/core/browser",
+     "//base",
+     "//chrome/browser:browser_process",
+diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/ui/webui/pearmium_containers_ui.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/webui/pearmium_containers_ui.h
+@@ -0,0 +1,242 @@
++// Copyright 2026 The Pearmium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_WEBUI_PEARMIUM_CONTAINERS_UI_H_
++#define CHROME_BROWSER_UI_WEBUI_PEARMIUM_CONTAINERS_UI_H_
++
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "brave/components/containers/core/browser/default_containers_list.h"
++#include "brave/components/containers/core/browser/prefs.h"
++#include "brave/components/containers/core/mojom/containers.mojom.h"
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/url_data_source.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/web_ui_message_handler.h"
++#include "content/public/browser/webui_config.h"
++#include "services/network/public/mojom/content_security_policy.mojom.h"
++
++class PearmiumContainersHandler : public content::WebUIMessageHandler {
++ public:
++  PearmiumContainersHandler() = default;
++  ~PearmiumContainersHandler() override = default;
++
++  void RegisterMessages() override {
++    web_ui()->RegisterMessageCallback(
++        "listContainers",
++        base::BindRepeating(&PearmiumContainersHandler::HandleList,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "addContainer",
++        base::BindRepeating(&PearmiumContainersHandler::HandleAdd,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "updateContainer",
++        base::BindRepeating(&PearmiumContainersHandler::HandleUpdate,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "deleteContainer",
++        base::BindRepeating(&PearmiumContainersHandler::HandleDelete,
++                            base::Unretained(this)));
++  }
++
++ private:
++  Profile* GetProfile() {
++    return Profile::FromWebUI(web_ui());
++  }
++
++  std::vector<containers::mojom::ContainerPtr> LoadContainers() {
++    auto list = containers::GetContainersFromPrefs(*GetProfile()->GetPrefs());
++    if (list.empty()) {
++      list = containers::CreateDefaultContainersList();
++      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++    }
++    return list;
++  }
++
++  static std::string ColorToHex(SkColor c) {
++    char buf[8];
++    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", SkColorGetR(c),
++                  SkColorGetG(c), SkColorGetB(c));
++    return std::string(buf);
++  }
++
++  static SkColor HexToColor(const std::string& hex) {
++    if (hex.size() == 7 && hex[0] == '#') {
++      uint32_t rgb = 0;
++      if (base::HexStringToUInt(hex.substr(1), &rgb)) {
++        return SkColorSetRGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
++      }
++    }
++    return SkColorSetRGB(0x3F, 0x39, 0xE8);
++  }
++
++  void HandleList(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.empty() || !args[0].is_string()) {
++      return;
++    }
++    base::ListValue out;
++    for (const auto& c : LoadContainers()) {
++      if (!c) {
++        continue;
++      }
++      base::DictValue d;
++      d.Set("id", c->id);
++      d.Set("name", c->name);
++      d.Set("color", ColorToHex(c->background_color));
++      out.Append(std::move(d));
++    }
++    ResolveJavascriptCallback(args[0], out);
++  }
++
++  void HandleAdd(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.size() < 3 || !args[0].is_string() || !args[1].is_string() ||
++        !args[2].is_string()) {
++      return;
++    }
++    std::string name;
++    base::TrimWhitespaceASCII(args[1].GetString(), base::TRIM_ALL, &name);
++    if (!name.empty()) {
++      auto list = LoadContainers();
++      list.push_back(containers::mojom::Container::New(
++          base::Uuid::GenerateRandomV4().AsLowercaseString(), name,
++          containers::mojom::Icon::kPersonal, HexToColor(args[2].GetString())));
++      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++    }
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
++
++  void HandleUpdate(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.size() < 4 || !args[0].is_string() || !args[1].is_string() ||
++        !args[2].is_string() || !args[3].is_string()) {
++      return;
++    }
++    const std::string& id = args[1].GetString();
++    std::string name;
++    base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL, &name);
++    auto list = LoadContainers();
++    for (auto& c : list) {
++      if (c && c->id == id && !name.empty()) {
++        c->name = name;
++        c->background_color = HexToColor(args[3].GetString());
++        break;
++      }
++    }
++    containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
++
++  void HandleDelete(const base::ListValue& args) {
++    AllowJavascript();
++    if (args.size() < 2 || !args[0].is_string() || !args[1].is_string()) {
++      return;
++    }
++    const std::string& id = args[1].GetString();
++    auto list = LoadContainers();
++    std::erase_if(list, [&](const auto& c) { return c && c->id == id; });
++    containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
++};
++
++class PearmiumContainersDataSource : public content::URLDataSource {
++ public:
++  std::string GetSource() override { return "pearmium-containers"; }
++  std::string GetMimeType(const GURL&) override { return "text/html"; }
++  bool IsWebUIEnabled(content::BrowserContext* ctx) override {
++    return !Profile::FromBrowserContext(ctx)->IsOffTheRecord();
++  }
++  std::string GetContentSecurityPolicy(
++      network::mojom::CSPDirectiveName directive) override {
++    if (directive == network::mojom::CSPDirectiveName::DefaultSrc)
++      return "default-src 'none';";
++    if (directive == network::mojom::CSPDirectiveName::ScriptSrc)
++      return "script-src 'unsafe-inline' chrome://resources;";
++    if (directive == network::mojom::CSPDirectiveName::StyleSrc)
++      return "style-src-elem 'unsafe-inline' chrome://resources;";
++    return std::string();
++  }
++  void StartDataRequest(const GURL&,
++                        const content::WebContents::Getter&,
++                        GotDataCallback callback) override {
++    static constexpr char kHtml[] = R"HTML(<!doctype html>
++<meta charset="utf-8"><meta name="color-scheme" content="light dark">
++<title>Pearmium Containers</title>
++<style>
++  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
++  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
++  .row input[type=text] { flex: 1; padding: .4rem; }
++  button { padding: .4rem .8rem; cursor: pointer; }
++</style>
++<h1>Containers</h1>
++<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
++<div class="row">
++  <input id="newName" type="text" placeholder="New container name">
++  <input id="newColor" type="color" value="#3f39e8">
++  <button id="addBtn">Add</button>
++</div>
++<div id="list"></div>
++<script type="module">
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++const listEl = document.getElementById('list');
++async function refresh() {
++  const items = await sendWithPromise('listContainers');
++  listEl.innerHTML = '';
++  for (const c of items) {
++    const row = document.createElement('div'); row.className = 'row';
++    const col = document.createElement('input'); col.type = 'color'; col.value = c.color;
++    const name = document.createElement('input'); name.type = 'text'; name.value = c.name;
++    const save = document.createElement('button'); save.textContent = 'Save';
++    save.onclick = async () => { await sendWithPromise('updateContainer', c.id, name.value, col.value); refresh(); };
++    const del = document.createElement('button'); del.textContent = 'Delete';
++    del.onclick = async () => { await sendWithPromise('deleteContainer', c.id); refresh(); };
++    row.append(col, name, save, del); listEl.append(row);
++  }
++}
++document.getElementById('addBtn').onclick = async () => {
++  const n = document.getElementById('newName');
++  if (!n.value.trim()) return;
++  await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
++  n.value = ''; refresh();
++};
++refresh();
++</script>)HTML";
++    std::move(callback).Run(
++        base::MakeRefCounted<base::RefCountedString>(std::string(kHtml)));
++  }
++};
++
++class PearmiumContainersUI : public content::WebUIController {
++ public:
++  explicit PearmiumContainersUI(content::WebUI* web_ui)
++      : content::WebUIController(web_ui) {
++    web_ui->AddMessageHandler(std::make_unique<PearmiumContainersHandler>());
++    content::URLDataSource::Add(Profile::FromWebUI(web_ui),
++                                std::make_unique<PearmiumContainersDataSource>());
++  }
++};
++
++class PearmiumContainersUIConfig
++    : public content::DefaultWebUIConfig<PearmiumContainersUI> {
++ public:
++  PearmiumContainersUIConfig()
++      : content::DefaultWebUIConfig<PearmiumContainersUI>(
++            "chrome",
++            "pearmium-containers") {}
++};
++
++#endif  // CHROME_BROWSER_UI_WEBUI_PEARMIUM_CONTAINERS_UI_H_
