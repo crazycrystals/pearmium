@@ -27,7 +27,7 @@ pear_verify_google_sig() {
     echo "$out" >&2
     return 1
   }
-  if ! printf '%s' "$out" | grep -qiE "Google (LLC|Inc)"; then
+  if ! printf '%s\n' "$out" | grep -qiE "^[[:space:]]*Subject:.*(CN|O)=Google (LLC|Inc)([,/ ]|$)"; then
     echo "FATAL: Authenticode signer for $pe is not Google:" >&2
     echo "$out" >&2
     return 1

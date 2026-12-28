@@ -225,9 +225,11 @@ server {
     # TLS is terminated upstream by the reverse proxy, so keep 302 Location headers relative.
     absolute_redirect off;
     server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "no-referrer" always;
+    add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'" always;
     access_log /var/log/nginx/pearmium.access.log;
     error_log  /var/log/nginx/pearmium.error.log;
 
@@ -300,6 +302,15 @@ server {
         location ~ "^/win/(x64|arm64)/manifest\.json\$" {
             default_type application/json;
             add_header Cache-Control "no-store" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
+            add_header Referrer-Policy "no-referrer" always;
+        }
+        location ~ "^/win/(x64|arm64)/manifest\.sig\.json\$" {
+            default_type application/json;
+            add_header Cache-Control "no-store" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;

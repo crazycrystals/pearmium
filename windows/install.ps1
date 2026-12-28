@@ -775,11 +775,6 @@ $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $me = New-Object Security.Principal.WindowsPrincipal $id
 $isElevated = ($id.User -and $id.User.Value -eq 'S-1-5-18') -or $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isElevated) {
-  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
-  if ($Uninstall) { $a += '-Uninstall' }
-  if ($RegisterBrowser) { $a += '-RegisterBrowser' }
-  if ($EnsurePolicies) { $a += '-EnsurePolicies' }
-  if ($Cpu) { $a += @('-Cpu', $Cpu) }
   $quoteArg = {
     param([string]$v)
     if ($v -match '[\r\n\0]') { throw 'invalid control character in argument' }
@@ -789,6 +784,11 @@ if (-not $isElevated) {
     $esc = [regex]::Replace($esc, '(\\+)$', '$1$1')
     return ('"{0}"' -f $esc)
   }
+  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quoteArg $PSCommandPath))
+  if ($Uninstall) { $a += '-Uninstall' }
+  if ($RegisterBrowser) { $a += '-RegisterBrowser' }
+  if ($EnsurePolicies) { $a += '-EnsurePolicies' }
+  if ($Cpu) { $a += @('-Cpu', $Cpu) }
   if ($BaseUrl) { $a += @('-BaseUrl', (& $quoteArg $BaseUrl)) }
   if (@($AllowExtensions).Count -gt 0) { $a += @('-AllowExtensions', (& $quoteArg ($AllowExtensions -join ','))) }
   if (@($RemoveAllowedExtensions).Count -gt 0) { $a += @('-RemoveAllowedExtensions', (& $quoteArg ($RemoveAllowedExtensions -join ','))) }

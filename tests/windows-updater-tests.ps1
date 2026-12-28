@@ -157,13 +157,13 @@ Ok 'StrictMode 2.0: Pear-Install does not throw PropertyNotFoundException on .Co
   }
 }
 Ok 'StrictMode 2.0: no unwrapped (Pear-Browser*).Count calls remain in windows/*.ps1' {
-  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1') {
+  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'pear-manager.ps1', 'pear-wdac-audit.ps1') {
     $txt = Get-Content -LiteralPath (Join-Path $here "..\windows\$f") -Raw
     if ($txt -match '(?<!@)\(Pear-Browser(Processes)?\)\.Count') { throw "$f has unwrapped .Count on function call" }
   }
 }
 Ok 'windows/*.ps1 are pure ASCII for PowerShell 5.1' {
-  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'bootstrap.ps1') {
+  foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'install.ps1', 'bootstrap.ps1', 'pear-manager.ps1', 'pear-wdac-audit.ps1') {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $here "..\windows\$f"))
     foreach ($b in $bytes) {
       if ($b -ge 128) { throw "$f contains non-ASCII byte $b" }

@@ -97,14 +97,17 @@ diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.c
  #include "media/base/audio_glitch_info.h"
  #include "third_party/blink/public/platform/platform.h"
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
-@@ -649,7 +650,21 @@
+@@ -649,7 +650,24 @@
      DCHECK(rendered_buffer);
      if (!rendered_buffer) {
        return;
      }
 +    if (IsHeliumAudioNoiseEnabled()) {
++      auto* ctx = GetExecutionContext();
 +      const std::string key =
-+          GetExecutionContext()->GetSecurityOrigin()->ToString().Utf8();
++          (ctx && ctx->GetSecurityOrigin())
++              ? ctx->GetSecurityOrigin()->ToString().Utf8()
++              : std::string();
 +      const uint64_t token = DeriveHeliumToken(HeliumNoiseFeature::kAudio, key);
 +      std::vector<base::span<float>> channels;
 +      channels.reserve(rendered_buffer->numberOfChannels());

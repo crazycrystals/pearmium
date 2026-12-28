@@ -28,8 +28,6 @@ $PEAR_POLICY_NAME = 'Pearmium-WDAC-Audit'
 $PEAR_CHROME = Join-Path $env:ProgramFiles 'Pearmium\Application\chrome.exe'
 $PEAR_DROPBOX = Join-Path $env:ProgramData 'Pearmium\Dropbox\*'
 $PEAR_TEMPLATE = Join-Path $env:SystemRoot 'schemas\CodeIntegrity\ExamplePolicies\AllowMicrosoft.xml'
-$PEAR_WORK = Join-Path $env:ProgramData 'Pearmium\WDAC'
-$PEAR_XML = Join-Path $PEAR_WORK 'Pearmium-WDAC-Audit.xml'
 $PEAR_CIP_DIR = Join-Path $env:SystemRoot 'System32\CodeIntegrity\CiPolicies\Active'
 $PEAR_CIP = Join-Path $PEAR_CIP_DIR ($PEAR_POLICY_ID + '.cip')
 
@@ -74,9 +72,16 @@ if ($Apply) {
   }
   Import-Module ConfigCI -ErrorAction Stop
 
-  $workDir = Join-Path $env:SystemRoot 'Temp\PearmiumWdacBuild'
-  if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force }
-  New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+  $wdacBase = Join-Path $env:ProgramData 'Pearmium\WDAC'
+  $dirSec = New-Object System.Security.AccessControl.DirectorySecurity
+  $dirSec.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+  if (-not (Test-Path -LiteralPath $wdacBase)) {
+    [System.IO.Directory]::CreateDirectory($wdacBase, $dirSec) | Out-Null
+  } elseif (((Get-Item -LiteralPath $wdacBase -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "Refusing reparse point: $wdacBase"
+  }
+  $workDir = Join-Path $wdacBase ([guid]::NewGuid().ToString('N'))
+  [System.IO.Directory]::CreateDirectory($workDir, $dirSec) | Out-Null
 
   try {
     $xmlPath = Join-Path $workDir 'Pearmium-WDAC-Audit.xml'
@@ -109,8 +114,11 @@ if ($Apply) {
     Copy-Item -LiteralPath $cipTmp -Destination $PEAR_CIP -Force
     Write-Host "Deployed WDAC Audit Mode policy: $PEAR_CIP"
 
-    # Save reference XML outside CFA-protected ProgramData if not using pear-launch.
-    $outXml = Join-Path $env:SystemRoot 'Temp\Pearmium-WDAC-Audit.xml'
+    # Save reference XML inside the Admin/SYSTEM-only WDAC directory.
+    $outXml = Join-Path $wdacBase 'Pearmium-WDAC-Audit.xml'
+    if ((Test-Path -LiteralPath $outXml) -and (((Get-Item -LiteralPath $outXml -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+      throw "Refusing reparse point: $outXml"
+    }
     Copy-Item -LiteralPath $xmlPath -Destination $outXml -Force
     Write-Host "Reference XML saved: $outXml"
 

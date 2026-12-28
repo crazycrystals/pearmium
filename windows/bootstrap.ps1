@@ -1,11 +1,6 @@
-# Pearmium for Windows one-step installer (irm <PEAR_BASEURL>/win/install.ps1 | iex).
-# Also embedded in PearmiumSetup.exe. Keep pure ASCII for Windows PowerShell 5.1.
-# Verifies manifest RSA signature + zip/installer sha256 against the embedded cert before running install.ps1.
-
+# Pearmium Windows bootstrap installer (pure ASCII, PS 5.1).
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-
-# Injected by 21-package-win.py from signing/win/pearmium-win.crt and PEAR_BASEURL at package time.
 $PEAR_WIN_SIGNER_CERT = '@PEAR_WIN_SIGNER_CERT@'
 $PEAR_BASEURL = '@PEAR_BASEURL@'
 if ($PEAR_BASEURL -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?$') {
@@ -17,8 +12,6 @@ function Pear-Pause { if ([Environment]::UserInteractive) { Write-Host ''; Read-
 
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  # Under `irm | iex` there is no script file to re-run, so the elevated copy
-  # fetches this script again over the same channel.
   Write-Host 'Pearmium installs for all users and needs administrator rights...'
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   $cmd = "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '$PEAR_SELF_URL' | iex"
@@ -32,8 +25,6 @@ try {
   $tls = [Net.SecurityProtocolType]::Tls12
   try { $tls = $tls -bor [Net.SecurityProtocolType]::Tls13 } catch { }
   [Net.ServicePointManager]::SecurityProtocol = $tls
-  # x64 builds run on ARM64 Windows under emulation; prefer the native arm64
-  # build when published, and fall back to x64.
   $cpu = 'x64'
   if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
     try { [void](Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$PEAR_BASEURL/win/arm64/manifest.json"); $cpu = 'arm64' } catch { }
@@ -53,7 +44,11 @@ try {
   $p = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
   if ($p.platform -ne 'win' -or $p.cpu -ne $cpu) { throw "manifest is for $($p.platform)/$($p.cpu)" }
   if ($p.version -notmatch '^[0-9]{1,9}(\.[0-9]{1,9}){3}$') { throw 'manifest version has an unexpected shape' }
-  if ($envelope.version -and $envelope.version -ne $p.version) { throw 'manifest envelope version disagrees with signed payload' }
+  if ($envelope.version -ne $p.version) { throw 'manifest envelope version disagrees with signed payload' }
+  if (-not $p.PSObject.Properties['expires_at'] -or -not $p.expires_at) { throw 'manifest missing required expires_at field' }
+  $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
+  if ($exp -lt [datetimeoffset]::UtcNow) { throw "manifest expired at $($p.expires_at)" }
+  if (-not $p.PSObject.Properties['built_at'] -or -not $p.built_at) { throw 'manifest missing required built_at field' }
   if ($p.top -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$' -or $p.top -match '\.\.' -or $p.filename -ne ($p.top + '.zip')) { throw 'manifest names have an unexpected shape' }
   if ($p.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'manifest sha256 has an unexpected shape' }
   Write-Host "Pearmium $($p.version): signature verified"

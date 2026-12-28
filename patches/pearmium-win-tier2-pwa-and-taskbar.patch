@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,429 @@
+@@ -887,6 +914,434 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -207,11 +207,15 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +    *out_ico_path = dst_ico;
 +    return true;
 +  }
++  const base::FilePath profile_path =
++      user_data_dir.Append(base::UTF8ToWide(profile_dir));
++  const base::FilePath web_apps_dir = profile_path.Append(L"Web Applications");
 +  const base::FilePath crx_dir =
-+      user_data_dir.Append(base::UTF8ToWide(profile_dir))
-+          .Append(L"Web Applications")
-+          .Append(base::StrCat({L"_crx_", base::UTF8ToWide(app_id)}));
-+  if (!base::DirectoryExists(crx_dir) || !RejectReparsePoint(crx_dir)) {
++      web_apps_dir.Append(base::StrCat({L"_crx_", base::UTF8ToWide(app_id)}));
++  if (!RejectReparsePoint(user_data_dir) ||
++      !RejectReparsePoint(profile_path) ||
++      !RejectReparsePoint(web_apps_dir) ||
++      !base::DirectoryExists(crx_dir) || !RejectReparsePoint(crx_dir)) {
 +    return false;
 +  }
 +  base::FileEnumerator ico_enum(crx_dir, /*recursive=*/false,
@@ -362,7 +366,8 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  }
 +  absl::Cleanup revert = [] { ::RevertToSelf(); };
 +
-+  if (!RejectReparsePoint(lnk_path.DirName())) {
++  if (!RejectReparsePoint(lnk_path.DirName().DirName()) ||
++      !RejectReparsePoint(lnk_path.DirName())) {
 +    return;
 +  }
 +  if (!base::CreateDirectory(lnk_path.DirName())) {

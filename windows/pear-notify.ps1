@@ -262,8 +262,16 @@ function Pear-Restart([string]$nonce) {
   $uiToken = Pear-RandomHex 16
   Pear-Set 'ui-token' $uiToken
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $quoteArg = {
+    param([string]$v)
+    if ($v -match '[\r\n\0]') { throw 'invalid control character in argument' }
+    $esc = [regex]::Replace($v, '(\\+)"', '$1$1\"')
+    $esc = [regex]::Replace($esc, '(?<!\\)"', '\"')
+    $esc = [regex]::Replace($esc, '(\\+)$', '$1$1')
+    return ('"{0}"' -f $esc)
+  }
   Start-Process -FilePath $ps -WindowStyle Normal -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-Action', ('install-ui:' + $uiToken)
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quoteArg $PSCommandPath), '-Action', ('install-ui:' + $uiToken)
   ) | Out-Null
 }
 

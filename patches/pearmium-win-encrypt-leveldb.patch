@@ -846,32 +846,43 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1719,18 @@
+@@ -996,6 +1719,24 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
 +  uint8_t key[kPearKeySize] = {};
-+  if (GetPearEncryptionKey(key) && ShouldEncryptLevelDBPath(fname)) {
-+    if (UsePearBlockFormat(fname)) {
-+      *result = new EncryptedBlockWritableFile(
-+          fname, std::move(open_result.value()), key);
-+    } else {
-+      *result = new EncryptedSeqWritableFile(
-+          fname, std::move(open_result.value()), key, /*write_header=*/true);
++  if (ShouldEncryptLevelDBPath(fname)) {
++    WaitForPearEncryptionKey();
++    if (GetPearEncryptionKey(key)) {
++      if (UsePearBlockFormat(fname)) {
++        *result = new EncryptedBlockWritableFile(
++            fname, std::move(open_result.value()), key);
++      } else {
++        *result = new EncryptedSeqWritableFile(
++            fname, std::move(open_result.value()), key, /*write_header=*/true);
++      }
++      PearCleanseBytes(key, kPearKeySize);
++      return Status::OK();
 +    }
-+    PearCleanseBytes(key, kPearKeySize);
-+    return Status::OK();
++    open_result.value().Close();
++    return MakeIOError(fname, "LevelDB encryption key unavailable",
++                       kNewWritableFile, base::File::FILE_ERROR_ACCESS_DENIED);
 +  }
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1740,34 @@
+@@ -1005,6 +1740,39 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
 +  uint8_t key[kPearKeySize] = {};
-+  if (GetPearEncryptionKey(key) && ShouldEncryptLevelDBPath(fname) &&
-+      !UsePearBlockFormat(fname)) {
++  if (ShouldEncryptLevelDBPath(fname) && !UsePearBlockFormat(fname)) {
++    WaitForPearEncryptionKey();
++    if (!GetPearEncryptionKey(key)) {
++      return MakeIOError(fname, "LevelDB encryption key unavailable",
++                         kNewAppendableFile,
++                         base::File::FILE_ERROR_ACCESS_DENIED);
++    }
 +    ASSIGN_OR_RETURN(base::File rw_file,
 +                     filesystem_->OpenFile(path, base::File::FLAG_OPEN_ALWAYS |
 +                                                     base::File::FLAG_READ |

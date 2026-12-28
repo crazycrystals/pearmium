@@ -435,9 +435,13 @@ function Pear-EnsureElevationService([string]$version) {
   try {
     $quoted = '"{0}"' -f $exe
     $svc = Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $PEAR_ELEV_SVC) -ErrorAction SilentlyContinue
+    $tlWin32 = $null
     $tlWin64 = $null
+    $localSvc = $null
+    try { $tlWin32 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win32" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
     try { $tlWin64 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win64" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
-    if (-not $svc -or $svc.PathName -ne $quoted -or $tlWin64 -ne $exe) {
+    try { $localSvc = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID" -Name 'LocalService' -ErrorAction Stop).'LocalService' } catch { }
+    if (-not $svc -or $svc.PathName -ne $quoted -or $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem' -or $localSvc -ne $PEAR_ELEV_SVC -or $tlWin32 -ne $exe -or $tlWin64 -ne $exe) {
       Pear-SyncElevationService $version
       Pear-Log "registered $($PEAR_ELEV_SVC) for $version"
     }
@@ -502,6 +506,17 @@ function Pear-VerifyPinnedAuthenticode([string]$path) {
   }
   if ($sig.Status -notin @('Valid', 'UnknownError')) {
     throw "refusing binary with invalid Authenticode status ($($sig.Status)): $path"
+  }
+  if ($sig.Status -eq 'UnknownError') {
+    $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    [void]$chain.Build($sig.SignerCertificate)
+    foreach ($st in @($chain.ChainStatus)) {
+      if ($st.Status -ne [System.Security.Cryptography.X509Certificates.X509ChainStatusFlags]::NoError -and
+          $st.Status -ne [System.Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot) {
+        throw "refusing binary with unexpected chain status ($($st.Status)): $path"
+      }
+    }
   }
   $pinnedBytes = [Convert]::FromBase64String($PEAR_WIN_SIGNER_CERT)
   $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -892,14 +907,22 @@ try {
   $vWant = Pear-ParseVersion $want
   $vHave = Pear-ParseVersion $installed
 
-  # Freshness & freeze-attack protection (WIN-04).
-  if ($p.PSObject.Properties['expires_at'] -and $p.expires_at) {
+  # Freshness & freeze-attack protection (WIN-04): require expires_at and built_at.
+  if (-not $p.PSObject.Properties['expires_at'] -or -not $p.expires_at) {
+    if ((Pear-RegValue 'AllowExpiredManifest' 0) -ne 1) {
+      throw 'manifest missing required expires_at field'
+    }
+  } else {
     $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
     if ($exp -lt [datetimeoffset]::UtcNow -and (Pear-RegValue 'AllowExpiredManifest' 0) -ne 1) {
       throw "manifest expired at $($p.expires_at)"
     }
   }
-  if ($p.PSObject.Properties['built_at'] -and $p.built_at) {
+  if (-not $p.PSObject.Properties['built_at'] -or -not $p.built_at) {
+    if ((Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
+      throw 'manifest missing required built_at field'
+    }
+  } else {
     $offeredBuilt = [datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
     if ($state.ContainsKey('last_built_at') -and $state['last_built_at']) {
       $prevBuilt = [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)

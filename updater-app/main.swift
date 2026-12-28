@@ -37,7 +37,7 @@ let defaultApp = "/Applications/Pearmium.app"
 // click, hands us the bare system one without Homebrew. pear-updater.sh needs
 // zstd from /opt/homebrew/bin, so a click-started install would fail at
 // extraction. Always set it.
-let updaterPATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+let updaterPATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 
 let categoryUpdate = "PEARMIUM_UPDATE_READY"
 let actionRestart = "PEARMIUM_RESTART_UPDATE"

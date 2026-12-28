@@ -55,7 +55,10 @@ ContainersSettingsHandler::~ContainersSettingsHandler() {}
 
 void ContainersSettingsHandler::BindUI(
     mojo::PendingRemote<mojom::ContainersSettingsUI> ui) {
-  DCHECK(!ui_);
+  if (ui_.is_bound()) {
+    mojo::ReportBadMessage("ContainersSettingsHandler::BindUI called twice");
+    return;
+  }
   ui_.Bind(std::move(ui));
 }
 

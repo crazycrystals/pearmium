@@ -208,6 +208,66 @@ static int read_stdin_all(BYTE** out_buf, DWORD* out_len) {
   return 1;
 }
 
+static int check_handle_admin_owned_and_single_link(HANDLE h) {
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(h, &info))
+    return 0;
+  if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    return 0;
+  if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+      info.nNumberOfLinks > 1) {
+    return 0;
+  }
+  PSID owner = NULL;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
+                      NULL, NULL, NULL, &sd) != ERROR_SUCCESS) {
+    return 0;
+  }
+  int ok = is_admin_or_system_sid(owner);
+  LocalFree(sd);
+  return ok;
+}
+
+static int ensure_locked_file(const wchar_t* path, const wchar_t* sddl) {
+  HANDLE h = CreateFileW(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : 1;
+  }
+  if (!check_handle_admin_owned_and_single_link(h)) {
+    CloseHandle(h);
+    return 6;
+  }
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl, SDDL_REVISION_1, &sd, NULL)) {
+    CloseHandle(h);
+    return 1;
+  }
+  PACL dacl = NULL;
+  BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+  PSID owner = NULL, group = NULL;
+  BOOL o_def = FALSE, g_def = FALSE;
+  int ok = GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) &&
+           dacl_present &&
+           GetSecurityDescriptorOwner(sd, &owner, &o_def) &&
+           GetSecurityDescriptorGroup(sd, &group, &g_def) &&
+           SetSecurityInfo(h, SE_FILE_OBJECT,
+                           OWNER_SECURITY_INFORMATION |
+                               GROUP_SECURITY_INFORMATION |
+                               DACL_SECURITY_INFORMATION |
+                               PROTECTED_DACL_SECURITY_INFORMATION,
+                           owner, group, dacl, NULL) == ERROR_SUCCESS;
+  LocalFree(sd);
+  CloseHandle(h);
+  return ok ? 0 : 1;
+}
+
 static int ensure_locked_dir(const wchar_t* path, const wchar_t* sddl) {
   DWORD attrs = GetFileAttributesW(path);
   if (attrs == INVALID_FILE_ATTRIBUTES) {
@@ -265,15 +325,24 @@ static int cmd_data_secure(void) {
 
   // Read optional Tier 2 DedicatedIdentitySid from HKLM\SOFTWARE\Pearmium.
   wchar_t t2_sid[128] = {0};
-  DWORD t2_bytes = sizeof(t2_sid);
+  DWORD t2_bytes = sizeof(t2_sid) - sizeof(wchar_t);
   HKEY hkey = NULL;
   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium", 0,
                     KEY_READ | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS) {
     DWORD type = 0;
+    PSID parsed_sid = NULL;
     if (RegQueryValueExW(hkey, L"DedicatedIdentitySid", NULL, &type,
                          (LPBYTE)t2_sid, &t2_bytes) != ERROR_SUCCESS ||
-        type != REG_SZ || wcsncmp(t2_sid, L"S-1-5-21-", 9) != 0) {
+        type != REG_SZ) {
       t2_sid[0] = L'\0';
+    } else {
+      t2_sid[127] = L'\0';
+      if (wcsncmp(t2_sid, L"S-1-5-21-", 9) != 0 ||
+          !ConvertStringSidToSidW(t2_sid, &parsed_sid) ||
+          !IsValidSid(parsed_sid)) {
+        t2_sid[0] = L'\0';
+      }
+      if (parsed_sid) LocalFree(parsed_sid);
     }
     RegCloseKey(hkey);
   }
@@ -310,6 +379,25 @@ static int cmd_data_secure(void) {
     if (!apply_sddl_to_dir(sub, sddl_buf))
       return 1;
   }
+
+  // Also lock down known updater state/log files directly by handle so
+  // pre-existing descendants cannot retain non-admin write ACEs or hardlinks.
+  const wchar_t* known_files[4] = {L"state.json", L"state.json.tmp",
+                                   L"updater.log", L"updater.log.1"};
+  wchar_t file_sddl[192];
+  if (swprintf_s(file_sddl, 192,
+                 L"%lsD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)",
+                 owner_tag) <= 0) {
+    return 1;
+  }
+  for (int i = 0; i < 4; ++i) {
+    wchar_t fp[MAX_PATH];
+    if (swprintf_s(fp, MAX_PATH, L"%ls\\%ls", data_dir, known_files[i]) <= 0)
+      return 1;
+    rc = ensure_locked_file(fp, file_sddl);
+    if (rc != 0)
+      return rc;
+  }
   return 0;
 }
 
@@ -337,13 +425,19 @@ static int cmd_data_log(void) {
       MoveFileExW(log_path, rot_path, MOVEFILE_REPLACE_EXISTING);
     }
   }
-  HANDLE h = CreateFileW(log_path, FILE_APPEND_DATA,
+  HANDLE h = CreateFileW(log_path,
+                         FILE_APPEND_DATA | READ_CONTROL,
                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                          NULL);
   if (h == INVALID_HANDLE_VALUE) {
     HeapFree(GetProcessHeap(), 0, buf);
     return 1;
+  }
+  if (!check_handle_admin_owned_and_single_link(h)) {
+    CloseHandle(h);
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 6;
   }
   DWORD written = 0;
   int ok = (len == 0) || WriteFile(h, buf, len, &written, NULL);
@@ -369,12 +463,18 @@ static int cmd_data_write_state(void) {
     HeapFree(GetProcessHeap(), 0, buf);
     return 1;
   }
-  HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+  HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE | READ_CONTROL, 0, NULL,
+                         CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                          NULL);
   if (h == INVALID_HANDLE_VALUE) {
     HeapFree(GetProcessHeap(), 0, buf);
     return 1;
+  }
+  if (!check_handle_admin_owned_and_single_link(h)) {
+    CloseHandle(h);
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 6;
   }
   DWORD written = 0;
   BOOL ok = WriteFile(h, buf, len, &written, NULL) && written == len;

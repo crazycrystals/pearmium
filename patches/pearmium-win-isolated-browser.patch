@@ -45,7 +45,7 @@ diff --git a/chrome/browser/win/isolated_browser/isolated_browser_support.cc b/c
  #include "chrome/install_static/install_util.h"
  #include "chrome/installer/util/isolation_support.h"
  #include "components/keep_alive_registry/keep_alive_registry.h"
-@@ -373,6 +374,21 @@
+@@ -373,6 +374,24 @@
      }
    }
  
@@ -63,6 +63,9 @@ diff --git a/chrome/browser/win/isolated_browser/isolated_browser_support.cc b/c
 +          ERROR_SUCCESS) {
 +    return policy_value != 0;
 +  }
++  // Fail closed to isolated mode when HKLM policy is absent so HKCU
++  // IsolationState tampering cannot silently disable Tier 1 isolation.
++  return true;
 +
    auto regkey = GetIsolatedBrowserRegistryKey(KEY_READ);
    if (!regkey.has_value()) {

@@ -65,6 +65,10 @@ fi
 
 mkdir -p "$PEAR_LOCAL" "$PEAR_STAGE"
 chmod 700 "$PEAR_LOCAL" "$PEAR_STAGE"
+if [ -L "$PEAR_LOG" ]; then
+  echo "ERROR: refusing symlink log path $PEAR_LOG" >&2
+  exit 1
+fi
 exec >> "$PEAR_LOG" 2>&1
 
 
@@ -821,8 +825,7 @@ pear_say "all $PEAR_JIT_OK renderer/GPU helpers carry allow-jit"
 
 # Verify no forbidden Hardened Runtime weakenings are present on app or helpers.
 PEAR_BAD_ENT=""
-for pear_check_app in "$PEAR_STAGE/$PEAR_APP_NAME" \
-    $(find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null); do
+while IFS= read -r -d '' pear_check_app; do
   [ -d "$pear_check_app" ] || continue
   pear_check_xml=$(/usr/bin/codesign -d --entitlements - --xml "$pear_check_app" 2>/dev/null || true)
   for pear_forbid in \
@@ -834,7 +837,7 @@ for pear_check_app in "$PEAR_STAGE/$PEAR_APP_NAME" \
       PEAR_BAD_ENT="$PEAR_BAD_ENT$(basename "$pear_check_app"):$pear_forbid; "
     fi
   done
-done
+done < <(printf '%s\0' "$PEAR_STAGE/$PEAR_APP_NAME"; /usr/bin/find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
 if [ -n "$PEAR_BAD_ENT" ]; then
   pear_warn "bundle contains forbidden Hardened Runtime entitlements: $PEAR_BAD_ENT"
   pear_warn "refusing to install"
@@ -843,7 +846,8 @@ fi
 if /usr/bin/codesign -dv "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 | grep -q 'flags=.*runtime'; then
   pear_say "Hardened Runtime is active on $PEAR_APP_NAME"
 else
-  pear_warn "Hardened Runtime flag is not set on $PEAR_APP_NAME"
+  pear_warn "Hardened Runtime flag is not set on $PEAR_APP_NAME - refusing to install"
+  exit 1
 fi
 
 # Verify CrProductDirName (editing Info.plist after signing would invalidate signature).

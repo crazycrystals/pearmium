@@ -18,6 +18,7 @@ PEAR_MANAGED_PLIST="$PEAR_MANAGED_DIR/org.chromium.Chromium.plist"
 PEAR_SYS_DIR="/Library/Application Support/Pearmium"
 PEAR_ENFORCE_CS="$PEAR_SYS_DIR/enforce-cs-valid"
 PEAR_PROFILE_NAME="${PEAR_PROFILE_DIR:-Chromium}"
+[[ "$PEAR_PROFILE_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { printf '[x] invalid PEAR_PROFILE_DIR\n' >&2; exit 1; }
 
 say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -44,6 +45,7 @@ done
 
 resolve_user_home() {
   local u="$1"
+  [[ "$u" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid username: $u"
   /usr/bin/dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
 }
 
@@ -97,17 +99,20 @@ PY
 
     if [ -n "$PEAR_PROFILE_PATH" ] && [ -d "$PEAR_PROFILE_PATH" ] && [ ! -L "$PEAR_PROFILE_PATH" ]; then
       say "hardening profile dir for $TARGET_USER: $PEAR_PROFILE_PATH"
-      chmod 700 "$PEAR_PROFILE_PATH"
-      if command -v /usr/bin/tmutil >/dev/null 2>&1; then
-        /usr/bin/tmutil addexclusion "$PEAR_PROFILE_PATH" && say "excluded from Time Machine"
-      fi
-      NOINDEX="$PEAR_PROFILE_PATH/.metadata_never_index"
-      if [ ! -L "$NOINDEX" ]; then
-        : > "$NOINDEX"
-        chown "$TARGET_USER" "$NOINDEX" || true
-        chmod 600 "$NOINDEX"
-        say "marked excluded from Spotlight (.metadata_never_index)"
-      fi
+      sudo -u "$TARGET_USER" -- /bin/sh -c '
+        p="$1"
+        [ -d "$p" ] && [ ! -L "$p" ] || exit 1
+        /bin/chmod 700 "$p"
+        if [ -x /usr/bin/tmutil ]; then
+          /usr/bin/tmutil addexclusion "$p" >/dev/null 2>&1 || true
+        fi
+        ni="$p/.metadata_never_index"
+        if [ ! -L "$ni" ]; then
+          : > "$ni"
+          /bin/chmod 600 "$ni"
+        fi
+      ' sh "$PEAR_PROFILE_PATH"
+      say "hardened profile dir, Time Machine exclusion, and Spotlight marker"
     elif [ -n "$PEAR_PROFILE_PATH" ]; then
       warn "profile dir not present yet: $PEAR_PROFILE_PATH (will also be hardened on launch)"
     fi

@@ -284,10 +284,28 @@ PEARHELPERS
 [ "$PEAR_JIT_OK" -gt 0 ] \
   || die "no renderer/GPU helpers found under Frameworks"
 
+PEAR_BAD_ENT=""
+while IFS= read -r -d '' pear_check_app; do
+  [ -d "$pear_check_app" ] || continue
+  pear_check_xml=$(/usr/bin/codesign -d --entitlements - --xml "$pear_check_app" 2>/dev/null || true)
+  for pear_forbid in \
+      com.apple.security.get-task-allow \
+      com.apple.security.cs.allow-dyld-environment-variables \
+      com.apple.security.cs.allow-unsigned-executable-memory \
+      com.apple.security.cs.disable-executable-page-protection; do
+    if printf '%s' "$pear_check_xml" | /usr/bin/grep -qF "$pear_forbid"; then
+      PEAR_BAD_ENT="$PEAR_BAD_ENT$(basename "$pear_check_app"):$pear_forbid; "
+    fi
+  done
+done < <(printf '%s\0' "$PEAR_STAGE_APP"; /usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
+[ -z "$PEAR_BAD_ENT" ] || die "bundle contains forbidden entitlements: $PEAR_BAD_ENT"
+/usr/bin/codesign -dv "$PEAR_STAGE_APP" 2>&1 | /usr/bin/grep -q 'flags=.*runtime' \
+  || die "Hardened Runtime flag is not set on $PEAR_APP_NAME"
+
 PEAR_GOT_PROFILE=$(/usr/bin/defaults read "$PEAR_STAGE_APP/Contents/Info" CrProductDirName 2>/dev/null || echo "")
 [ "$PEAR_GOT_PROFILE" = "$PEAR_PROFILE_DIR" ] \
   || die "CrProductDirName is '$PEAR_GOT_PROFILE', expected '$PEAR_PROFILE_DIR'"
-say "    signature, designated requirement, $PEAR_JIT_OK JIT helpers, and profile pin verified"
+say "    signature, designated requirement, $PEAR_JIT_OK JIT helpers, Hardened Runtime, and profile pin verified"
 
 say "[4/6] installing into $PEAR_INSTALLED_APP"
 if [ -d "$PEAR_INSTALLED_APP" ]; then
@@ -301,6 +319,12 @@ if ! mv "$PEAR_STAGE_APP" "$PEAR_INSTALLED_APP"; then
 fi
 
 /usr/bin/xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null || true
+if ! /usr/bin/codesign --verify --deep --strict "$PEAR_INSTALLED_APP" >/dev/null 2>&1; then
+  warn "post-move signature verification failed - rolling back"
+  rm -rf "$PEAR_INSTALLED_APP"
+  [ -d "$PEAR_INSTALLED_APP.pear-old" ] && mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"
+  die "post-move signature verification failed for $PEAR_VERSION"
+fi
 
 PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1 || true)
 if [ -z "$PEAR_SMOKE" ] || ! printf '%s' "$PEAR_SMOKE" | /usr/bin/grep -qF "$PEAR_VERSION"; then

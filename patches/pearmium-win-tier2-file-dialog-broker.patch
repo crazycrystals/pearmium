@@ -78,7 +78,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1196 @@
+@@ -2063,9 +2082,1206 @@
    return S_OK;
  }
  
@@ -384,6 +384,8 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +                    int* files_left,
 +                    uint64_t* budget) {
 +  if (depth > kBrokerMaxStageDepth ||
++      !RejectReparsePoint(src_dir) ||
++      !RejectReparsePoint(dst_dir.DirName()) ||
 +      !::CreateDirectoryW(dst_dir.value().c_str(), nullptr)) {
 +    return false;
 +  }
@@ -419,6 +421,9 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +// Must run while impersonating the interactive user. Deletes regular files
 +// older than the broker TTL and then any directories left empty.
 +void PruneStaleFilesAsUser(const base::FilePath& dir, int depth) {
++  if (!RejectReparsePoint(dir)) {
++    return;
++  }
 +  WIN32_FIND_DATAW fd = {};
 +  HANDLE find = ::FindFirstFileExW(dir.Append(L"*").value().c_str(),
 +                                   FindExInfoBasic, &fd, FindExSearchNameMatch,
@@ -1178,7 +1183,12 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  }
 +  if (const std::string* title = request->FindString("title");
 +      title && !title->empty()) {
-+    dialog->SetTitle(base::UTF8ToWide(*title).c_str());
++    std::wstring wide_title = base::UTF8ToWide(*title);
++    std::erase_if(wide_title, [](wchar_t ch) { return ch < 0x20 || ch == 0x7f; });
++    if (wide_title.size() > 120) {
++      wide_title.resize(120);
++    }
++    dialog->SetTitle(base::StrCat({L"Pearmium - ", wide_title}).c_str());
 +  }
 +
 +  std::vector<std::wstring> filter_strings;

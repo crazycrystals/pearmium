@@ -23,6 +23,20 @@ constexpr char kContainerIdKey[] = "container_id";
 constexpr char kTemporaryContainerKey[] = "temporary_container";
 constexpr char kAskEachTimeKey[] = "ask_each_time";
 
+bool IsValidContainerId(std::string_view id) {
+  if (id.empty() || id.size() > 64 || id.find("..") != std::string_view::npos) {
+    return false;
+  }
+  for (char c : id) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
 mojom::ContainerPtr ContainerFromDict(const base::DictValue& dict) {
   auto* id = dict.FindString("id");
   auto* name = dict.FindString("name");
@@ -32,9 +46,23 @@ mojom::ContainerPtr ContainerFromDict(const base::DictValue& dict) {
     LOG(ERROR) << "Container is missing id, name, icon, or background_color";
     return nullptr;
   }
+  if (!IsValidContainerId(*id)) {
+    LOG(ERROR) << "Container has invalid id";
+    return nullptr;
+  }
+  if (name->empty() || name->size() > 64) {
+    LOG(ERROR) << "Container has invalid name length";
+    return nullptr;
+  }
+  if (*icon < 0 || *icon > static_cast<int>(mojom::Icon::kMaxValue)) {
+    LOG(ERROR) << "Container has out-of-range icon";
+    return nullptr;
+  }
+  const uint32_t opaque_color =
+      static_cast<uint32_t>(*background_color) | 0xFF000000u;
 
   return mojom::Container::New(*id, *name, static_cast<mojom::Icon>(*icon),
-                               *background_color);
+                               static_cast<int>(opaque_color));
 }
 
 base::DictValue ContainerToDict(const mojom::ContainerPtr& container) {

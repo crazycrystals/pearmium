@@ -140,7 +140,7 @@ diff --git a/chrome/app/pearmium_startup_hardening.cc b/chrome/app/pearmium_star
 new file mode 100644
 --- /dev/null
 +++ b/chrome/app/pearmium_startup_hardening.cc
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,450 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -199,7 +199,6 @@ new file mode 100644
 +    switches::kProductVersion,
 +    switches::kRestart,
 +    switches::kRestoreLastSession,
-+    switches::kUserDataDir,
 +    switches::kProfileDirectory,
 +    switches::kNoFirstRun,
 +#if BUILDFLAG(IS_WIN)
@@ -237,10 +236,9 @@ new file mode 100644
 +#if BUILDFLAG(IS_LINUX)
 +    "class",
 +#endif  // BUILDFLAG(IS_LINUX)
-+    // Logging (matches Trivalent wrapper)
++    // Logging (matches Trivalent wrapper; kLogFile gated behind AllowUnsafeFlags)
 +    switches::kEnableLogging,
 +    switches::kLoggingLevel,
-+    switches::kLogFile,
 +});
 +
 +bool IsAllowedBrowserSwitch(std::string_view key) {
