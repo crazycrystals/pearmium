@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,437 @@
+@@ -887,6 +914,439 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -486,7 +486,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +       !desc_path.empty() && desc_count < kMaxPwaDescriptorsPerLaunch;
 +       desc_path = json_enum.Next(), ++desc_count) {
 +    HANDLE raw_desc = ::CreateFileW(
-+        desc_path.value().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
++        desc_path.value().c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr,
 +        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 +    if (raw_desc == INVALID_HANDLE_VALUE) {
 +      continue;
@@ -507,9 +507,8 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +        desc_read != desc_info.nFileSizeLow) {
 +      continue;
 +    }
-+    // Close before base::DeleteFile(desc_path) below; desc_handle was opened
-+    // without FILE_SHARE_DELETE and would otherwise cause ERROR_SHARING_VIOLATION.
-+    desc_handle.Close();
++    // Keep desc_handle open with DELETE access so deletion is pinned to this
++    // verified non-reparse file object without path-based TOCTOU.
 +    std::optional<base::DictValue> dict =
 +        base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
 +    if (!dict) {
@@ -542,14 +541,17 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +                                chrome_proxy_exe, *profile_dir, *app_id, title,
 +                                ico_path);
 +    }
-+    base::DeleteFile(desc_path);
++    FILE_DISPOSITION_INFO disp = {};
++    disp.DeleteFile = TRUE;
++    ::SetFileInformationByHandle(desc_handle.get(), FileDispositionInfo, &disp,
++                                 sizeof(disp));
 +  }
 +}
 +
  base::expected<IsolatedLaunchContext, HRESULT> CreateIsolationLaunchContext(
      const base::win::AccessToken& impersonation_token) {
    if (!EnsureTcbPrivilegeEnabled()) {
-@@ -900,6 +1350,7 @@
+@@ -900,6 +1352,7 @@
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
@@ -557,7 +559,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  
    if (tier2_enabled) {
      // Fail closed if Tier 2 is enabled: never silently downgrade to Tier 1.
-@@ -963,13 +1414,16 @@
+@@ -963,13 +1416,16 @@
  
      if (!EnsureTier2Directories(*caller_sid_str, *browser_sid_str,
                                  &tier2_user_data_dir, &tier2_downloads_dir,
@@ -575,7 +577,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    } else {
      primary = impersonation_token.DuplicatePrimary(TOKEN_ALL_ACCESS);
      if (!primary) {
-@@ -1020,12 +1474,14 @@
+@@ -1020,12 +1476,14 @@
      return base::unexpected(Elevator::kErrorCouldAssignDefaultDacl);
    }
  
@@ -591,7 +593,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +          tier2_enabled ? &caller_user_sid : nullptr);
    if (!process_sd) {
      PLOG(ERROR) << "Cannot build isolated process security descriptor.";
-@@ -1051,6 +1507,7 @@
+@@ -1051,6 +1509,7 @@
        .tier2_user_data_dir = std::move(tier2_user_data_dir),
        .tier2_downloads_dir = std::move(tier2_downloads_dir),
        .tier2_uploads_dir = std::move(tier2_uploads_dir),
@@ -599,7 +601,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    };
  }
  
-@@ -1404,6 +1861,8 @@
+@@ -1404,6 +1863,8 @@
                             iso_ctx->tier2_downloads_dir);
      extra_env.emplace_back(L"PEARMIUM_TIER2_UPLOADS",
                             iso_ctx->tier2_uploads_dir);

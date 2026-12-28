@@ -69,7 +69,7 @@ echo "############################################################"
 if [ "$PEAR_RC" -eq 0 ]; then
   # Remove stray bundles from any previous brand name while keeping current helper bundles.
   PEAR_BRAND=$(sed -n 's/^PRODUCT_FULLNAME=//p' chrome/app/theme/chromium/BRANDING 2>/dev/null | head -1)
-  if [ -n "$PEAR_BRAND" ]; then
+  if [ -n "$PEAR_BRAND" ] && [[ "$PEAR_BRAND" =~ ^[A-Za-z0-9._\ -]+$ ]]; then
     find "$PEAR_OUT" -maxdepth 1 -type d -name '*.app' \
          ! -name "$PEAR_BRAND.app" ! -name "$PEAR_BRAND *.app" -print0 2>/dev/null |
       while IFS= read -r -d '' pear_stale; do

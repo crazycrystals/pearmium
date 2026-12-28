@@ -78,7 +78,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1206 @@
+@@ -2063,9 +2082,1224 @@
    return S_OK;
  }
  
@@ -470,13 +470,31 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +// preserving (or adding) Mark-of-the-Web. The Dropbox copy is kept so the
 +// browser's DownloadItem stays valid; it is pruned after the TTL.
 +bool CommitDownloadAsUser(HANDLE user_token,
++                          const base::FilePath& downloads_dir,
 +                          const base::FilePath& staged,
 +                          const base::FilePath& chosen_dest,
 +                          const base::FilePath& commit_dir,
 +                          base::FilePath* out_final) {
 +  base::win::ScopedHandle src;
 +  if (!OpenRegularFile(staged, GENERIC_READ, FILE_SHARE_READ,
-+                       /*require_single_link=*/false, &src)) {
++                       /*require_single_link=*/true, &src)) {
++    return false;
++  }
++  // Verify the resolved final path of the opened handle stays strictly inside
++  // canonical downloads_dir, defeating intermediate directory junctions planted
++  // by a compromised browser inside Dropbox\<sid>\Downloads.
++  wchar_t final_src_buf[MAX_PATH * 4] = {};
++  DWORD final_src_len = ::GetFinalPathNameByHandleW(
++      src.get(), final_src_buf, static_cast<DWORD>(std::size(final_src_buf)),
++      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++  if (final_src_len == 0 || final_src_len >= std::size(final_src_buf)) {
++    return false;
++  }
++  std::wstring final_src(final_src_buf, final_src_len);
++  if (final_src.rfind(L"\\\\?\\", 0) == 0) {
++    final_src.erase(0, 4);
++  }
++  if (!IsStrictlyUnder(downloads_dir, base::FilePath(final_src))) {
 +    return false;
 +  }
 +  std::string motw;
@@ -964,7 +982,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    {
 +      ScopedTokenImpersonation as_user(user_token.get());
 +      if (!as_user.ok() ||
-+          !CommitDownloadAsUser(user_token.get(), req_target, chosen,
++          !CommitDownloadAsUser(user_token.get(), downloads_dir, req_target, chosen,
 +                                commit_dir_path, &final_dest)) {
 +        return E_FAIL;
 +      }

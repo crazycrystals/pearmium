@@ -28,8 +28,9 @@ bool IsValidContainerId(std::string_view id) {
     return false;
   }
   for (char c : id) {
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '-' || c == '_';
+    // Match storage_partition_utils.cc and GURL::scheme() normalization strictly:
+    // lowercase ASCII alphanumeric and '-' only (rejects '_' and uppercase).
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
     if (!ok) {
       return false;
     }

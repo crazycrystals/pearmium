@@ -561,16 +561,18 @@ PEAR_APP_NAME=$(pear_json_get "$PEAR_MANIFEST" app_name "")
 [ -n "$PEAR_APP_NAME" ] || PEAR_APP_NAME="Chromium.app"
 PEAR_MANIFEST_ARCH=$(pear_json_get "$PEAR_MANIFEST" arch "")
 PEAR_EXPIRES_AT=$(pear_json_get "$PEAR_MANIFEST" expires_at "")
-if [ -n "$PEAR_EXPIRES_AT" ]; then
-  if ! /usr/bin/python3 -c '
+if [ -z "$PEAR_EXPIRES_AT" ]; then
+  pear_warn "manifest missing required expires_at field - refusing"
+  exit 1
+fi
+if ! /usr/bin/python3 -c '
 import datetime, sys
 exp = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
 now = datetime.datetime.now(datetime.timezone.utc)
 sys.exit(0 if exp >= now else 1)
 ' "$PEAR_EXPIRES_AT" 2>/dev/null; then
-    pear_warn "manifest expired at '$PEAR_EXPIRES_AT' - refusing stale manifest"
-    exit 1
-  fi
+  pear_warn "manifest expired at '$PEAR_EXPIRES_AT' - refusing stale manifest"
+  exit 1
 fi
 
 # Validate manifest fields before any field enters a filesystem path.
@@ -916,8 +918,8 @@ fi
 # Strip quarantine/provenance xattrs so Gatekeeper does not block launch after swap.
 xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null
 
-# MAC-11: re-verify the installed bundle immediately before launching it.
-if ! /usr/bin/codesign --verify --deep --strict -R "$PEAR_CSREQ" "$PEAR_INSTALLED_APP" 2>&1 \
+# MAC-11: re-verify the installed bundle immediately before launching it using the inline pinned requirement.
+if ! /usr/bin/codesign --verify --deep --strict -R "=$pear_want_req_alt" "$PEAR_INSTALLED_APP" 2>&1 \
       | sed 's/^/    /'; then
   pear_warn "PRE-LAUNCH SIGNATURE CHECK FAILED on $PEAR_INSTALLED_APP - refusing to launch"
   if [ -d "$PEAR_INSTALLED_APP.pear-old" ]; then

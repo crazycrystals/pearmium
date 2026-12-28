@@ -14,9 +14,17 @@ PEAR_UNITS="${PEAR_UNITS:-$PEAR_MOUNT_MAIN $PEAR_MOUNT_WIN $PEAR_MOUNT_SITE ngin
 PEAR_BOOTSEC="${PEAR_BOOTSEC:-20s}"
 PEAR_EVERY="${PEAR_EVERY:-5min}"
 
+case "$PEAR_UNITS" in
+  *[!A-Za-z0-9@._\ -]*|'')
+    echo "FATAL: unsafe characters in PEAR_UNITS: $PEAR_UNITS" >&2
+    exit 1
+    ;;
+esac
+
+PEAR_WATCHDOG_BIN="/usr/local/sbin/pear-channel-ensure.sh"
 echo "=== [1/4] install the check script ==="
-install -d -m 755 "$PEAR_ROOT"
-cat > "$PEAR_ROOT/pear-channel-ensure.sh" <<PEAREOF
+install -d -m 755 -o root -g root /usr/local/sbin
+cat > "$PEAR_WATCHDOG_BIN" <<PEAREOF
 #!/usr/bin/env bash
 # Assert the update-channel units are active; start any that are not.
 # Installed by 19-setup-channel-watchdog.sh. See that file for the why.
@@ -60,8 +68,9 @@ if [ "\$PEAR_REPAIRED" -gt 0 ]; then
 fi
 echo "channel healthy - nothing to repair"
 PEAREOF
-chmod 700 "$PEAR_ROOT/pear-channel-ensure.sh"
-echo "  installed $PEAR_ROOT/pear-channel-ensure.sh"
+chown root:root "$PEAR_WATCHDOG_BIN"
+chmod 700 "$PEAR_WATCHDOG_BIN"
+echo "  installed $PEAR_WATCHDOG_BIN"
 
 echo "=== [2/4] service unit ==="
 cat > /etc/systemd/system/pear-channel-ensure.service <<PEAREOF
@@ -73,7 +82,10 @@ Documentation=file://$PEAR_ROOT/19-setup-channel-watchdog.sh
 
 [Service]
 Type=oneshot
-ExecStart=$PEAR_ROOT/pear-channel-ensure.sh
+ExecStart=$PEAR_WATCHDOG_BIN
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
 # No Restart=: the timer is what re-arms. A failed repair should be visible in
 # the journal, not hidden behind a retry loop.
 PEAREOF

@@ -408,6 +408,55 @@ static int cmd_data_secure(void) {
     if (rc != 0)
       return rc;
   }
+
+  // Enumerate all remaining direct children of data_dir so pre-existing
+  // unexpected files/directories cannot retain non-admin write ACEs or
+  // reparse points inside C:\\ProgramData\\Pearmium.
+  wchar_t pattern[MAX_PATH];
+  if (swprintf_s(pattern, MAX_PATH, L"%ls\\*", data_dir) <= 0)
+    return 1;
+  WIN32_FIND_DATAW ffd;
+  HANDLE hFind = FindFirstFileW(pattern, &ffd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0)
+        continue;
+      if (_wcsicmp(ffd.cFileName, L"Profiles") == 0 ||
+          _wcsicmp(ffd.cFileName, L"Dropbox") == 0 ||
+          _wcsicmp(ffd.cFileName, L"BrokerState") == 0 ||
+          _wcsicmp(ffd.cFileName, L"state.json") == 0 ||
+          _wcsicmp(ffd.cFileName, L"state.json.tmp") == 0 ||
+          _wcsicmp(ffd.cFileName, L"updater.log") == 0 ||
+          _wcsicmp(ffd.cFileName, L"updater.log.1") == 0) {
+        continue;
+      }
+      if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        FindClose(hFind);
+        return 6;
+      }
+      wchar_t child[MAX_PATH];
+      if (swprintf_s(child, MAX_PATH, L"%ls\\%ls", data_dir, ffd.cFileName) <= 0) {
+        FindClose(hFind);
+        return 1;
+      }
+      if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        wchar_t locked_dir_sddl[192];
+        if (swprintf_s(locked_dir_sddl, 192,
+                       L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag) <= 0 ||
+            !apply_sddl_to_dir(child, locked_dir_sddl)) {
+          FindClose(hFind);
+          return 6;
+        }
+      } else {
+        rc = ensure_locked_file(child, file_sddl);
+        if (rc != 0) {
+          FindClose(hFind);
+          return rc;
+        }
+      }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+  }
   return 0;
 }
 
@@ -425,13 +474,32 @@ static int cmd_data_log(void) {
     HeapFree(GetProcessHeap(), 0, buf);
     return 1;
   }
-  WIN32_FILE_ATTRIBUTE_DATA fad;
-  if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &fad)) {
-    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+  HANDLE hCheck = CreateFileW(
+      log_path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (hCheck != INVALID_HANDLE_VALUE) {
+    BY_HANDLE_FILE_INFORMATION fi;
+    BOOL valid = check_handle_admin_owned_and_single_link(hCheck) &&
+                 GetFileInformationByHandle(hCheck, &fi);
+    CloseHandle(hCheck);
+    if (!valid) {
       HeapFree(GetProcessHeap(), 0, buf);
       return 6;
     }
-    if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 1048576) {
+    if (fi.nFileSizeHigh > 0 || fi.nFileSizeLow > 1048576) {
+      HANDLE hRot = CreateFileW(
+          rot_path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+      if (hRot != INVALID_HANDLE_VALUE) {
+        BOOL rot_ok = check_handle_admin_owned_and_single_link(hRot);
+        CloseHandle(hRot);
+        if (!rot_ok) {
+          HeapFree(GetProcessHeap(), 0, buf);
+          return 6;
+        }
+      }
       MoveFileExW(log_path, rot_path, MOVEFILE_REPLACE_EXISTING);
     }
   }
@@ -474,7 +542,7 @@ static int cmd_data_write_state(void) {
     return 1;
   }
   HANDLE h = CreateFileW(tmp_path, GENERIC_WRITE | READ_CONTROL, 0, NULL,
-                         CREATE_ALWAYS,
+                         OPEN_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                          NULL);
   if (h == INVALID_HANDLE_VALUE) {
@@ -485,6 +553,12 @@ static int cmd_data_write_state(void) {
     CloseHandle(h);
     HeapFree(GetProcessHeap(), 0, buf);
     return 6;
+  }
+  LARGE_INTEGER zero = {0};
+  if (!SetFilePointerEx(h, zero, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+    CloseHandle(h);
+    HeapFree(GetProcessHeap(), 0, buf);
+    return 1;
   }
   DWORD written = 0;
   BOOL ok = WriteFile(h, buf, len, &written, NULL) && written == len;

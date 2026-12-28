@@ -996,7 +996,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
        base::DictValue d;
        d.Set("id", c->id);
        d.Set("name", c->name);
-@@ -147,8 +153,45 @@
+@@ -147,8 +153,46 @@
      }
      const std::string& id = args[1].GetString();
      auto list = LoadContainers();
@@ -1019,8 +1019,9 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 +    if (auto* tab = tabs::TabInterface::MaybeGetFromContents(
 +            web_ui()->GetWebContents())) {
 +      if (auto* browser = tab->GetBrowserWindowInterface()) {
-+        pearmium::containers_ui::OpenNewTabInContainer(
-+            browser, args[1].GetString(), false);
++        const std::string& cid = args[1].GetString();
++        const bool is_temp = cid.rfind("t-", 0) == 0;
++        pearmium::containers_ui::OpenNewTabInContainer(browser, cid, is_temp);
 +      }
 +    }
 +    ResolveJavascriptCallback(args[0], base::Value(true));
@@ -1042,7 +1043,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
      ResolveJavascriptCallback(args[0], base::Value(true));
    }
  };
-@@ -175,44 +218,77 @@
+@@ -175,44 +219,77 @@
                          GotDataCallback callback) override {
      static constexpr char kHtml[] = R"HTML(<!doctype html>
  <meta charset="utf-8"><meta name="color-scheme" content="light dark">

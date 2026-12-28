@@ -33,7 +33,7 @@ pear_fail() {
   fi
   {
     echo "failed_at=$(date -Is)"
-    echo "reason=$*"
+    echo "reason=$(printf '%s' "$*" | tr '\r\n' '  ')"
     echo "version=${PEAR_VERSION:-unknown}"
     echo "streak=$pear_streak"
   } > "$PEAR_PREFIX-last-failure"
@@ -157,6 +157,9 @@ use_clang_modules = false
 # Trivalent builds the Wasm interpreter; see 05-configure.sh.
 v8_enable_drumbrake = true
 PEAREOF
+if [ -n "$PEAR_GOOGLE_API_KEY" ] && [[ ! "$PEAR_GOOGLE_API_KEY" =~ ^AIza[A-Za-z0-9_-]{35}$ ]]; then
+  pear_fail "PEAR_GOOGLE_API_KEY failed format validation"
+fi
 sed -i -e "s/@CPU@/$PEAR_CPU/" -e "s/@GOOGLE_API_KEY@/$PEAR_GOOGLE_API_KEY/" "$PEAR_OUT/args.gn"
 buildtools/linux64/gn gen "$PEAR_OUT" --script-executable=python3 || pear_fail "gn gen failed"
 

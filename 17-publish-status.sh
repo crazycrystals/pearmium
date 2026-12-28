@@ -57,8 +57,10 @@ payload = {
             "last_failure":  kv("last-failure"),
         },
         **({"x64": {
-            "built_version": (open(os.path.join(state, "mac-x64-built-version")).read().strip()
-                              if os.path.isfile(os.path.join(state, "mac-x64-built-version")) else None),
+            "built_version": (
+                (lambda p: (open(p).close() if False else None) or __import__("pathlib").Path(p).read_text().strip() or None)(os.path.join(state, "mac-x64-built-version"))
+                if os.path.isfile(os.path.join(state, "mac-x64-built-version")) else None
+            ),
             "last_success": kv("mac-x64-last-success"),
             "last_failure": kv("mac-x64-last-failure"),
         }} if any(os.path.isfile(os.path.join(state, "mac-x64-%s" % f))
@@ -68,8 +70,10 @@ payload = {
     # is reported to Windows clients without marking the mac pipeline failed.
     # A cpu appears here once 23 has run for it at least once.
     "win": {cpu: {
-        "built_version": (open(os.path.join(state, "win-%s-built-version" % cpu)).read().strip()
-                          if os.path.isfile(os.path.join(state, "win-%s-built-version" % cpu)) else None),
+        "built_version": (
+            __import__("pathlib").Path(os.path.join(state, "win-%s-built-version" % cpu)).read_text().strip() or None
+            if os.path.isfile(os.path.join(state, "win-%s-built-version" % cpu)) else None
+        ),
         "last_success": kv("win-%s-last-success" % cpu),
         "last_failure": kv("win-%s-last-failure" % cpu),
     } for cpu in ("x64", "arm64")

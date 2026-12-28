@@ -394,6 +394,10 @@ function Pear-EnableDedicatedIdentity {
       throw "refusing pre-existing directory not owned by SYSTEM/Administrators: $path (owner=$ownerSid)"
     }
   }
+  & $assertAdminOwner $PEAR_DATA
+  $dataAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $dataAcl.SetSecurityDescriptorSddlForm($dataSddl)
+  Set-Acl -LiteralPath $PEAR_DATA -AclObject $dataAcl
   $profSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
   $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $profAcl.SetSecurityDescriptorSddlForm($profSddl)

@@ -32,7 +32,7 @@ pear_fail() {
   fi
   {
     echo "failed_at=$(date -Is)"
-    echo "reason=$*"
+    echo "reason=$(printf '%s' "$*" | tr '\r\n' '  ')"
     echo "version=${PEAR_NEW_VERSION:-unknown}"
     echo "streak=$pear_streak"
     echo "log=$PEAR_LOG"

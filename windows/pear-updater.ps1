@@ -281,7 +281,7 @@ function Pear-ValidatePayload($p, [string]$cpu) {
     $rel = $prop.Name
     if ($rel.Length -gt 200) { throw "file path too long: $rel" }
     foreach ($seg in $rel.Split('/')) {
-      if ($seg -notmatch $PEAR_SEG_RE -or $seg -eq '.' -or $seg -eq '..' -or $seg.EndsWith('.') -or $seg.EndsWith(' ')) {
+      if ($seg -notmatch $PEAR_SEG_RE -or $seg -eq '.' -or $seg -eq '..' -or $seg.EndsWith('.') -or $seg.EndsWith(' ') -or $seg -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') {
         throw "file path has an unexpected shape: $rel"
       }
     }
@@ -926,7 +926,7 @@ try {
     $offeredBuilt = [datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
     if ($state.ContainsKey('last_built_at') -and $state['last_built_at']) {
       $prevBuilt = [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)
-      if ($offeredBuilt -lt $prevBuilt -and -not $Force -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
+      if ($offeredBuilt -lt $prevBuilt -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
         throw "manifest built_at ($($p.built_at)) is older than previously accepted ($($state['last_built_at']))"
       }
     }

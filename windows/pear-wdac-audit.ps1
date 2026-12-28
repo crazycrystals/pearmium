@@ -77,8 +77,15 @@ if ($Apply) {
   $dirSec.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
   if (-not (Test-Path -LiteralPath $wdacBase)) {
     [System.IO.Directory]::CreateDirectory($wdacBase, $dirSec) | Out-Null
-  } elseif (((Get-Item -LiteralPath $wdacBase -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "Refusing reparse point: $wdacBase"
+  } else {
+    if (((Get-Item -LiteralPath $wdacBase -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "Refusing reparse point: $wdacBase"
+    }
+    $wdacOwnerSid = (Get-Acl -LiteralPath $wdacBase).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($wdacOwnerSid -ne 'S-1-5-18' -and $wdacOwnerSid -ne 'S-1-5-32-544') {
+      throw "Refusing pre-existing WDAC directory not owned by SYSTEM/Administrators: $wdacBase (owner=$wdacOwnerSid)"
+    }
+    Set-Acl -LiteralPath $wdacBase -AclObject $dirSec
   }
   $workDir = Join-Path $wdacBase ([guid]::NewGuid().ToString('N'))
   [System.IO.Directory]::CreateDirectory($workDir, $dirSec) | Out-Null
@@ -103,6 +110,8 @@ if ($Apply) {
     # Safe, non-blocking Audit Mode flags with no-reboot updates.
     Set-RuleOption -FilePath $xmlPath -Option 3  # Enabled:Audit Mode
     Set-RuleOption -FilePath $xmlPath -Option 0  # Enabled:UMCI
+    # NOTE: Option 6 permits unsigned policies for reversible Audit Mode testing only.
+    # Before promoting to Enforce (removing Option 3), remove Option 6 and sign the .cip.
     Set-RuleOption -FilePath $xmlPath -Option 6  # Enabled:Unsigned System Integrity Policy
     Set-RuleOption -FilePath $xmlPath -Option 16 # Enabled:Update Policy No Reboot
 

@@ -91,25 +91,12 @@ def pe_has_signature(p):
     )
     if res.returncode == 0:
         return True
-    # When the pinned Microsoft Root CA 2010 PEM is absent on Fedora, accept
-    # valid Microsoft PEs only when the signed message digest matches and the
-    # sole error is "unable to get local issuer certificate" for that root.
-    if os.path.isfile(ms_ca):
-        raise SystemExit("FATAL: existing Authenticode signature failed pinned CA verification on %s:\n%s" % (p, res.stdout))
-    out = res.stdout
-    m_cur = re.search(r"Current message digest\s*:\s*([0-9A-Fa-f]+)", out)
-    m_calc = re.search(r"Calculated message digest\s*:\s*([0-9A-Fa-f]+)", out)
-    ms_chain_only = (
-        m_cur and m_calc and m_cur.group(1).upper() == m_calc.group(1).upper()
-        and ("Subject: CN=Microsoft Corporation," in out
-             or ",O=Microsoft Corporation," in out)
-        and "Issuer : CN=Microsoft Root Certificate Authority 2010," in out
-        and "unable to get local issuer certificate" in out
-        and "message digest mismatch" not in out.lower()
-    )
-    if ms_chain_only:
-        return True
-    raise SystemExit("FATAL: existing Authenticode signature invalid on %s:\n%s" % (p, out))
+    if not os.path.isfile(ms_ca):
+        raise SystemExit(
+            "FATAL: missing pinned Microsoft Root CA PEM at %s; refusing unverified Authenticode fallback on %s"
+            % (ms_ca, p)
+        )
+    raise SystemExit("FATAL: existing Authenticode signature failed pinned CA verification on %s:\n%s" % (p, res.stdout))
 
 
 def load_signer():

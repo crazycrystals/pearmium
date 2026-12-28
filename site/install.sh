@@ -157,6 +157,16 @@ PEAR_VERSION=$(pear_json_get "$PEAR_MANIFEST" version __REQ__) \
   || die "manifest is missing version"
 [ -z "$PEAR_ENV_VER" ] || [ "$PEAR_ENV_VER" = "$PEAR_VERSION" ] \
   || die "manifest envelope version disagrees with signed payload"
+PEAR_EXPIRES_AT=$(pear_json_get "$PEAR_MANIFEST" expires_at __REQ__) \
+  || die "manifest is missing required expires_at field"
+if ! /usr/bin/python3 -c '
+import datetime, sys
+exp = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+now = datetime.datetime.now(datetime.timezone.utc)
+sys.exit(0 if exp >= now else 1)
+' "$PEAR_EXPIRES_AT" 2>/dev/null; then
+  die "manifest expired at '$PEAR_EXPIRES_AT' - refusing stale manifest"
+fi
 PEAR_UPDATER_SH_SHA=$(pear_json_get "$PEAR_MANIFEST" updater_sh_sha256 "")
 PEAR_UPDATER_PLIST_SHA=$(pear_json_get "$PEAR_MANIFEST" updater_plist_sha256 "")
 pear_valid "$PEAR_UPDATER_SH_SHA" '^[0-9a-f]{64}$' \
@@ -216,7 +226,7 @@ if /usr/bin/pgrep -x "$PEAR_EXEC" >/dev/null 2>&1; then
 fi
 
 PEAR_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-install.XXXXXX")
-trap 'rm -rf "$PEAR_TMP"' EXIT INT TERM
+trap 'rm -rf "${PEAR_TMP:-}" "${PEAR_SIG_DIR:-}"' EXIT INT TERM
 
 say "[2/6] downloading $PEAR_ZIP"
 PEAR_CURL_UI="-sS"
@@ -319,7 +329,7 @@ if ! mv "$PEAR_STAGE_APP" "$PEAR_INSTALLED_APP"; then
 fi
 
 /usr/bin/xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null || true
-if ! /usr/bin/codesign --verify --deep --strict "$PEAR_INSTALLED_APP" >/dev/null 2>&1; then
+if ! /usr/bin/codesign --verify --deep --strict -R "=$PEAR_WANT_REQ" "$PEAR_INSTALLED_APP" >/dev/null 2>&1; then
   warn "post-move signature verification failed - rolling back"
   rm -rf "$PEAR_INSTALLED_APP"
   [ -d "$PEAR_INSTALLED_APP.pear-old" ] && mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"

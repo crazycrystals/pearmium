@@ -313,9 +313,11 @@ func kernelPath(_ path: String) -> String {
 func sanitizedAppPath(_ raw: String) -> String? {
   guard raw.hasPrefix("/"), raw.hasSuffix(".app"), !raw.contains("/../"), !raw.contains("\n") else { return nil }
   let realRaw = kernelPath(raw)
-  guard realRaw.hasPrefix("/"), realRaw.hasSuffix(".app"), !realRaw.contains("/../"), !realRaw.contains("\n") else { return nil }
+  guard !realRaw.isEmpty, raw == realRaw,
+        realRaw.hasPrefix("/"), realRaw.hasSuffix(".app"),
+        !realRaw.contains("/../"), !realRaw.contains("\n") else { return nil }
   var st = stat()
-  guard lstat(raw, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+  guard lstat(realRaw, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
   // Pin the designated requirement directly in the signed binary rather than
   // trusting the user-writable csreq file on disk, and verify deeply.
   let pinnedReq = "=identifier \"org.chromium.Chromium\" and certificate leaf = H\"26f714531624b1b35f859bfc19188c2ece6608c8\""
@@ -601,9 +603,15 @@ func installAfterExit(appPath raw: String, pid: pid_t, version: String?, relaunc
   //    failed or rolled back. The user asked for a relaunch, so they get one.
   if runningInstances(appPath).isEmpty {
     let safeArgs = relaunchArgs.filter { arg in
-      arg == "--restore-last-session" || arg == "--restart" ||
-        arg == "--guest" || arg == "--incognito" ||
-        arg.hasPrefix("--profile-directory=")
+      if arg == "--restore-last-session" || arg == "--restart" ||
+         arg == "--guest" || arg == "--incognito" {
+        return true
+      }
+      if arg.hasPrefix("--profile-directory=") {
+        let val = String(arg.dropFirst("--profile-directory=".count))
+        return !val.isEmpty && !val.contains("/") && !val.contains("\\") && !val.contains("..")
+      }
+      return false
     }
     relaunch(appPath, arguments: safeArgs.isEmpty ? ["--restore-last-session"] : safeArgs)
   }

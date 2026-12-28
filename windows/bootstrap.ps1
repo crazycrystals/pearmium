@@ -68,6 +68,10 @@ try {
   if (((Get-Item -LiteralPath $data -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw "refusing to use reparse point/junction: $data"
   }
+  $dataOwnerSid = (Get-Acl -LiteralPath $data).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($dataOwnerSid -ne 'S-1-5-18' -and $dataOwnerSid -ne 'S-1-5-32-544') {
+    throw "refusing pre-existing data directory not owned by SYSTEM/Administrators: $data (owner=$dataOwnerSid)"
+  }
   $acl = New-Object System.Security.AccessControl.DirectorySecurity
   $acl.SetSecurityDescriptorSddlForm($sddl)
   Set-Acl -LiteralPath $data -AclObject $acl

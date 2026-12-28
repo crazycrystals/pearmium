@@ -9,7 +9,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
  #include <vector>
  
  #include "base/at_exit.h"
-@@ -328,6 +329,224 @@
+@@ -328,6 +329,187 @@
                        kWerDisableSnapshotHang);
        }
      }
@@ -75,45 +75,8 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
 +                                      static_cast<DWORD>(pid));
 +            if (!hp) {
-+              // Protected Process Light (PPL) csrss.exe can deny OpenProcess;
-+              // fall back to NtQuerySystemInformation(SystemProcessInformation).
-+              if (::GetLastError() == ERROR_ACCESS_DENIED && nt_query) {
-+                std::vector<BYTE> pbuf(256 * 1024);
-+                ULONG pneed = 0;
-+                LONG pst = nt_query(5 /*SystemProcessInformation*/, pbuf.data(),
-+                                    static_cast<ULONG>(pbuf.size()), &pneed);
-+                if (pst == static_cast<LONG>(0xC0000004L) &&
-+                    pneed > pbuf.size() && pneed < (32u << 20)) {
-+                  pbuf.resize(pneed + 65536);
-+                  pst = nt_query(5, pbuf.data(),
-+                                 static_cast<ULONG>(pbuf.size()), &pneed);
-+                }
-+                if (pst >= 0) {
-+                  size_t off = 0;
-+                  while (off + 88 <= pbuf.size()) {
-+                    const ULONG next_off =
-+                        *reinterpret_cast<const ULONG*>(pbuf.data() + off);
-+                    const ULONG_PTR entry_pid =
-+                        *reinterpret_cast<const ULONG_PTR*>(pbuf.data() + off + 80);
-+                    const USHORT name_len =
-+                        *reinterpret_cast<const USHORT*>(pbuf.data() + off + 56);
-+                    const PWSTR name_ptr =
-+                        *reinterpret_cast<const PWSTR*>(pbuf.data() + off + 64);
-+                    const uintptr_t buf_start =
-+                        reinterpret_cast<uintptr_t>(pbuf.data());
-+                    const uintptr_t buf_end = buf_start + pbuf.size();
-+                    const uintptr_t n_addr =
-+                        reinterpret_cast<uintptr_t>(name_ptr);
-+                    if (entry_pid == pid && name_ptr && name_len == 18 &&
-+                        n_addr >= buf_start && n_addr + 18 <= buf_end &&
-+                        ::_wcsnicmp(name_ptr, L"csrss.exe", 9) == 0) {
-+                      return true;
-+                    }
-+                    if (next_off == 0 || off + next_off <= off) break;
-+                    off += next_off;
-+                  }
-+                }
-+              }
++              // Do not trust bare ImageName ("csrss.exe") via SystemProcessInformation
++              // without verifying full NT image path and SYSTEM/PPL identity.
 +              return false;
 +            }
 +            wchar_t img[MAX_PATH * 2] = {};
@@ -245,13 +208,12 @@ diff --git a/net/http/http_request_headers.cc b/net/http/http_request_headers.cc
  #include "url/gurl.h"
  
  namespace net {
-@@ -143,6 +144,14 @@
+@@ -143,6 +144,13 @@
      headers_.erase(it);
  }
  
 +void HttpRequestHeaders::ScrubAndRemoveHeader(std::string_view key) {
-+  auto it = FindHeader(key);
-+  if (it != headers_.end()) {
++  for (auto it = FindHeader(key); it != headers_.end(); it = FindHeader(key)) {
 +    OPENSSL_cleanse(it->value.data(), it->value.size());
 +    headers_.erase(it);
 +  }

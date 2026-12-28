@@ -78,11 +78,21 @@ if ! ls -d "$PEAR_SYSROOT"/VC/Redist/MSVC/14.* >/dev/null 2>&1 \
    || [ ! -f "$PEAR_SYSROOT/DIA SDK/include/dia2.h" ]; then
   mkdir -p "$pear_vsix"
   python3 - "$pear_vsix" "$pear_msvc" "$PEAR_SYSROOT" "$PEAR_WIN_MANIFEST" <<'PY'
-import hashlib, json, os, re, sys, urllib.request, zipfile
+import hashlib, json, os, re, shutil, ssl, sys, urllib.request, zipfile
 out, msvc, root, mv = sys.argv[1:]
-ch = json.load(urllib.request.urlopen(f"https://aka.ms/vs/{mv}/stable/channel"))
+ctx = ssl.create_default_context()
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+root_real = os.path.realpath(root)
+
+def fetch_bytes(u):
+    if not u.startswith("https://"):
+        raise RuntimeError(f"Refusing non-HTTPS URL: {u}")
+    with urllib.request.urlopen(u, timeout=60, context=ctx) as resp:
+        return resp.read()
+
+ch = json.loads(fetch_bytes(f"https://aka.ms/vs/{mv}/stable/channel"))
 url = [i for i in ch["channelItems"] if i.get("type") == "Manifest"][0]["payloads"][0]["url"]
-m = json.load(urllib.request.urlopen(url))
+m = json.loads(fetch_bytes(url))
 want = [f"Microsoft.VC.{msvc}.CRT.Redist.{a}.base" for a in ("ARM64", "X64", "X86")]
 want += [f"Microsoft.VC.{msvc}.ATL.{a}.base" for a in ("Headers", "ARM64", "X64", "X86")]
 want += ["Microsoft.VisualCpp.DIA.SDK"]
@@ -91,16 +101,25 @@ for pid in want:
     pkg = [p for p in m["packages"] if p["id"] == pid]
     assert len(pkg) == 1, f"{pid}: {len(pkg)} packages"
     q = pkg[0]["payloads"][0]
-    f = os.path.join(out, q["fileName"])
+    fname = os.path.basename(q["fileName"])
+    if fname in ("", ".", "..") or "/" in q["fileName"] or "\\" in q["fileName"]:
+        raise RuntimeError(f"Unsafe payload fileName: {q['fileName']}")
+    f = os.path.join(out, fname)
     if not os.path.exists(f):
-        urllib.request.urlretrieve(q["url"], f)
-    h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+        with urllib.request.urlopen(q["url"], timeout=120, context=ctx) as resp, open(f + ".tmp", "wb") as dst_f:
+            shutil.copyfileobj(resp, dst_f)
+        os.replace(f + ".tmp", f)
+    with open(f, "rb") as fh:
+        h = hashlib.sha256(fh.read()).hexdigest()
     assert h.lower() == q["sha256"].lower(), f"sha256 mismatch: {f}"
     n_files = 0
     with zipfile.ZipFile(f) as z:
-        for n in z.namelist():
+        for zi in z.infolist():
+            n = zi.filename
             if n.endswith("/"):
                 continue
+            if (zi.external_attr >> 16) & 0o170000 == 0o120000:
+                raise RuntimeError(f"Refusing symlink in VSIX: {n}")
             if n.startswith("Contents/VC/Redist/"):
                 rel = n[len("Contents/"):]
             elif tools.match(n):
@@ -109,9 +128,13 @@ for pid in want:
                 rel = "DIA SDK/" + n[len("Contents/DIA%20SDK/"):]
             else:
                 continue
-            dst = os.path.join(root, rel)
+            if os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+                raise RuntimeError(f"Refusing unsafe VSIX path: {n}")
+            dst = os.path.realpath(os.path.join(root_real, rel))
+            if os.path.commonpath([root_real, dst]) != root_real or dst == root_real:
+                raise RuntimeError(f"VSIX path escapes sysroot: {n} -> {dst}")
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            data = z.read(n)
+            data = z.read(zi)
             # Leave identical files untouched: a fresh mtime on an ATL or CRT
             # header would make ninja recompile everything that includes it.
             if not (os.path.isfile(dst) and open(dst, "rb").read() == data):

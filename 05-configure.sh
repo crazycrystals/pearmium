@@ -87,13 +87,17 @@ use_remoteexec           = false
 use_siso                 = false
 PEAREOF
 
+if [ -n "$PEAR_GOOGLE_API_KEY" ] && [[ ! "$PEAR_GOOGLE_API_KEY" =~ ^AIza[A-Za-z0-9_-]{35}$ ]]; then
+  echo "FATAL: PEAR_GOOGLE_API_KEY failed format validation" >&2
+  exit 1
+fi
 sed -i -e "s/@CPU@/$PEAR_MAC_CPU/g" -e "s/@GOOGLE_API_KEY@/$PEAR_GOOGLE_API_KEY/g" -e "s/@ACTION_POOL@/$PEAR_ACTION_POOL/g" "$PEAR_OUT/args.gn"
 if [ -n "${PEAR_MAC_DEPLOYMENT_TARGET:-}" ]; then
   sed -i "s|@DEPLOY_TARGET@|mac_deployment_target = \"$PEAR_MAC_DEPLOYMENT_TARGET\"\nmac_min_system_version = \"$PEAR_MAC_DEPLOYMENT_TARGET\"|" "$PEAR_OUT/args.gn"
 else
   sed -i '/^@DEPLOY_TARGET@$/d' "$PEAR_OUT/args.gn"
 fi
-cat "$PEAR_OUT/args.gn"
+sed 's/\(google_api_key[^=]*=\).*/\1 "<redacted>"/' "$PEAR_OUT/args.gn"
 
 echo "=== [3/4] gn gen ==="
 buildtools/linux64/gn gen "$PEAR_OUT" --script-executable=python3
