@@ -370,7 +370,14 @@ function Pear-EnableDedicatedIdentity {
   Set-ItemProperty -LiteralPath $specialKey -Name $PEAR_TIER2_USER -Value 0 -Type DWord
 
   # Pre-create and lock Profiles (zero BU/AU/WD access) and Dropbox root atomically.
-  $dataSddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  # Assigning O:SY (SYSTEM) from an elevated Administrator token fails with
+  # ERROR_INVALID_OWNER (1307) unless SeRestorePrivilege is enabled. Use O:BA
+  # when not running as SYSTEM; both S-1-5-18 and S-1-5-32-544 are accepted
+  # everywhere and the SYSTEM updater normalizes ownership later.
+  $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
+  $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
+  $dataSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
   if (-not (Test-Path -LiteralPath $PEAR_DATA)) {
     $dataSec = New-Object System.Security.AccessControl.DirectorySecurity
     $dataSec.SetSecurityDescriptorSddlForm($dataSddl)
@@ -386,7 +393,7 @@ function Pear-EnableDedicatedIdentity {
       throw "refusing pre-existing directory not owned by SYSTEM/Administrators: $path (owner=$ownerSid)"
     }
   }
-  $profSddl = "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
+  $profSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$sidStr)"
   $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $profAcl.SetSecurityDescriptorSddlForm($profSddl)
   if (-not (Test-Path -LiteralPath $PEAR_PROFILES)) {
@@ -399,7 +406,7 @@ function Pear-EnableDedicatedIdentity {
     Set-Acl -LiteralPath $PEAR_PROFILES -AclObject $profAcl
   }
 
-  $boxSddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)'
+  $boxSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)"
   $boxAcl = New-Object System.Security.AccessControl.DirectorySecurity
   $boxAcl.SetSecurityDescriptorSddlForm($boxSddl)
   if (-not (Test-Path -LiteralPath $PEAR_DROPBOX)) {

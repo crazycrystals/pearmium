@@ -62,7 +62,15 @@ try {
   # updater reuses this zip instead of fetching it again.
   $data = Join-Path $env:ProgramData 'Pearmium'
   $stage = Join-Path $data 'stage'
-  $sddl = 'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+  # Assigning O:SY (SYSTEM) from an elevated Administrator token fails with
+  # ERROR_INVALID_OWNER (1307) unless SeRestorePrivilege is enabled. Use O:BA
+  # when not running as SYSTEM; both S-1-5-18 and S-1-5-32-544 are accepted
+  # everywhere and the SYSTEM updater normalizes ownership later.
+  $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
+  $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
+  $ownerArg = if ($isSystem) { '*S-1-5-18' } else { '*S-1-5-32-544' }
+  $sddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
   if (-not (Test-Path -LiteralPath $data)) {
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $sec.SetSecurityDescriptorSddlForm($sddl)
@@ -98,9 +106,9 @@ try {
         if ($null -ne $v) { $t2Sid = [string]$v }
       } catch { }
       $profSddl = if ($t2Sid -match '^S-1-5-21-[0-9-]+$') {
-        "O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)"
+        "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;$t2Sid)"
       } else {
-        'O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+        "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
       }
       $profAcl = New-Object System.Security.AccessControl.DirectorySecurity
       $profAcl.SetSecurityDescriptorSddlForm($profSddl)
@@ -109,18 +117,18 @@ try {
     }
     if ($child.Name -eq 'Dropbox') {
       $boxAcl = New-Object System.Security.AccessControl.DirectorySecurity
-      $boxAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)')
+      $boxAcl.SetSecurityDescriptorSddlForm("${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)")
       Set-Acl -LiteralPath $child.FullName -AclObject $boxAcl
       continue
     }
     if ($child.Name -eq 'BrokerState') {
       $bsAcl = New-Object System.Security.AccessControl.DirectorySecurity
-      $bsAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+      $bsAcl.SetSecurityDescriptorSddlForm("${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
       Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
       continue
     }
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-    & $icacls $child.FullName /setowner '*S-1-5-18' /T /C /Q /L | Out-Null
+    & $icacls $child.FullName /setowner $ownerArg /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
     & $icacls $child.FullName /reset /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
