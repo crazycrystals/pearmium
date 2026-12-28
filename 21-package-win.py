@@ -80,13 +80,12 @@ def pe_has_signature(p):
     _, size = struct.unpack_from("<II", head, dirs + 4 * 8)
     if size == 0:
         return False
-    # Verify the existing signature is cryptographically valid (not just present).
+    # Verify the existing signature cryptographically against system CAs first
+    # (e.g. Google Widevine via DigiCert), then against the pinned Microsoft Root
+    # CA 2010 PEM (absent from Fedora's TLS bundle) for Microsoft PEs.
     ms_ca = os.path.join(PEAR_SIGNING, "microsoft-root-ca-2010.pem")
-    verify_cmd = ["osslsigncode", "verify", "-in", p]
-    if os.path.isfile(ms_ca):
-        verify_cmd = ["osslsigncode", "verify", "-CAfile", ms_ca, "-in", p]
     res = subprocess.run(
-        verify_cmd,
+        ["osslsigncode", "verify", "-in", p],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if res.returncode == 0:
@@ -96,7 +95,13 @@ def pe_has_signature(p):
             "FATAL: missing pinned Microsoft Root CA PEM at %s; refusing unverified Authenticode fallback on %s"
             % (ms_ca, p)
         )
-    raise SystemExit("FATAL: existing Authenticode signature failed pinned CA verification on %s:\n%s" % (p, res.stdout))
+    res_ms = subprocess.run(
+        ["osslsigncode", "verify", "-CAfile", ms_ca, "-in", p],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if res_ms.returncode == 0:
+        return True
+    raise SystemExit("FATAL: existing Authenticode signature failed verification on %s:\n%s\n%s" % (p, res.stdout, res_ms.stdout))
 
 
 def load_signer():
