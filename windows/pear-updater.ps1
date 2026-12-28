@@ -477,6 +477,24 @@ function Pear-ReplaceFile([string]$src, [string]$dst) {
   try { Remove-Item -LiteralPath $aside -Force } catch { }
 }
 
+function Pear-ClearStageDir {
+  if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { return }
+  Pear-AssertNoReparsePoint $PEAR_STAGE
+  foreach ($old in @(Get-ChildItem -LiteralPath $PEAR_STAGE -Force -ErrorAction SilentlyContinue)) {
+    if (($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point inside stage dir: $($old.FullName)"
+    }
+    if ($old.PSIsContainer) {
+      foreach ($sub in @(Get-ChildItem -LiteralPath $old.FullName -Force -Recurse -ErrorAction SilentlyContinue)) {
+        if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+          throw "refusing reparse point inside stage dir: $($sub.FullName)"
+        }
+      }
+    }
+    Remove-Item -LiteralPath $old.FullName -Recurse -Force
+  }
+}
+
 function Pear-SyncScheduledTasks {
   $srcLaunch = Join-Path (Join-Path $PEAR_APP 'updater') 'pear-launch.exe'
   $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
@@ -506,11 +524,11 @@ function Pear-SyncScheduledTasks {
       if (-not $act -or $act.Execute -ne $launch -or $act.Arguments -ne $pair[1]) {
         $newAct = New-ScheduledTaskAction -Execute $launch -Argument $pair[1]
         Set-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -Action $newAct | Out-Null
-        if ($pair[0] -eq 'Pearmium Updater') {
-          $sched = New-Object -ComObject Schedule.Service
-          $sched.Connect()
-          $sched.GetFolder('\Pearmium').GetTask('Pearmium Updater').SetSecurityDescriptor('D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)', 0)
-        }
+        $sched = New-Object -ComObject Schedule.Service
+        $sched.Connect()
+        $folder = $sched.GetFolder('\Pearmium')
+        try { $folder.SetSecurityDescriptor('D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)', 0) } catch { }
+        $folder.GetTask($pair[0]).SetSecurityDescriptor('D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;AU)', 0)
         Pear-Log "migrated scheduled task '$($pair[0])' to quiet launcher"
       }
     } catch {
@@ -871,7 +889,7 @@ try {
   $forced = ($state.ContainsKey('forced') -and [bool]$state['forced'])
   if ($vHave -and $vWant -eq $vHave -and -not $Force -and -not $forced) {
     if ($staged) { Pear-Log "staged $staged no longer needed; $installed is installed" }
-    Get-ChildItem -LiteralPath $PEAR_STAGE -Force | Remove-Item -Recurse -Force
+    Pear-ClearStageDir
     $state['staged'] = $null; $state['forced'] = $false; $state['state'] = 'current'; $state['failure'] = $null
     Pear-WriteState $state
     Pear-Log "already current: $installed"
@@ -890,7 +908,7 @@ try {
   if ((Test-Path -LiteralPath $zip) -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $p.sha256) {
     Pear-Log "reusing staged $($p.filename)"
   } else {
-    foreach ($old in Get-ChildItem -LiteralPath $PEAR_STAGE -Force) { Remove-Item -LiteralPath $old.FullName -Recurse -Force }
+    Pear-ClearStageDir
     Pear-Log "downloading $($p.filename) ($([int]($p.size_bytes / 1MB)) MB)"
     try {
       Invoke-WebRequest -Uri "$base/win/$cpu/$($p.filename)" -UseBasicParsing -TimeoutSec 1800 -OutFile ($zip + '.part')
@@ -963,7 +981,7 @@ try {
   if ($null -ne $state) {
     # A failure invalidates whatever was staged: nothing unverified may sit
     # there looking "ready".
-    try { Get-ChildItem -LiteralPath $PEAR_STAGE -Force | Remove-Item -Recurse -Force } catch { }
+    try { Pear-ClearStageDir } catch { }
     $state['staged'] = $null
     $state['forced'] = $false
     $state['state'] = 'failed'

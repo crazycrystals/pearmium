@@ -440,6 +440,11 @@ function Pear-EnableDedicatedIdentity {
 function Pear-DisableDedicatedIdentity {
   if (-not (Test-Path -LiteralPath $PEAR_REG)) { New-Item -Path $PEAR_REG -Force | Out-Null }
   Set-ItemProperty -LiteralPath $PEAR_REG -Name 'DedicatedIdentityEnabled' -Value 0 -Type DWord
+  $appidKey = "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID"
+  if (Test-Path -LiteralPath $appidKey) {
+    Remove-ItemProperty -LiteralPath $appidKey -Name 'LaunchPermission' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath $appidKey -Name 'AccessPermission' -ErrorAction SilentlyContinue
+  }
 }
 
 function Pear-RemoveElevationServiceAndCom {
@@ -933,8 +938,8 @@ if ($Uninstall) {
   }
   foreach ($l in $PEAR_LNK) { Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue }
   Remove-Item -LiteralPath $PEAR_MANAGER_LNK -Force -ErrorAction SilentlyContinue
-  foreach ($k in $PEAR_UNINST, $PEAR_REG) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
-  foreach ($d in $PEAR_INSTALL) {
+  foreach ($k in $PEAR_UNINST, $PEAR_REG, 'HKLM:\SOFTWARE\Classes\pearmium-update') { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue }
+  foreach ($d in $PEAR_INSTALL, (Join-Path $env:SystemRoot 'Temp\Pearmium')) {
     if (-not (Test-Path -LiteralPath $d)) { continue }
     $item = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
     if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -1121,8 +1126,10 @@ try {
   # something to depend on.
   $svc = New-Object -ComObject Schedule.Service
   $svc.Connect()
-  $svc.GetFolder('\Pearmium').GetTask('Pearmium Updater').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
-  $svc.GetFolder('\Pearmium').GetTask('Pearmium Notifier').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
+  $folder = $svc.GetFolder('\Pearmium')
+  try { $folder.SetSecurityDescriptor($PEAR_TASK_SDDL, 0) } catch { }
+  $folder.GetTask('Pearmium Updater').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
+  $folder.GetTask('Pearmium Notifier').SetSecurityDescriptor($PEAR_TASK_SDDL, 0)
 
   Write-Host 'Downloading and verifying Pearmium (about 200 MB)...'
   & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $upd -Force -Trigger install | Out-Host
