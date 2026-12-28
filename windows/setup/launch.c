@@ -121,26 +121,6 @@ static int is_admin_or_system_sid(PSID owner) {
                    IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
 }
 
-static int assert_no_reparse_point(const wchar_t* path) {
-  DWORD attrs = GetFileAttributesW(path);
-  if (attrs == INVALID_FILE_ATTRIBUTES)
-    return 0;
-  return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-}
-
-static int is_admin_owned_path(const wchar_t* path) {
-  PSID owner = NULL;
-  PSECURITY_DESCRIPTOR sd = NULL;
-  if (GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                            &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS ||
-      !sd) {
-    return 0;
-  }
-  int ok = is_admin_or_system_sid(owner);
-  LocalFree(sd);
-  return ok;
-}
-
 static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
   HANDLE h = CreateFileW(
       path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
