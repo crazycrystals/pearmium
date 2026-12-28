@@ -152,38 +152,46 @@ function Pear-AssertNoReparsePoint([string]$path) {
   }
 }
 
+function Pear-AssertAdminOwned([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $ownerSid = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+    throw "refusing pre-existing path not owned by SYSTEM/Administrators: $path (owner=$ownerSid)"
+  }
+}
+
+function Pear-EnsureLockedDir([string]$path, [string]$sddl) {
+  if (-not (Test-Path -LiteralPath $path)) {
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm($sddl)
+    [void][System.IO.Directory]::CreateDirectory($path, $sec)
+  }
+  Pear-AssertNoReparsePoint $path
+  Pear-AssertAdminOwned $path
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetSecurityDescriptorSddlForm($sddl)
+  Set-Acl -LiteralPath $path -AclObject $acl
+}
+
 function Pear-SecureDataDir {
-  # ProgramData lets ordinary users CREATE folders by default. Use the signed
-  # native pear-launch.exe helper (whitelisted in Defender CFA) when available
-  # so C:\ProgramData\Pearmium can stay CFA-protected without whitelisting
-  # powershell.exe. Keep staging and lock files under %SystemRoot%\Temp\Pearmium.
-  if (-not (Test-Path -LiteralPath $PEAR_SYS_WORK)) { New-Item -ItemType Directory -Path $PEAR_SYS_WORK -Force | Out-Null }
-  if (-not (Test-Path -LiteralPath $PEAR_STAGE)) { New-Item -ItemType Directory -Path $PEAR_STAGE -Force | Out-Null }
-  Pear-AssertNoReparsePoint $PEAR_SYS_WORK
-  Pear-AssertNoReparsePoint $PEAR_STAGE
+  # Both %ProgramData%\Pearmium and %SystemRoot%\Temp\Pearmium allow ordinary
+  # users to CREATE subdirectories by default. Lock down %SystemRoot%\Temp\Pearmium
+  # and stage atomically with SY+BA-only protected DACLs (zero BU access) and
+  # verify admin ownership + no reparse points before touching anything inside.
+  $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
+  $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
+  $ownerArg = if ($isSystem) { '*S-1-5-18' } else { '*S-1-5-32-544' }
+  $sysWorkSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+  Pear-EnsureLockedDir $PEAR_SYS_WORK $sysWorkSddl
+  Pear-EnsureLockedDir $PEAR_STAGE $sysWorkSddl
   if (Pear-HasDataHelper) {
     $rc = Pear-InvokeLaunch 'data-secure' $null
     if ($rc -ne 0) { throw "pear-launch data-secure failed (exit $rc)" }
     return
   }
-  # Assigning O:SY (SYSTEM) from an elevated Administrator token fails with
-  # ERROR_INVALID_OWNER (1307) unless SeRestorePrivilege is enabled. Use O:BA
-  # when not running as SYSTEM; both S-1-5-18 and S-1-5-32-544 are accepted
-  # everywhere and the SYSTEM updater normalizes ownership later.
-  $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
-  $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
-  $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
-  $ownerArg = if ($isSystem) { '*S-1-5-18' } else { '*S-1-5-32-544' }
   $sddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
-  if (-not (Test-Path -LiteralPath $PEAR_DATA)) {
-    $sec = New-Object System.Security.AccessControl.DirectorySecurity
-    $sec.SetSecurityDescriptorSddlForm($sddl)
-    [void][System.IO.Directory]::CreateDirectory($PEAR_DATA, $sec)
-  }
-  Pear-AssertNoReparsePoint $PEAR_DATA
-  $acl = New-Object System.Security.AccessControl.DirectorySecurity
-  $acl.SetSecurityDescriptorSddlForm($sddl)
-  Set-Acl -LiteralPath $PEAR_DATA -AclObject $acl
+  Pear-EnsureLockedDir $PEAR_DATA $sddl
   foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_DATA -Force -Recurse -ErrorAction SilentlyContinue)) {
     if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing reparse point inside data dir: $($sub.FullName)"
@@ -290,9 +298,18 @@ function Pear-ValidatePayload($p, [string]$cpu) {
 function Pear-VerifyTree([string]$root, [hashtable]$files) {
   # The EXACT set: nothing missing, nothing extra, every hash equal. An extra
   # file is as fatal as a wrong one; a DLL nobody listed is a DLL nobody signed.
+  Pear-AssertNoReparsePoint $root
+  foreach ($d in Get-ChildItem -LiteralPath $root -Recurse -Directory -Force) {
+    if (($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point directory in tree: $($d.FullName)"
+    }
+  }
   $seen = @{}
   $prefix = $root.TrimEnd('\').Length + 1
   foreach ($f in Get-ChildItem -LiteralPath $root -Recurse -File -Force) {
+    if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing reparse point file in tree: $($f.FullName)"
+    }
     $rel = $f.FullName.Substring($prefix).Replace('\', '/')
     if (-not $files.ContainsKey($rel)) { throw "unexpected file in tree: $rel" }
     $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -749,6 +766,8 @@ function Pear-EnsureDefenderCfa([string]$version) {
 # (avoids unprivileged Global\ mutex squatting DoS).
 Pear-SecureDataDir
 $lockPath = Join-Path $PEAR_SYS_WORK 'updater.lock'
+Pear-AssertNoReparsePoint $lockPath
+Pear-AssertAdminOwned $lockPath
 $lockFile = $null
 try {
   $lockFile = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -888,7 +907,10 @@ try {
   }
 
   $x = Join-Path $PEAR_STAGE ('x-' + $want)
-  if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Recurse -Force }
+  if (Test-Path -LiteralPath $x) {
+    Pear-AssertNoReparsePoint $x
+    Remove-Item -LiteralPath $x -Recurse -Force
+  }
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $xFull = [System.IO.Path]::GetFullPath($x).TrimEnd('\') + '\'
   $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)

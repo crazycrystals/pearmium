@@ -80,6 +80,25 @@ static int is_caller_admin_or_system(void) {
   return ok;
 }
 
+static int is_caller_system(void) {
+  HANDLE tok = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+    return 0;
+  DWORD needed = 0;
+  GetTokenInformation(tok, TokenUser, NULL, 0, &needed);
+  int ok = 0;
+  if (needed > 0 && needed <= 1024) {
+    BYTE buf[1024];
+    if (GetTokenInformation(tok, TokenUser, buf, needed, &needed)) {
+      PSID user_sid = ((TOKEN_USER*)buf)->User.Sid;
+      if (IsWellKnownSid(user_sid, WinLocalSystemSid))
+        ok = 1;
+    }
+  }
+  CloseHandle(tok);
+  return ok;
+}
+
 static int get_pear_data_dir(wchar_t* out, DWORD out_cap) {
   wchar_t pd[MAX_PATH];
   if (FAILED(SHGetFolderPathW(NULL, CSIDL_COMMON_APPDATA, NULL,
@@ -87,6 +106,14 @@ static int get_pear_data_dir(wchar_t* out, DWORD out_cap) {
     return 0;
   }
   return swprintf_s(out, out_cap, L"%ls\\Pearmium", pd) > 0;
+}
+
+static int get_pear_sys_work_dir(wchar_t* out, DWORD out_cap) {
+  wchar_t win_dir[MAX_PATH];
+  UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+  if (n == 0 || n > MAX_PATH - 32)
+    return 0;
+  return swprintf_s(out, out_cap, L"%ls\\Temp\\Pearmium", win_dir) > 0;
 }
 
 static int assert_no_reparse_point(const wchar_t* path) {
@@ -181,30 +208,60 @@ static int read_stdin_all(BYTE** out_buf, DWORD* out_len) {
   return 1;
 }
 
-static int cmd_data_secure(void) {
-  if (!is_caller_admin_or_system())
-    return 5;
-  wchar_t data_dir[MAX_PATH];
-  if (!get_pear_data_dir(data_dir, MAX_PATH))
-    return 1;
-  const wchar_t* data_sddl =
-      L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
-  DWORD attrs = GetFileAttributesW(data_dir);
+static int ensure_locked_dir(const wchar_t* path, const wchar_t* sddl) {
+  DWORD attrs = GetFileAttributesW(path);
   if (attrs == INVALID_FILE_ATTRIBUTES) {
     SECURITY_ATTRIBUTES sa = {sizeof(sa)};
     PSECURITY_DESCRIPTOR sd = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            data_sddl, SDDL_REVISION_1, &sd, NULL)) {
+            sddl, SDDL_REVISION_1, &sd, NULL)) {
       return 1;
     }
     sa.lpSecurityDescriptor = sd;
-    BOOL created = CreateDirectoryW(data_dir, &sa);
+    BOOL created = CreateDirectoryW(path, &sa);
     LocalFree(sd);
     if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
       return 1;
   }
-  if (!apply_sddl_to_dir(data_dir, data_sddl))
+  if (!assert_no_reparse_point(path) || !is_admin_owned_path(path))
+    return 6;
+  return apply_sddl_to_dir(path, sddl) ? 0 : 1;
+}
+
+static int cmd_data_secure(void) {
+  if (!is_caller_admin_or_system())
+    return 5;
+  int is_sys = is_caller_system();
+  const wchar_t* owner_tag = is_sys ? L"O:SYG:SY" : L"O:BAG:BA";
+
+  // Lock down %SystemRoot%\Temp\Pearmium and stage (SY+BA only, zero BU)
+  // because C:\Windows\Temp allows unprivileged users to create dirs.
+  wchar_t sys_work_dir[MAX_PATH], stage_dir[MAX_PATH];
+  wchar_t sys_work_sddl[160];
+  if (!get_pear_sys_work_dir(sys_work_dir, MAX_PATH) ||
+      swprintf_s(stage_dir, MAX_PATH, L"%ls\\stage", sys_work_dir) <= 0 ||
+      swprintf_s(sys_work_sddl, 160,
+                 L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag) <= 0) {
     return 1;
+  }
+  int rc = ensure_locked_dir(sys_work_dir, sys_work_sddl);
+  if (rc != 0)
+    return rc;
+  rc = ensure_locked_dir(stage_dir, sys_work_sddl);
+  if (rc != 0)
+    return rc;
+
+  wchar_t data_dir[MAX_PATH];
+  wchar_t data_sddl[192];
+  if (!get_pear_data_dir(data_dir, MAX_PATH) ||
+      swprintf_s(data_sddl, 192,
+                 L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                 owner_tag) <= 0) {
+    return 1;
+  }
+  rc = ensure_locked_dir(data_dir, data_sddl);
+  if (rc != 0)
+    return rc;
 
   // Read optional Tier 2 DedicatedIdentitySid from HKLM\SOFTWARE\Pearmium.
   wchar_t t2_sid[128] = {0};
@@ -231,23 +288,26 @@ static int cmd_data_secure(void) {
     if (!assert_no_reparse_point(sub) || !is_admin_owned_path(sub))
       return 6;
     wchar_t sddl_buf[256];
-    const wchar_t* sddl = NULL;
     if (i == 0) {
       if (t2_sid[0] != L'\0') {
-        swprintf_s(sddl_buf, 256,
-                   L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;%ls)",
-                   t2_sid);
-        sddl = sddl_buf;
+        swprintf_s(
+            sddl_buf, 256,
+            L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;%ls)",
+            owner_tag, t2_sid);
       } else {
-        sddl = L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        swprintf_s(sddl_buf, 256,
+                   L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag);
       }
     } else if (i == 1) {
-      sddl =
-          L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)";
+      swprintf_s(
+          sddl_buf, 256,
+          L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)",
+          owner_tag);
     } else {
-      sddl = L"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+      swprintf_s(sddl_buf, 256,
+                 L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag);
     }
-    if (!apply_sddl_to_dir(sub, sddl))
+    if (!apply_sddl_to_dir(sub, sddl_buf))
       return 1;
   }
   return 0;
