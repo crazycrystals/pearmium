@@ -172,8 +172,11 @@ try {
     }
   } finally { $z.Dispose() }
 
-  & (Join-Path $boot 'updater\install.ps1') -Cpu $cpu -NoPause
+  $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $boot 'updater\install.ps1') -Cpu $cpu -NoPause
+  $instRc = $LASTEXITCODE
   Remove-Item -LiteralPath $boot -Recurse -Force -ErrorAction SilentlyContinue
+  if ($instRc -ne 0) { throw "installer exited with code $instRc" }
 } catch {
   Write-Host "INSTALL FAILED: $($_.Exception.Message)"
 }
