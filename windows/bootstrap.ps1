@@ -58,14 +58,8 @@ try {
   if ($p.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'manifest sha256 has an unexpected shape' }
   Write-Host "Pearmium $($p.version): signature verified"
 
-  # Download straight into the updater's stage, locked down first, so the
-  # updater reuses this zip instead of fetching it again.
   $data = Join-Path $env:ProgramData 'Pearmium'
   $stage = Join-Path $data 'stage'
-  # Assigning O:SY (SYSTEM) from an elevated Administrator token fails with
-  # ERROR_INVALID_OWNER (1307) unless SeRestorePrivilege is enabled. Use O:BA
-  # when not running as SYSTEM; both S-1-5-18 and S-1-5-32-544 are accepted
-  # everywhere and the SYSTEM updater normalizes ownership later.
   $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
   $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
   $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
@@ -91,8 +85,6 @@ try {
     if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing reparse point inside data dir: $($child.FullName)"
     }
-    # CRITICAL (Tier 2): never /reset Profiles\ or Dropbox\, which carry strict
-    # protected DACLs denying BU access to isolated browser profiles.
     if ($child.Name -in @('Profiles', 'Dropbox', 'BrokerState')) {
       $ownerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
       if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
