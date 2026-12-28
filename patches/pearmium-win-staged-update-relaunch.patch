@@ -15,7 +15,7 @@ OURS. Reads C:\ProgramData\Pearmium\state.json (SYSTEM-owned, BU read-only):
 diff --git a/chrome/browser/upgrade_detector/get_installed_version_win.cc b/chrome/browser/upgrade_detector/get_installed_version_win.cc
 --- a/chrome/browser/upgrade_detector/get_installed_version_win.cc
 +++ b/chrome/browser/upgrade_detector/get_installed_version_win.cc
-@@ -4,20 +4,60 @@
+@@ -4,20 +4,65 @@
  
  #include "chrome/browser/upgrade_detector/get_installed_version.h"
  
@@ -45,6 +45,11 @@ diff --git a/chrome/browser/upgrade_detector/get_installed_version_win.cc b/chro
 +  }
 +  const base::FilePath state_path =
 +      program_data.Append(L"Pearmium").Append(L"state.json");
++  const DWORD state_attrs = ::GetFileAttributesW(state_path.value().c_str());
++  if (state_attrs == INVALID_FILE_ATTRIBUTES ||
++      (state_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
++    return std::nullopt;
++  }
 +  std::string raw;
 +  if (!base::ReadFileToStringWithMaxSize(state_path, &raw, 16384)) {
 +    return std::nullopt;
@@ -104,7 +109,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  #include "base/win/registry.h"
  #include "base/win/scoped_bstr.h"
  #include "base/win/scoped_variant.h"
-@@ -403,6 +407,104 @@
+@@ -403,6 +407,109 @@
    return false;
  }
  
@@ -115,6 +120,11 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
 +  }
 +  const base::FilePath state_path =
 +      program_data.Append(L"Pearmium").Append(L"state.json");
++  const DWORD state_attrs = ::GetFileAttributesW(state_path.value().c_str());
++  if (state_attrs == INVALID_FILE_ATTRIBUTES ||
++      (state_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
++    return std::nullopt;
++  }
 +  std::string raw;
 +  if (!base::ReadFileToStringWithMaxSize(state_path, &raw, 16384)) {
 +    return false;

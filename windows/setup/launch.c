@@ -116,6 +116,11 @@ static int get_pear_sys_work_dir(wchar_t* out, DWORD out_cap) {
   return swprintf_s(out, out_cap, L"%ls\\Temp\\Pearmium", win_dir) > 0;
 }
 
+static int is_admin_or_system_sid(PSID owner) {
+  return owner && (IsWellKnownSid(owner, WinLocalSystemSid) ||
+                   IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+}
+
 static int assert_no_reparse_point(const wchar_t* path) {
   DWORD attrs = GetFileAttributesW(path);
   if (attrs == INVALID_FILE_ATTRIBUTES)
@@ -131,18 +136,44 @@ static int is_admin_owned_path(const wchar_t* path) {
       !sd) {
     return 0;
   }
-  int ok = owner && (IsWellKnownSid(owner, WinLocalSystemSid) ||
-                     IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+  int ok = is_admin_or_system_sid(owner);
   LocalFree(sd);
   return ok;
 }
 
 static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
-  if (!assert_no_reparse_point(path))
+  HANDLE h = CreateFileW(
+      path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      NULL);
+  if (h == INVALID_HANDLE_VALUE)
     return 0;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(h, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    CloseHandle(h);
+    return 0;
+  }
+  PSID cur_owner = NULL;
+  PSECURITY_DESCRIPTOR cur_sd = NULL;
+  if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                      &cur_owner, NULL, NULL, NULL, &cur_sd) != ERROR_SUCCESS ||
+      !cur_sd) {
+    CloseHandle(h);
+    return 0;
+  }
+  int owned_ok = is_admin_or_system_sid(cur_owner);
+  LocalFree(cur_sd);
+  if (!owned_ok) {
+    CloseHandle(h);
+    return 0;
+  }
   PSECURITY_DESCRIPTOR sd = NULL;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
           sddl, SDDL_REVISION_1, &sd, NULL)) {
+    CloseHandle(h);
     return 0;
   }
   BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
@@ -153,15 +184,16 @@ static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
   if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) &&
       dacl_present &&
       GetSecurityDescriptorOwner(sd, &owner, &owner_defaulted) && owner) {
-    SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION |
-                                DACL_SECURITY_INFORMATION |
-                                PROTECTED_DACL_SECURITY_INFORMATION;
-    if (SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, info, owner, NULL,
-                              dacl, NULL) == ERROR_SUCCESS) {
+    SECURITY_INFORMATION sec_info = OWNER_SECURITY_INFORMATION |
+                                    DACL_SECURITY_INFORMATION |
+                                    PROTECTED_DACL_SECURITY_INFORMATION;
+    if (SetSecurityInfo(h, SE_FILE_OBJECT, sec_info, owner, NULL, dacl, NULL) ==
+        ERROR_SUCCESS) {
       ok = 1;
     }
   }
   LocalFree(sd);
+  CloseHandle(h);
   return ok;
 }
 
@@ -283,9 +315,9 @@ static int ensure_locked_dir(const wchar_t* path, const wchar_t* sddl) {
     if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
       return 1;
   }
-  if (!assert_no_reparse_point(path) || !is_admin_owned_path(path))
+  if (!apply_sddl_to_dir(path, sddl))
     return 6;
-  return apply_sddl_to_dir(path, sddl) ? 0 : 1;
+  return 0;
 }
 
 static int cmd_data_secure(void) {
@@ -354,8 +386,6 @@ static int cmd_data_secure(void) {
       return 1;
     if (GetFileAttributesW(sub) == INVALID_FILE_ATTRIBUTES)
       continue;
-    if (!assert_no_reparse_point(sub) || !is_admin_owned_path(sub))
-      return 6;
     wchar_t sddl_buf[256];
     if (i == 0) {
       if (t2_sid[0] != L'\0') {
@@ -377,7 +407,7 @@ static int cmd_data_secure(void) {
                  L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag);
     }
     if (!apply_sddl_to_dir(sub, sddl_buf))
-      return 1;
+      return 6;
   }
 
   // Also lock down known updater state/log files directly by handle so

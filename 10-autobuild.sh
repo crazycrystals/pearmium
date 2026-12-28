@@ -258,7 +258,7 @@ if [ -s "$PEAR_WANT_TAR" ]; then
   echo "tarball already cached locally: $PEAR_WANT_TAR"
 else
   echo "=== checking upstream tarball is published ==="
-  PEAR_TAR_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -r 0-0 "$PEAR_WANT_URL" || echo "000")
+  PEAR_TAR_CODE=$(curl -s --proto '=https' --proto-redir '=https' --tlsv1.2 -o /dev/null -w '%{http_code}' --max-time 60 -r 0-0 "$PEAR_WANT_URL" || echo "000")
   echo "  HTTP $PEAR_TAR_CODE for chromium-$PEAR_NEW_VERSION.tar.xz"
   case "$PEAR_TAR_CODE" in
     200|206)

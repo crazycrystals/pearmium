@@ -22,6 +22,8 @@ Usage:
 import argparse
 import hashlib
 import os
+import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -122,30 +124,36 @@ def pear_fetch_gcs(dep_path, bucket, objects, dry_run):
         pear_log("    gcs %s -> %s" % (url, output_file))
         if dry_run:
             continue
-        os.makedirs(abs_path, exist_ok=True)
-        try:
-            urllib.request.urlretrieve(url, dest)
-        except Exception as exc:  # noqa: BLE001
-            pear_log("    GCS DOWNLOAD FAILED: %s" % exc)
-            ok = False
-            continue
         want = obj.get("sha256sum")
         if not want:
             pear_log("    REFUSED: missing sha256sum for %s" % output_file)
-            if os.path.exists(dest):
-                os.remove(dest)
+            ok = False
+            continue
+        os.makedirs(abs_path, exist_ok=True)
+        tmp_dest = dest + ".part"
+        try:
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            with urllib.request.urlopen(url, context=ctx, timeout=120) as resp, \
+                 open(tmp_dest, "wb") as out_fh:
+                shutil.copyfileobj(resp, out_fh, length=1 << 20)
+        except Exception as exc:  # noqa: BLE001
+            pear_log("    GCS DOWNLOAD FAILED: %s" % exc)
+            if os.path.exists(tmp_dest):
+                os.remove(tmp_dest)
             ok = False
             continue
         h = hashlib.sha256()
-        with open(dest, "rb") as fh:
+        with open(tmp_dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         if h.hexdigest() != want:
             pear_log("    SHA256 MISMATCH (got %s want %s)"
                      % (h.hexdigest(), want))
-            os.remove(dest)
+            os.remove(tmp_dest)
             ok = False
             continue
+        os.replace(tmp_dest, dest)
         # gclient extracts archives in place; enforce path-traversal protection.
         root_real = os.path.realpath(abs_path)
         try:

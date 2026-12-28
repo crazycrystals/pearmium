@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,434 @@
+@@ -887,6 +914,437 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -480,8 +480,11 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  }
 +  base::FileEnumerator json_enum(app_icons_dir, /*recursive=*/false,
 +                                 base::FileEnumerator::FILES, L"*.json");
-+  for (base::FilePath desc_path = json_enum.Next(); !desc_path.empty();
-+       desc_path = json_enum.Next()) {
++  constexpr int kMaxPwaDescriptorsPerLaunch = 32;
++  int desc_count = 0;
++  for (base::FilePath desc_path = json_enum.Next();
++       !desc_path.empty() && desc_count < kMaxPwaDescriptorsPerLaunch;
++       desc_path = json_enum.Next(), ++desc_count) {
 +    HANDLE raw_desc = ::CreateFileW(
 +        desc_path.value().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
 +        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);

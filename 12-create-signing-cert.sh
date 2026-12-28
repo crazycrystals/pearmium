@@ -21,9 +21,9 @@ PEAR_DAYS=3650
 mkdir -p "$PEAR_DIR"
 chmod 700 "$PEAR_DIR"
 
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$PEAR_CN"; then
+if security find-identity -v -p codesigning 2>/dev/null | grep -Fq -- "$PEAR_CN"; then
   say "identity '$PEAR_CN' already exists - nothing to do"
-  security find-identity -v -p codesigning | grep "$PEAR_CN"
+  security find-identity -v -p codesigning | grep -F -- "$PEAR_CN"
   exit 0
 fi
 
@@ -61,11 +61,11 @@ chmod 600 "$PEAR_KEY"
 say "[3/5] bundling into PKCS#12 for keychain import"
 PEAR_P12_PASS=$(/usr/bin/openssl rand -hex 24)
 export PEAR_P12_PASS
-/usr/bin/openssl pkcs12 -export -legacy \
+/usr/bin/openssl pkcs12 -export \
   -inkey "$PEAR_KEY" -in "$PEAR_CRT" \
   -name "$PEAR_CN" -passout env:PEAR_P12_PASS \
   -out "$PEAR_P12" 2>/dev/null \
-  || /usr/bin/openssl pkcs12 -export \
+  || /usr/bin/openssl pkcs12 -export -legacy \
        -inkey "$PEAR_KEY" -in "$PEAR_CRT" \
        -name "$PEAR_CN" -passout env:PEAR_P12_PASS \
        -out "$PEAR_P12"

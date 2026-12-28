@@ -413,8 +413,11 @@ if [ "$PEAR_PROGRAM" = "$PEAR_HELPER_EXE" ]; then
     -c "Add :AssociatedBundleIdentifiers:0 string $PEAR_HELPER_ID" "$PEAR_PLIST" >/dev/null 2>&1 || true
 fi
 /usr/bin/plutil -lint "$PEAR_PLIST" >/dev/null || die "generated LaunchAgent plist invalid"
-/bin/launchctl unload "$PEAR_PLIST" >/dev/null 2>&1 || true
-/bin/launchctl load "$PEAR_PLIST" || warn "launchctl load failed (expected in headless SSH/sandbox)"
+/bin/launchctl bootout "gui/$(/usr/bin/id -u)" "$PEAR_PLIST" >/dev/null 2>&1 \
+  || /bin/launchctl unload "$PEAR_PLIST" >/dev/null 2>&1 || true
+/bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$PEAR_PLIST" >/dev/null 2>&1 \
+  || /bin/launchctl load "$PEAR_PLIST" \
+  || warn "launchctl bootstrap failed (expected in headless SSH/sandbox)"
 
 echo
 say "PEARMIUM $PEAR_VERSION INSTALLED"

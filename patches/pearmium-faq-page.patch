@@ -62,9 +62,6 @@ new file mode 100644
 +  PFDataSource& operator=(const PFDataSource&) = delete;
 +  std::string GetSource() { return "pearmium-faq"; }
 +  std::string GetMimeType(const GURL& url) { return "text/html"; }
-+  bool IsWebUIEnabled(content::BrowserContext* browser_context) {
-+    return !Profile::FromBrowserContext(browser_context)->IsOffTheRecord();
-+  }
 +  std::string GetContentSecurityPolicy(network::mojom::CSPDirectiveName directive) {
 +    if (directive == network::mojom::CSPDirectiveName::DefaultSrc)
 +      return "default-src 'none';";
@@ -264,6 +261,9 @@ new file mode 100644
 +class PearmiumFAQUIConfig : public content::DefaultWebUIConfig<PearmiumFAQ> {
 +  public:
 +    PearmiumFAQUIConfig() : DefaultWebUIConfig("chrome", "pearmium-faq") {}
++    bool IsWebUIEnabled(content::BrowserContext* browser_context) override {
++      return !Profile::FromBrowserContext(browser_context)->IsOffTheRecord();
++    }
 +};
 +
 +class PearmiumFAQ : public content::WebUIController {

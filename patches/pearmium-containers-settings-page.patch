@@ -42,7 +42,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/webui/pearmium_containers_ui.h
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,248 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -201,42 +201,24 @@ new file mode 100644
 +class PearmiumContainersDataSource : public content::URLDataSource {
 + public:
 +  std::string GetSource() override { return "pearmium-containers"; }
-+  std::string GetMimeType(const GURL&) override { return "text/html"; }
-+  bool IsWebUIEnabled(content::BrowserContext* ctx) {
-+    return !Profile::FromBrowserContext(ctx)->IsOffTheRecord();
++  std::string GetMimeType(const GURL& url) override {
++    return url.path() == "/containers.js" ? "application/javascript" : "text/html";
 +  }
 +  std::string GetContentSecurityPolicy(
 +      network::mojom::CSPDirectiveName directive) override {
 +    if (directive == network::mojom::CSPDirectiveName::DefaultSrc)
 +      return "default-src 'none';";
 +    if (directive == network::mojom::CSPDirectiveName::ScriptSrc)
-+      return "script-src 'unsafe-inline' chrome://resources;";
++      return "script-src 'self' chrome://resources;";
 +    if (directive == network::mojom::CSPDirectiveName::StyleSrc)
 +      return "style-src-elem 'unsafe-inline' chrome://resources;";
 +    return std::string();
 +  }
-+  void StartDataRequest(const GURL&,
++  void StartDataRequest(const GURL& url,
 +                        const content::WebContents::Getter&,
 +                        GotDataCallback callback) override {
-+    static constexpr char kHtml[] = R"HTML(<!doctype html>
-+<meta charset="utf-8"><meta name="color-scheme" content="light dark">
-+<title>Pearmium Containers</title>
-+<style>
-+  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
-+  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
-+  .row input[type=text] { flex: 1; padding: .4rem; }
-+  button { padding: .4rem .8rem; cursor: pointer; }
-+</style>
-+<h1>Containers</h1>
-+<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
-+<div class="row">
-+  <input id="newName" type="text" placeholder="New container name">
-+  <input id="newColor" type="color" value="#3f39e8">
-+  <button id="addBtn">Add</button>
-+</div>
-+<div id="list"></div>
-+<script type="module">
-+import {sendWithPromise} from 'chrome://resources/js/cr.js';
++    if (url.path() == "/containers.js") {
++      static constexpr char kJs[] = R"JS(import {sendWithPromise} from 'chrome://resources/js/cr.js';
 +const listEl = document.getElementById('list');
 +async function refresh() {
 +  const items = await sendWithPromise('listContainers');
@@ -258,8 +240,29 @@ new file mode 100644
 +  await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
 +  n.value = ''; refresh();
 +};
-+refresh();
-+</script>)HTML";
++refresh();)JS";
++      std::move(callback).Run(
++          base::MakeRefCounted<base::RefCountedString>(std::string(kJs)));
++      return;
++    }
++    static constexpr char kHtml[] = R"HTML(<!doctype html>
++<meta charset="utf-8"><meta name="color-scheme" content="light dark">
++<title>Pearmium Containers</title>
++<style>
++  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
++  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
++  .row input[type=text] { flex: 1; padding: .4rem; }
++  button { padding: .4rem .8rem; cursor: pointer; }
++</style>
++<h1>Containers</h1>
++<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
++<div class="row">
++  <input id="newName" type="text" placeholder="New container name">
++  <input id="newColor" type="color" value="#3f39e8">
++  <button id="addBtn">Add</button>
++</div>
++<div id="list"></div>
++<script type="module" src="containers.js"></script>)HTML";
 +    std::move(callback).Run(
 +        base::MakeRefCounted<base::RefCountedString>(std::string(kHtml)));
 +  }
@@ -282,6 +285,9 @@ new file mode 100644
 +      : content::DefaultWebUIConfig<PearmiumContainersUI>(
 +            "chrome",
 +            "pearmium-containers") {}
++  bool IsWebUIEnabled(content::BrowserContext* browser_context) override {
++    return !Profile::FromBrowserContext(browser_context)->IsOffTheRecord();
++  }
 +};
 +
 +#endif  // CHROME_BROWSER_UI_WEBUI_PEARMIUM_CONTAINERS_UI_H_

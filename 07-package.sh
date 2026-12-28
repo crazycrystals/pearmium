@@ -195,12 +195,14 @@ PEAR_MIN_MACOS=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.ar
 PEAR_UPDATER_SH_SHA=$(sha256sum "$PEAR_ROOT/pear-updater.sh" | awk '{print $1}')
 PEAR_UPDATER_PLIST_SHA=$(sha256sum "$PEAR_ROOT/com.pear.chromium.updater.plist" | awk '{print $1}')
 python3 - "$PEAR_DIST/manifest.json.tmp" "$PEAR_VERSION" "$(basename "$PEAR_TAR")" "$(basename "$PEAR_ZIP")" "$PEAR_APP_NAME" "$PEAR_SHA" "$PEAR_SIZE" "$PEAR_ZIP_SHA" "$PEAR_ZIP_SIZE" "$PEAR_UPDATER_SH_SHA" "$PEAR_UPDATER_PLIST_SHA" "$PEAR_MAC_CPU" "${PEAR_MIN_MACOS:-13.0}" "$(date -Is)" "$PEAR_WV_OK" "$PEAR_ENT_N" "$PEAR_SIGNED" "$PEAR_CERT_SHA1" "$PEAR_PATCH_SRC" "$PEAR_PATCH_COMMIT" <<'PYEOF'
-import json, sys
+import datetime, json, sys
 (
     out_path, version, filename, zip_filename, app_name, sha256, size_bytes,
     zip_sha256, zip_size_bytes, upd_sh_sha, upd_plist_sha, arch, min_macos,
     built_at, widevine, entitlements, signed, cert_sha1, patch_src, patch_commit
 ) = sys.argv[1:]
+built_dt = datetime.datetime.fromisoformat(built_at)
+expires_at = (built_dt + datetime.timedelta(days=14)).isoformat()
 doc = {
     "version": version,
     "filename": filename,
@@ -215,6 +217,7 @@ doc = {
     "arch": arch,
     "min_macos": min_macos,
     "built_at": built_at,
+    "expires_at": expires_at,
     "widevine": widevine == "true",
     "entitlements": int(entitlements),
     "signed": signed == "true",
@@ -239,8 +242,8 @@ if [ -f "$PEAR_P12" ] && [ -f "$PEAR_PASS_FILE" ]; then
   chmod 700 "$PEAR_SIG_TMP"
   PEAR_P12_PASS=$(cat "$PEAR_PASS_FILE")
   export PEAR_P12_PASS
-  openssl pkcs12 -legacy -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null \
-    || openssl pkcs12 -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null
+  openssl pkcs12 -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null \
+    || openssl pkcs12 -legacy -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null
   unset PEAR_P12_PASS
   openssl dgst -sha256 -sign "$PEAR_SIG_TMP/key.pem" -binary "$PEAR_DIST/manifest.json" > "$PEAR_SIG_TMP/sig.bin"
   python3 - "$PEAR_DIST/manifest.json" "$PEAR_SIG_TMP/sig.bin" "$PEAR_VERSION" "$PEAR_DIST/manifest.sig.json.tmp" <<'PYEOF'

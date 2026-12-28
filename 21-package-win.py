@@ -81,15 +81,21 @@ def pe_has_signature(p):
     if size == 0:
         return False
     # Verify the existing signature is cryptographically valid (not just present).
+    ms_ca = os.path.join(PEAR_SIGNING, "microsoft-root-ca-2010.pem")
+    verify_cmd = ["osslsigncode", "verify", "-in", p]
+    if os.path.isfile(ms_ca):
+        verify_cmd = ["osslsigncode", "verify", "-CAfile", ms_ca, "-in", p]
     res = subprocess.run(
-        ["osslsigncode", "verify", "-in", p],
+        verify_cmd,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if res.returncode == 0:
         return True
-    # Fedora's TLS CA bundle lacks Microsoft Root Certificate Authority 2010, so
-    # accept valid Microsoft PEs only when the signed message digest matches and
-    # the sole error is "unable to get local issuer certificate" for that root.
+    # When the pinned Microsoft Root CA 2010 PEM is absent on Fedora, accept
+    # valid Microsoft PEs only when the signed message digest matches and the
+    # sole error is "unable to get local issuer certificate" for that root.
+    if os.path.isfile(ms_ca):
+        raise SystemExit("FATAL: existing Authenticode signature failed pinned CA verification on %s:\n%s" % (p, res.stdout))
     out = res.stdout
     m_cur = re.search(r"Current message digest\s*:\s*([0-9A-Fa-f]+)", out)
     m_calc = re.search(r"Calculated message digest\s*:\s*([0-9A-Fa-f]+)", out)

@@ -337,7 +337,8 @@ done
 # --- 4. About page attribution ---
 _pear_about=chrome/browser/resources/settings/about_page/about_page.html.ts
 if [ -f "$_pear_about" ] && ! grep -q "is based on Trivalent's patches" "$_pear_about"; then
-  sed -i 's|^\( *\)<div class="secondary">Trivalent</div>$|\1<div class="secondary">'"$PEAR_BRAND"' is based on Trivalent'"'"'s patches. It is not Trivalent, and is not made or supported by the Trivalent project. See <a href="chrome://pearmium-faq">chrome://pearmium-faq</a>.</div>\n\1<div class="secondary">Trivalent</div>|' "$_pear_about"
+  _pear_brand_esc=$(printf '%s' "$PEAR_BRAND" | sed 's/[&|\\]/\\&/g')
+  sed -i 's|^\( *\)<div class="secondary">Trivalent</div>$|\1<div class="secondary">'"$_pear_brand_esc"' is based on Trivalent'"'"'s patches. It is not Trivalent, and is not made or supported by the Trivalent project. See <a href="chrome://pearmium-faq">chrome://pearmium-faq</a>.</div>\n\1<div class="secondary">Trivalent</div>|' "$_pear_about"
   if [ "$(grep -c "is based on Trivalent's patches" "$_pear_about")" = 1 ]; then
     echo "  about page: '$PEAR_BRAND is based on Trivalent's patches' heading added"
   else

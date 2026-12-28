@@ -561,7 +561,7 @@ index f228a8d..6062fa6 100644
    if (!sanitized_env) {
      return kErrorCouldNotObtainUserEnvironment;
    }
-@@ -894,4 +1296,94 @@ std::string Elevator::PopFromStringFront(std::string& str) {
+@@ -894,4 +1296,96 @@ std::string Elevator::PopFromStringFront(std::string& str) {
    return value;
  }
  
@@ -590,7 +590,9 @@ index f228a8d..6062fa6 100644
 +  // plus READ_CONTROL, while explicitly omitting WRITE_DAC, WRITE_OWNER, and
 +  // DELETE (from STANDARD_RIGHTS_REQUIRED) so a compromised PearmiumBrowser
 +  // cannot alter or take ownership of the interactive session's WinSta0 DACL.
-+  constexpr DWORD kWinStaRights = WINSTA_ALL_ACCESS | READ_CONTROL;
++  constexpr DWORD kWinStaRights =
++      (WINSTA_ALL_ACCESS & ~(WINSTA_EXITWINDOWS | WINSTA_CREATEDESKTOP)) |
++      READ_CONTROL;
 +  std::optional<base::win::SecurityDescriptor> winsta_sd =
 +      base::win::SecurityDescriptor::FromHandle(
 +          winsta, base::win::SecurityObjectType::kWindowStation,

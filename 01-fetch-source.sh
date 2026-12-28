@@ -29,7 +29,7 @@ PEAR_DONE=".pear-fetch-complete"
 mkdir -p "$PEAR_LOGS" "$PEAR_CHROMIUM" "$PEAR_ROOT/tarball"
 
 export PATH="$PEAR_DEPOT:$PATH"
-export DEPOT_TOOLS_UPDATE=1
+export DEPOT_TOOLS_UPDATE="${DEPOT_TOOLS_UPDATE:-0}"
 export DEPOT_TOOLS_METRICS=0
 export PYTHONUNBUFFERED=1
 
@@ -427,7 +427,7 @@ if [ "$PEAR_SOURCE_MODE" = "auto" ]; then
   else
     # -r 0-0 asks for one byte: proves reachability AND existence without
     # pulling 4 GB, and exercises the same range path the updater relies on.
-    pear_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -r 0-0 "$PEAR_URL" || echo "000")
+    pear_code=$(curl -s --proto '=https' --proto-redir '=https' --tlsv1.2 -o /dev/null -w '%{http_code}' --max-time 60 -r 0-0 "$PEAR_URL" || echo "000")
     echo "  upstream tarball probe: HTTP $pear_code"
     case "$pear_code" in
       200|206) PEAR_SOURCE_MODE=tarball ;;

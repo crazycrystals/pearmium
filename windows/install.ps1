@@ -23,6 +23,7 @@ param(
   [switch]$AllowSystemProxy,
   [switch]$EnableDedicatedIdentity,
   [switch]$DisableDedicatedIdentity,
+  [switch]$RemoveDedicatedAccount,
   [switch]$ShowPolicy,
   [switch]$NoPause
 )
@@ -801,6 +802,7 @@ if (-not $isElevated) {
   if ($DisableProcessIsolation) { $a += '-DisableProcessIsolation' }
   if ($EnableDedicatedIdentity) { $a += '-EnableDedicatedIdentity' }
   if ($DisableDedicatedIdentity) { $a += '-DisableDedicatedIdentity' }
+  if ($RemoveDedicatedAccount) { $a += '-RemoveDedicatedAccount' }
   if ($LockProxy) { $a += '-LockProxy' }
   if ($AllowSystemProxy) { $a += '-AllowSystemProxy' }
   if ($ShowPolicy) { $a += '-ShowPolicy' }
@@ -913,6 +915,21 @@ if ($Uninstall) {
   Pear-RemoveElevationServiceAndCom
   Pear-UnregisterBrowser
   Pear-RemoveManagedPolicies
+  $t2User = Get-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue
+  if ($t2User) {
+    try { Disable-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
+    if ($RemoveDedicatedAccount) {
+      try {
+        Pear-EnsureLsaHelperType
+        [PearmiumLsaHelper]::StoreSecret($PEAR_TIER2_LSA_SECRET, '')
+      } catch { }
+      try { Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
+      try { Remove-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
+      Write-Host "Removed dedicated account $PEAR_TIER2_USER."
+    } else {
+      Write-Host "Disabled dedicated account $PEAR_TIER2_USER (pass -RemoveDedicatedAccount to delete it and its LSA secret)."
+    }
+  }
   if (Get-Command -Name 'Get-MpPreference' -ErrorAction SilentlyContinue) {
     try {
       $mp = Get-MpPreference -ErrorAction Stop

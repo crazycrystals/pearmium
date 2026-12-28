@@ -257,8 +257,12 @@ func statusLine() -> String {
 // MARK: - Running pear-updater.sh
 
 func runUpdater(_ extra: [String: String]) -> Int32 {
-  guard FileManager.default.fileExists(atPath: updaterScript) else {
-    warn("missing \(updaterScript) - re-run 09-setup-autoupdate.sh")
+  var st = stat()
+  guard lstat(updaterScript, &st) == 0,
+        (st.st_mode & S_IFMT) == S_IFREG,
+        st.st_uid == getuid() || st.st_uid == 0,
+        (st.st_mode & 0o022) == 0 else {
+    warn("refusing unsafe pear-updater.sh (symlink, wrong owner, or group/world-writable)")
     return 1
   }
   let p = Process()
@@ -308,6 +312,8 @@ func kernelPath(_ path: String) -> String {
 // designated requirement before quitting or relaunching it.
 func sanitizedAppPath(_ raw: String) -> String? {
   guard raw.hasPrefix("/"), raw.hasSuffix(".app"), !raw.contains("/../"), !raw.contains("\n") else { return nil }
+  let realRaw = kernelPath(raw)
+  guard realRaw.hasPrefix("/"), realRaw.hasSuffix(".app"), !realRaw.contains("/../"), !realRaw.contains("\n") else { return nil }
   var st = stat()
   guard lstat(raw, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
   // Pin the designated requirement directly in the signed binary rather than

@@ -280,16 +280,18 @@ server {
     }
 
     # Artifacts matched by extension so brand changes don't break serving.
-    location ~ "\.tar\.zst\$" {
+    location ~ "^/[A-Za-z0-9._/-]+\.tar\.zst\$" {
         default_type application/zstd;
         add_header Cache-Control "public, max-age=86400" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;
     }
-    location ~ "\.app\.zip\$" {
+    location ~ "^/[A-Za-z0-9._/-]+\.app\.zip\$" {
         default_type application/zip;
         add_header Cache-Control "public, max-age=86400" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;

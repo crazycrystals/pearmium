@@ -64,6 +64,10 @@ TimeoutStartSec=infinity
 Nice=5
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=$PEAR_ROOT $PEAR_SERVICE_HOME
 
 ${PEAR_MEM_LINES}
 

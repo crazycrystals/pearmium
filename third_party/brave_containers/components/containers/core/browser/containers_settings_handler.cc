@@ -21,8 +21,34 @@ namespace {
 
 // Returns true if the container name is valid.
 bool IsContainerNameValid(std::string_view name) {
+  if (name.empty() || name.size() > 64) {
+    return false;
+  }
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == 0x7f) {
+      return false;
+    }
+  }
+  // Reject UTF-8 bidi override/isolate controls (U+202A..U+202E, U+2066..U+2069).
+  for (size_t i = 0; i + 2 < name.size(); ++i) {
+    if (static_cast<unsigned char>(name[i]) == 0xE2 &&
+        static_cast<unsigned char>(name[i + 1]) == 0x80) {
+      const unsigned char b2 = static_cast<unsigned char>(name[i + 2]);
+      if (b2 >= 0xAA && b2 <= 0xAE) {
+        return false;
+      }
+    }
+    if (static_cast<unsigned char>(name[i]) == 0xE2 &&
+        static_cast<unsigned char>(name[i + 1]) == 0x81) {
+      const unsigned char b2 = static_cast<unsigned char>(name[i + 2]);
+      if (b2 >= 0xA6 && b2 <= 0xA9) {
+        return false;
+      }
+    }
+  }
   // A string that is not empty and does not contain only whitespace.
-  return re2::RE2::FullMatch(name, re2::RE2("^.*\\S.*$"));
+  static const re2::RE2 kNonWhitespaceRe("^.*\\S.*$");
+  return re2::RE2::FullMatch(name, kNonWhitespaceRe);
 }
 
 bool IsIconValid(mojom::Icon icon) {

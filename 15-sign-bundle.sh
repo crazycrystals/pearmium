@@ -230,8 +230,13 @@ if [ "${PEAR_HARDENED_RUNTIME:-1}" = "1" ]; then
 else
   pear_warn "signing with hardened runtime OFF (PEAR_HARDENED_RUNTIME=0): DYLD injection / Keychain ACL bypass is NOT blocked"
 fi
+PEAR_TS_ARGS=()
+if [ -n "${PEAR_TIMESTAMP_URL:-}" ]; then
+  PEAR_TS_ARGS=(--timestamp-url "$PEAR_TIMESTAMP_URL")
+fi
 rcodesign sign \
   --p12-file "$PEAR_P12" "${PEAR_PW_ARGS[@]}" \
+  "${PEAR_TS_ARGS[@]}" \
   --code-requirements-file "$PEAR_CSREQ" \
   "${PEAR_RUNTIME_ARGS[@]}" \
   -e "$PEAR_SIGN_ENT/app-entitlements.plist" \

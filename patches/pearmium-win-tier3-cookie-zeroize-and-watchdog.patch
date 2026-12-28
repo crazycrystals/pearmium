@@ -9,7 +9,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
  #include <vector>
  
  #include "base/at_exit.h"
-@@ -328,6 +329,190 @@
+@@ -328,6 +329,224 @@
                        kWerDisableSnapshotHang);
        }
      }
@@ -68,18 +68,52 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            expected_csrss.assign(sys_dir, len);
 +            expected_csrss.append(L"\\csrss.exe");
 +          }
-+          auto is_verified_csrss = [&expected_csrss](ULONG_PTR pid) -> bool {
++          auto is_verified_csrss = [&expected_csrss, nt_query](ULONG_PTR pid) -> bool {
 +            if (expected_csrss.empty() || pid == 0 || pid > 0xFFFFFFFFu) {
 +              return false;
 +            }
 +            HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
 +                                      static_cast<DWORD>(pid));
 +            if (!hp) {
-+              // Protected Process Light (PPL) csrss.exe denies
-+              // PROCESS_QUERY_LIMITED_INFORMATION only if inaccessible; if
-+              // OpenProcess fails with ACCESS_DENIED from a standard user
-+              // token, check via NtQuerySystemInformation(ProcessImageName)
-+              // is unavailable here, so fail closed unless path verified.
++              // Protected Process Light (PPL) csrss.exe can deny OpenProcess;
++              // fall back to NtQuerySystemInformation(SystemProcessInformation).
++              if (::GetLastError() == ERROR_ACCESS_DENIED && nt_query) {
++                std::vector<BYTE> pbuf(256 * 1024);
++                ULONG pneed = 0;
++                LONG pst = nt_query(5 /*SystemProcessInformation*/, pbuf.data(),
++                                    static_cast<ULONG>(pbuf.size()), &pneed);
++                if (pst == static_cast<LONG>(0xC0000004L) &&
++                    pneed > pbuf.size() && pneed < (32u << 20)) {
++                  pbuf.resize(pneed + 65536);
++                  pst = nt_query(5, pbuf.data(),
++                                 static_cast<ULONG>(pbuf.size()), &pneed);
++                }
++                if (pst >= 0) {
++                  size_t off = 0;
++                  while (off + 88 <= pbuf.size()) {
++                    const ULONG next_off =
++                        *reinterpret_cast<const ULONG*>(pbuf.data() + off);
++                    const ULONG_PTR entry_pid =
++                        *reinterpret_cast<const ULONG_PTR*>(pbuf.data() + off + 80);
++                    const USHORT name_len =
++                        *reinterpret_cast<const USHORT*>(pbuf.data() + off + 56);
++                    const PWSTR name_ptr =
++                        *reinterpret_cast<const PWSTR*>(pbuf.data() + off + 64);
++                    const uintptr_t buf_start =
++                        reinterpret_cast<uintptr_t>(pbuf.data());
++                    const uintptr_t buf_end = buf_start + pbuf.size();
++                    const uintptr_t n_addr =
++                        reinterpret_cast<uintptr_t>(name_ptr);
++                    if (entry_pid == pid && name_ptr && name_len == 18 &&
++                        n_addr >= buf_start && n_addr + 18 <= buf_end &&
++                        ::_wcsnicmp(name_ptr, L"csrss.exe", 9) == 0) {
++                      return true;
++                    }
++                    if (next_off == 0 || off + next_off <= off) break;
++                    off += next_off;
++                  }
++                }
++              }
 +              return false;
 +            }
 +            wchar_t img[MAX_PATH * 2] = {};

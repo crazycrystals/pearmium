@@ -23,7 +23,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include <ntsecapi.h>
  #include <oleauto.h>
  #include <propsys.h>
-@@ -1859,6 +1861,360 @@
+@@ -1859,6 +1861,376 @@
    bool wer_excluded_ = false;
  };
  
@@ -87,6 +87,22 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  SECURITY_STATUS st = ::NCryptOpenKey(prov, &key, kTpmPcrKeyName, 0,
 +                                       NCRYPT_MACHINE_KEY_FLAG |
 +                                           NCRYPT_SILENT_FLAG);
++  if (SUCCEEDED(st) && key) {
++    DWORD actual_mask = 0;
++    DWORD actual_bytes = 0;
++    if (FAILED(::NCryptGetProperty(
++            key, NCRYPT_PCP_PLATFORM_BINDING_PCRMASK_PROPERTY,
++            reinterpret_cast<PBYTE>(&actual_mask), sizeof(actual_mask),
++            &actual_bytes, 0)) ||
++        actual_bytes != sizeof(actual_mask) || actual_mask != pcr_mask) {
++      LOG(ERROR) << "Pearmium Tier 3: TPM key PCR mask mismatch (have "
++                 << actual_mask << ", want " << pcr_mask << ")";
++      ::NCryptFreeObject(key);
++      key = 0;
++      ::NCryptFreeObject(prov);
++      return false;
++    }
++  }
 +  if (FAILED(st) && create_if_missing) {
 +    st = ::NCryptCreatePersistedKey(
 +        prov, &key, NCRYPT_RSA_ALGORITHM, kTpmPcrKeyName, 0,
