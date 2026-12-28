@@ -202,7 +202,7 @@ import datetime, json, sys
     built_at, widevine, entitlements, signed, cert_sha1, patch_src, patch_commit
 ) = sys.argv[1:]
 built_dt = datetime.datetime.fromisoformat(built_at)
-expires_at = (built_dt + datetime.timedelta(days=14)).isoformat()
+expires_at = (built_dt + datetime.timedelta(days=30)).isoformat()
 doc = {
     "version": version,
     "filename": filename,
