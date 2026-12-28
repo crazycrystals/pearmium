@@ -495,11 +495,37 @@ function Pear-ClearStageDir {
   }
 }
 
+function Pear-VerifyPinnedAuthenticode([string]$path) {
+  $sig = Get-AuthenticodeSignature -LiteralPath $path
+  if (-not $sig -or -not $sig.SignerCertificate) {
+    throw "refusing unsigned binary: $path"
+  }
+  if ($sig.Status -notin @('Valid', 'UnknownError')) {
+    throw "refusing binary with invalid Authenticode status ($($sig.Status)): $path"
+  }
+  $pinnedBytes = [Convert]::FromBase64String($PEAR_WIN_SIGNER_CERT)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $wantHash = [BitConverter]::ToString($sha.ComputeHash($pinnedBytes))
+    $gotHash = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData))
+  } finally {
+    $sha.Dispose()
+  }
+  if ($gotHash -ne $wantHash) {
+    throw "refusing binary signed by unexpected certificate: $path"
+  }
+}
+
 function Pear-SyncScheduledTasks {
-  $srcLaunch = Join-Path (Join-Path $PEAR_APP 'updater') 'pear-launch.exe'
+  $srcUpdDir = Join-Path $PEAR_APP 'updater'
+  $srcLaunch = Join-Path $srcUpdDir 'pear-launch.exe'
   $launch = Join-Path $PEAR_UPD 'pear-launch.exe'
   if (Test-Path -LiteralPath $srcLaunch) {
     try {
+      Pear-AssertNoReparsePoint $PEAR_APP
+      Pear-AssertNoReparsePoint $srcUpdDir
+      Pear-AssertNoReparsePoint $srcLaunch
+      Pear-VerifyPinnedAuthenticode $srcLaunch
       $needCopy = -not (Test-Path -LiteralPath $launch)
       if (-not $needCopy) {
         $needCopy = (Get-FileHash -LiteralPath $srcLaunch -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $launch -Algorithm SHA256).Hash
