@@ -160,6 +160,10 @@ PEAR_P12_PASS_FILE="${PEAR_P12_PASS_FILE:-$PEAR_ROOT/signing/pearsign.pass}"
 PEAR_CERT_SHA1=$(rcodesign analyze-certificate --p12-file "$PEAR_ROOT/signing/pearsign.p12" \
   --p12-password-file "$PEAR_P12_PASS_FILE" 2>/dev/null \
   | awk -F': *' '/SHA-1 fingerprint/{v=tolower($2)} END{print v}')
+if [[ ! "$PEAR_CERT_SHA1" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "PACKAGING FAILED: could not extract valid 40-hex SHA-1 fingerprint from signing cert (got '$PEAR_CERT_SHA1')" >&2
+  exit 1
+fi
 
 echo "=== [6/8] create archives (.tar.zst + .app.zip) ==="
 mkdir -p "$PEAR_DIST"

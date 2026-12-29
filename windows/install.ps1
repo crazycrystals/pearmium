@@ -426,6 +426,11 @@ function Pear-EnableDedicatedIdentity {
     if (((Get-Item -LiteralPath $PEAR_PROFILES -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing reparse point: $PEAR_PROFILES"
     }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_PROFILES -Force -Recurse -ErrorAction SilentlyContinue)) {
+      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing nested reparse point: $($sub.FullName)"
+      }
+    }
     & $assertAdminOwner $PEAR_PROFILES
     Set-Acl -LiteralPath $PEAR_PROFILES -AclObject $profAcl
   }
@@ -438,6 +443,11 @@ function Pear-EnableDedicatedIdentity {
   } else {
     if (((Get-Item -LiteralPath $PEAR_DROPBOX -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing reparse point: $PEAR_DROPBOX"
+    }
+    foreach ($sub in @(Get-ChildItem -LiteralPath $PEAR_DROPBOX -Force -Recurse -ErrorAction SilentlyContinue)) {
+      if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing nested reparse point: $($sub.FullName)"
+      }
     }
     & $assertAdminOwner $PEAR_DROPBOX
     Set-Acl -LiteralPath $PEAR_DROPBOX -AclObject $boxAcl

@@ -182,10 +182,16 @@ import hashlib, json, os, shutil, ssl, subprocess, sys, urllib.parse, urllib.req
 out, sdk, mv = sys.argv[1:]
 ctx = ssl.create_default_context()
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme != "https":
+            raise SystemExit(f"refusing non-HTTPS redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(HttpsOnlyRedirect(), urllib.request.HTTPSHandler(context=ctx))
 def fetch_json(u):
     if urllib.parse.urlparse(u).scheme != "https":
         raise SystemExit(f"refusing non-HTTPS URL: {u}")
-    with urllib.request.urlopen(u, timeout=120, context=ctx) as r:
+    with opener.open(u, timeout=120) as r:
         return json.load(r)
 ch = fetch_json(f"https://aka.ms/vs/{mv}/stable/channel")
 url = [i for i in ch["channelItems"] if i.get("type") == "Manifest"][0]["payloads"][0]["url"]
@@ -199,7 +205,7 @@ def get(n):
         if urllib.parse.urlparse(q["url"]).scheme != "https":
             raise SystemExit(f"refusing non-HTTPS payload URL: {q['url']}")
         tmp = f + ".tmp"
-        with urllib.request.urlopen(q["url"], timeout=300, context=ctx) as r, open(tmp, "wb") as wf:
+        with opener.open(q["url"], timeout=300) as r, open(tmp, "wb") as wf:
             shutil.copyfileobj(r, wf)
         os.replace(tmp, f)
     assert hashlib.sha256(open(f, "rb").read()).hexdigest().lower() == q["sha256"].lower(), n

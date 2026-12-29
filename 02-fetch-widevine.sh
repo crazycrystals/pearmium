@@ -34,8 +34,8 @@ if [ -n "${PEAR_DMG_SHA256:-}" ]; then
   echo "=== verified DMG sha256 ($PEAR_DMG_GOT) ==="
 fi
 if command -v codesign >/dev/null 2>&1; then
-  echo "=== verifying DMG code signature ==="
-  codesign --verify --verbose=2 "$PEAR_DMG"
+  echo "=== verifying DMG code signature (Google LLC Team ID) ==="
+  codesign --verify --verbose=2 -R "=anchor apple generic and certificate leaf[subject.OU] = EQHXZ8M8AV" "$PEAR_DMG"
 elif [ -z "${PEAR_DMG_SHA256:-}" ]; then
   if [ "${PEAR_ALLOW_UNVERIFIED_DMG:-0}" != "1" ]; then
     echo "FATAL: codesign unavailable on Linux; set PEAR_DMG_SHA256 (or PEAR_ALLOW_UNVERIFIED_DMG=1 for initial hash capture)" >&2

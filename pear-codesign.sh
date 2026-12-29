@@ -60,7 +60,7 @@ pear_codesign_bundle() {
   done < <(find "$pear_app" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 2>/dev/null)
   echo "      signed $pear_n libraries"
 
-  # 2. helper .app bundles, each with its own entitlements
+  # 2. helper .app bundles (deepest first), each with its own entitlements
   pear_say "2/5 helper .app bundles"
   while IFS= read -r -d '' pear_helper; do
     local pear_e=""
@@ -70,16 +70,19 @@ pear_codesign_bundle() {
     esac
     echo "      $(basename "$pear_helper")"
     _pear_sign_one "$pear_helper" "$pear_e" || { pear_warn "sign failed: $pear_helper"; return 1; }
-  done < <(find "$pear_app/Contents/Frameworks" -type d -name '*.app' -print0 2>/dev/null)
+  done < <(find "$pear_app/Contents/Frameworks" -type d -name '*.app' -print0 2>/dev/null \
+             | /usr/bin/python3 -c 'import sys; items = [x for x in sys.stdin.buffer.read().split(b"\0") if x]; items.sort(key=lambda p: p.count(b"/"), reverse=True); sys.stdout.buffer.write(b"".join(x + b"\0" for x in items))')
 
-  # 3. any other nested Mach-O executables (crashpad_handler, app_mode_loader...)
+  # 3. any other nested Mach-O executables outside helper .app bundles
+  #    (crashpad_handler, app_mode_loader...); never re-sign binaries inside
+  #    already-signed helper .app bundles or their entitlements/seals break.
   pear_say "3/5 other nested executables"
   while IFS= read -r -d '' pear_exe; do
     if /usr/bin/file -b "$pear_exe" 2>/dev/null | grep -q 'Mach-O.*executable'; then
       _pear_sign_one "$pear_exe" || { pear_warn "sign failed: $pear_exe"; return 1; }
     fi
-  done < <(find "$pear_app/Contents" -type f -perm -u+x \
-             ! -name '*.dylib' ! -name '*.so' -print0 2>/dev/null)
+  done < <(find "$pear_app/Contents" \( -path '*.app/Contents/*' -prune \) -o \
+             \( -type f -perm -u+x ! -name '*.dylib' ! -name '*.so' -print0 \) 2>/dev/null)
 
   # 4. the framework bundle(s)
   pear_say "4/5 frameworks"

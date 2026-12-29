@@ -2,6 +2,9 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $PEAR_WIN_SIGNER_CERT = '@PEAR_WIN_SIGNER_CERT@'
+if ($PEAR_WIN_SIGNER_CERT -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
+  throw 'invalid PEAR_WIN_SIGNER_CERT encoding'
+}
 $PEAR_BASEURL = '@PEAR_BASEURL@'
 if ($PEAR_BASEURL -notmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?$') {
   throw "invalid PEAR_BASEURL '$PEAR_BASEURL'"
@@ -16,11 +19,11 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   try {
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-      $escPath = [regex]::Replace($PSCommandPath, '(\\)*"', '$1$1\"')
-      $escPath = [regex]::Replace($escPath, '(\\)+$', '$1$1')
+      $escPath = [regex]::Replace($PSCommandPath, '(\\*)"', '$1$1\"')
+      $escPath = [regex]::Replace($escPath, '(\\*)$', '$1$1')
       Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $escPath))
     } else {
-      $cmd = "`$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; `$t=Join-Path `$env:SystemRoot ('Temp\pearmium-boot-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri '$PEAR_SELF_URL' -OutFile `$t; `$c=New-Object Security.Cryptography.X509Certificates.X509Certificate2 (,[Convert]::FromBase64String('$PEAR_WIN_SIGNER_CERT')); `$s=Get-AuthenticodeSignature -LiteralPath `$t; if (-not `$s -or -not `$s.SignerCertificate -or (`$s.Status -ne 'Valid' -and `$s.Status -ne 'UnknownError')) { throw 'bootstrap signature invalid' }; `$sha=[Security.Cryptography.SHA256]::Create(); try { if ([BitConverter]::ToString(`$sha.ComputeHash(`$s.SignerCertificate.RawData)) -ne [BitConverter]::ToString(`$sha.ComputeHash(`$c.RawData))) { throw 'bootstrap signer mismatch' } } finally { `$sha.Dispose() }; if (`$s.Status -eq 'UnknownError') { `$ch=New-Object Security.Cryptography.X509Certificates.X509Chain; `$ch.ChainPolicy.RevocationMode='NoCheck'; [void]`$ch.Build(`$s.SignerCertificate); foreach (`$st in `$ch.ChainStatus) { if (`$st.Status -ne 'NoError' -and `$st.Status -ne 'UntrustedRoot') { throw ('bootstrap cert chain: ' + `$st.Status) } } }; & `$t } finally { Remove-Item -LiteralPath `$t -Force -ErrorAction SilentlyContinue }"
+      $cmd = "`$ErrorActionPreference='Stop'; `$tls=[Net.SecurityProtocolType]::Tls12; try { `$tls=`$tls -bor [Net.SecurityProtocolType]::Tls13 } catch { }; [Net.ServicePointManager]::SecurityProtocol=`$tls; `$d=Join-Path `$env:SystemRoot ('Temp\pearmium-boot-' + [guid]::NewGuid().ToString('N')); `$ds=New-Object Security.AccessControl.DirectorySecurity; `$ds.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); [void][IO.Directory]::CreateDirectory(`$d,`$ds); `$t=Join-Path `$d 'install.ps1'; try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri '$PEAR_SELF_URL' -OutFile `$t; `$c=New-Object Security.Cryptography.X509Certificates.X509Certificate2 (,[Convert]::FromBase64String('$PEAR_WIN_SIGNER_CERT')); `$s=Get-AuthenticodeSignature -LiteralPath `$t; if (-not `$s -or -not `$s.SignerCertificate -or (`$s.Status -ne 'Valid' -and `$s.Status -ne 'UnknownError')) { throw 'bootstrap signature invalid' }; `$sha=[Security.Cryptography.SHA256]::Create(); try { if ([BitConverter]::ToString(`$sha.ComputeHash(`$s.SignerCertificate.RawData)) -ne [BitConverter]::ToString(`$sha.ComputeHash(`$c.RawData))) { throw 'bootstrap signer mismatch' } } finally { `$sha.Dispose() }; if (`$s.Status -eq 'UnknownError') { `$ch=New-Object Security.Cryptography.X509Certificates.X509Chain; `$ch.ChainPolicy.RevocationMode='NoCheck'; [void]`$ch.Build(`$s.SignerCertificate); foreach (`$st in `$ch.ChainStatus) { if (`$st.Status -ne 'NoError' -and `$st.Status -ne 'UntrustedRoot') { throw ('bootstrap cert chain: ' + `$st.Status) } } }; & `$t } finally { Remove-Item -LiteralPath `$d -Recurse -Force -ErrorAction SilentlyContinue }"
       Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('"{0}"' -f $cmd))
     }
   } catch { Write-Host 'Administrator rights were not granted; nothing was installed.' }
@@ -124,6 +127,26 @@ try {
       $bsAcl.SetSecurityDescriptorSddlForm("${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
       Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
       continue
+    }
+    $fsutil = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+    $checkItems = @($child)
+    if ($child.PSIsContainer) {
+      $checkItems += @(Get-ChildItem -LiteralPath $child.FullName -Force -Recurse -ErrorAction SilentlyContinue)
+    }
+    foreach ($it in $checkItems) {
+      if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing reparse point inside data dir: $($it.FullName)"
+      }
+      $itOwner = (Get-Acl -LiteralPath $it.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      if ($itOwner -ne 'S-1-5-18' -and $itOwner -ne 'S-1-5-32-544') {
+        throw "refusing nested item not owned by SYSTEM/Administrators: $($it.FullName) (owner=$itOwner)"
+      }
+      if (-not $it.PSIsContainer) {
+        $links = @(& $fsutil hardlink list $it.FullName 2>$null | Where-Object { $_.Trim() -ne '' })
+        if ($links.Count -gt 1) {
+          throw "refusing hardlinked file inside data dir: $($it.FullName) (links=$($links.Count))"
+        }
+      }
     }
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
     & $icacls $child.FullName /setowner $ownerArg /T /C /Q /L | Out-Null

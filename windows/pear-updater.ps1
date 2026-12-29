@@ -46,14 +46,18 @@ function Pear-InvokeLaunch([string]$subcmd, [string]$stdinText) {
   $psi.CreateNoWindow = $true
   $psi.RedirectStandardInput = ($null -ne $stdinText)
   $p = [System.Diagnostics.Process]::Start($psi)
-  if ($null -ne $stdinText) {
-    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($stdinText)
-    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $p.StandardInput.BaseStream.Flush()
-    $p.StandardInput.Close()
+  try {
+    if ($null -ne $stdinText) {
+      $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($stdinText)
+      $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+      $p.StandardInput.BaseStream.Flush()
+      $p.StandardInput.Close()
+    }
+    $p.WaitForExit()
+    return $p.ExitCode
+  } finally {
+    if ($null -ne $p) { $p.Dispose() }
   }
-  $p.WaitForExit()
-  return $p.ExitCode
 }
 
 function Pear-HasDataHelper {
@@ -453,14 +457,32 @@ function Pear-EnsureElevationService([string]$version) {
     try { $tlWin64 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win64" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
     try { $localSvc = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID" -Name 'LocalService' -ErrorAction Stop).'LocalService' } catch { }
     $t2Enabled = ((Pear-RegValue 'DedicatedIdentityEnabled' 0) -eq 1)
-    $hasLaunchPerm = $false
-    $hasAccessPerm = $false
+    $t2Sid = [string](Pear-RegValue 'DedicatedIdentitySid' '')
+    $curLaunch = $null
+    $curAccess = $null
     try {
       $appIdProps = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID" -ErrorAction Stop
-      $hasLaunchPerm = ($null -ne $appIdProps.PSObject.Properties['LaunchPermission'] -and $null -ne $appIdProps.LaunchPermission)
-      $hasAccessPerm = ($null -ne $appIdProps.PSObject.Properties['AccessPermission'] -and $null -ne $appIdProps.AccessPermission)
+      if ($null -ne $appIdProps.PSObject.Properties['LaunchPermission']) { $curLaunch = [byte[]]$appIdProps.LaunchPermission }
+      if ($null -ne $appIdProps.PSObject.Properties['AccessPermission']) { $curAccess = [byte[]]$appIdProps.AccessPermission }
     } catch { }
-    $dcomDrift = if ($t2Enabled) { (-not $hasLaunchPerm -or -not $hasAccessPerm) } else { ($hasLaunchPerm -or $hasAccessPerm) }
+    $dcomDrift = $false
+    if ($t2Enabled) {
+      if ($t2Sid -notmatch '^S-1-5-21-[0-9-]+$' -or $null -eq $curLaunch -or $null -eq $curAccess) {
+        $dcomDrift = $true
+      } else {
+        $expLaunchSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLCSWRP;;;BA)(A;;CCDCLCSWRP;;;IU)(A;;CCDCLCSWRP;;;SY)(A;;CCDCLCSWRP;;;$t2Sid)")
+        $expLaunch = New-Object byte[] $expLaunchSd.BinaryLength
+        $expLaunchSd.GetBinaryForm($expLaunch, 0)
+        $expAccessSd = New-Object System.Security.AccessControl.RawSecurityDescriptor("O:BAG:BAD:(A;;CCDCLC;;;BA)(A;;CCDCLC;;;IU)(A;;CCDCLC;;;SY)(A;;CCDCLC;;;$t2Sid)")
+        $expAccess = New-Object byte[] $expAccessSd.BinaryLength
+        $expAccessSd.GetBinaryForm($expAccess, 0)
+        if ([BitConverter]::ToString($curLaunch) -ne [BitConverter]::ToString($expLaunch) -or [BitConverter]::ToString($curAccess) -ne [BitConverter]::ToString($expAccess)) {
+          $dcomDrift = $true
+        }
+      }
+    } else {
+      $dcomDrift = ($null -ne $curLaunch -or $null -ne $curAccess)
+    }
     if (-not $svc -or $svc.PathName -ne $quoted -or $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem' -or $localSvc -ne $PEAR_ELEV_SVC -or $tlWin32 -ne $exe -or $tlWin64 -ne $exe -or $dcomDrift) {
       Pear-SyncElevationService $version
       Pear-Log "registered $($PEAR_ELEV_SVC) for $version"
@@ -581,10 +603,22 @@ function Pear-SyncScheduledTasks {
     try {
       $task = Get-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -ErrorAction SilentlyContinue
       if (-not $task) { continue }
-      $act = @($task.Actions)[0]
-      if (-not $act -or $act.Execute -ne $launch -or $act.Arguments -ne $pair[1]) {
+      $acts = @($task.Actions)
+      $act = if ($acts.Count -ge 1) { $acts[0] } else { $null }
+      $wantPrincipal = if ($pair[0] -eq 'Pearmium Updater') {
+        ($task.Principal.UserId -in @('S-1-5-18', 'SYSTEM', 'NT AUTHORITY\SYSTEM'))
+      } else {
+        ($task.Principal.GroupId -in @('S-1-5-32-545', 'Users', 'BUILTIN\Users'))
+      }
+      if ($acts.Count -ne 1 -or -not $act -or $act.Execute -ne $launch -or $act.Arguments -ne $pair[1] -or -not $wantPrincipal -or -not $task.Settings.Enabled) {
         $newAct = New-ScheduledTaskAction -Execute $launch -Argument $pair[1]
-        Set-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -Action $newAct | Out-Null
+        $newPrin = if ($pair[0] -eq 'Pearmium Updater') {
+          New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        } else {
+          New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+        }
+        $task.Settings.Enabled = $true
+        Set-ScheduledTask -TaskPath '\Pearmium\' -TaskName $pair[0] -Action $newAct -Principal $newPrin -Settings $task.Settings | Out-Null
         $sched = New-Object -ComObject Schedule.Service
         $sched.Connect()
         $folder = $sched.GetFolder('\Pearmium')
@@ -711,7 +745,7 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   Pear-Log "stopping $PEAR_ELEV_SVC (if running)..."
   if (-not (Pear-StopElevationService)) { return 'in-use' }
   $prevVer = Pear-InstalledVersion
-  if (Test-Path -LiteralPath $PEAR_OLD) { Remove-Item -LiteralPath $PEAR_OLD -Recurse -Force }
+  if (Test-Path -LiteralPath $PEAR_OLD) { Pear-AssertNoReparsePoint $PEAR_OLD; Remove-Item -LiteralPath $PEAR_OLD -Recurse -Force }
   $hadOld = Test-Path -LiteralPath $PEAR_APP
   if ($hadOld) {
     Pear-Log "backing up previous Application\\..."

@@ -172,22 +172,20 @@ pear_verify_manifest_sig() {
   env_ver=$(pear_json_get "$env_json" version "")
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX") || return 1
   chmod 700 "$tmp"
+  trap 'rm -rf "$tmp"' RETURN INT TERM
   if ! printf '%s' "$payload" | /usr/bin/base64 -D > "$tmp/payload.json" \
      || ! printf '%s' "$sig" | /usr/bin/base64 -D > "$tmp/sig.bin" \
      || ! printf '%s' "$PEAR_MAC_SIGNER_PUBKEY" | /usr/bin/base64 -D > "$tmp/pub.der" \
      || ! /usr/bin/openssl pkey -pubin -inform DER -in "$tmp/pub.der" -out "$tmp/pub.pem" >/dev/null 2>&1 \
      || ! /usr/bin/openssl dgst -sha256 -verify "$tmp/pub.pem" -signature "$tmp/sig.bin" "$tmp/payload.json" >/dev/null 2>&1; then
-    rm -rf "$tmp"
     return 1
   fi
   local inner_ver
   inner_ver=$(pear_json_get "$(/bin/cat "$tmp/payload.json")" version "")
   if [ -n "$env_ver" ] && [ "$env_ver" != "$inner_ver" ]; then
-    rm -rf "$tmp"
     return 1
   fi
   /bin/cat "$tmp/payload.json"
-  rm -rf "$tmp"
 }
 
 pear_fetch_manifest() { pear_curl "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/manifest.sig.json"; }
@@ -625,6 +623,16 @@ sys.exit(0 if ver(sys.argv[1]) >= ver(sys.argv[2]) else 1)
 fi
 if [ -z "$PEAR_BUILT_AT" ]; then
   pear_warn "manifest missing required built_at field - refusing"
+  exit 1
+fi
+if ! /usr/bin/python3 -c '
+import datetime, sys
+cur = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+now = datetime.datetime.now(datetime.timezone.utc)
+sys.exit(0 if cur <= now + datetime.timedelta(hours=48) else 1)
+' "$PEAR_BUILT_AT" 2>/dev/null; then
+  pear_warn "REFUSING manifest with implausible future built_at ($PEAR_BUILT_AT > now+48h)"
+  PEAR_QUIET_FAIL=1
   exit 1
 fi
 PEAR_LAST_BUILT_FILE="$PEAR_LOCAL/last-built-at"
@@ -1067,10 +1075,9 @@ else
     rm -rf "$PEAR_INSTALLED_APP"
     mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"
     pear_warn "ROLLED BACK to the previous build"
-    # Re-write the marker so the browser still shows "update available".
-    # The user needs to know they are behind, and the next attempt (which
-    # will include xattr -cr) should succeed.
-    pear_ready_set "$PEAR_VERSION"
+    # Clear the update-ready marker so the browser does not loop on a broken
+    # build on every restart; the next scheduled check will re-evaluate.
+    pear_ready_clear "smoke test failed for $PEAR_VERSION"
     pear_notify rollback "Pearmium update failed" \
       "$PEAR_VERSION could not launch. Open System Settings > Privacy & Security and allow it, then try again."
   else

@@ -39,7 +39,7 @@ if os.path.isfile(bv):
 payload = {
     "built_version": built,
     "last_success":  kv("last-success"),
-    "last_failure":  kv("last-failure"),
+    "last_failure":  (lambda d: ({**d, "log": os.path.basename(d["log"])} if d and "log" in d else d))(kv("last-failure")),
     # last-run is written by 10-autobuild.sh's EXIT trap on EVERY completed run,
     # including the ones that correctly build nothing. It answers "is the
     # pipeline alive", which is the question staleness should ask; last_success
@@ -54,7 +54,7 @@ payload = {
         "arm64": {
             "built_version": built,
             "last_success":  kv("last-success"),
-            "last_failure":  kv("last-failure"),
+            "last_failure":  (lambda d: ({**d, "log": os.path.basename(d["log"])} if d and "log" in d else d))(kv("last-failure")),
         },
         **({"x64": {
             "built_version": (

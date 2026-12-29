@@ -80,7 +80,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1520 @@
+@@ -2063,8 +2082,1533 @@
    return S_OK;
  }
  
@@ -950,8 +950,21 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  return std::ranges::find(kSafeExtensions, ext) != kSafeExtensions.end();
 +}
 +
- bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
-+  return parent.IsParent(path) && !path.ReferencesParent();
++bool IsStrictlyUnder(const base::FilePath& parent, const base::FilePath& path) {
++  if (!parent.IsParent(path) || path.ReferencesParent()) {
++    return false;
++  }
++  const std::wstring& v = path.value();
++  // Reject NTFS Alternate Data Streams (':' after drive prefix) and
++  // trailing dots/spaces that Win32 path normalization silently strips.
++  const size_t colon_pos = v.find(L':', v.size() >= 2 ? 2 : 0);
++  if (colon_pos != std::wstring::npos) {
++    return false;
++  }
++  if (!v.empty() && (v.back() == L'.' || v.back() == L' ')) {
++    return false;
++  }
++  return true;
 +}
 +
 +}  // namespace
@@ -1649,10 +1662,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
 --- a/chrome/elevation_service/BUILD.gn
 +++ b/chrome/elevation_service/BUILD.gn
-@@ -82,11 +1301,13 @@
-   libs = [
-     "advapi32.lib",
-     "crypt32.lib",
+@@ -85,8 +85,10 @@
      "ole32.lib",
      "rpcrt4.lib",
      "shell32.lib",
@@ -1662,7 +1672,6 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    "wtsapi32.lib",
    ]
  }
- 
 --- a/chrome/browser/win/isolated_browser/BUILD.gn
 +++ b/chrome/browser/win/isolated_browser/BUILD.gn
 @@ -8,6 +1231,8 @@

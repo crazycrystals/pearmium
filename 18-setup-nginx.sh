@@ -116,10 +116,26 @@ print(
 PEARPY
 }
 
+if [[ ! "$PEAR_SERVER_NAME" =~ ^[A-Za-z0-9._-]+([[:space:]]+[A-Za-z0-9._-]+)*$ ]]; then
+  echo "FATAL: invalid PEAR_SERVER_NAME: '$PEAR_SERVER_NAME'" >&2
+  exit 1
+fi
+
 if [ "${1:-}" = "--update-redirects" ]; then
+  pear_bak=$(mktemp -d /tmp/pear-nginx-bak.XXXXXX)
+  trap 'rm -rf "$pear_bak"' EXIT
+  for f in "$PEAR_NGINX_DIR"/pearmium*-redirects.conf; do
+    [ -f "$f" ] && cp -a "$f" "$pear_bak/"
+  done
   pear_write_redirects
   if command -v nginx >/dev/null 2>&1 && [ -f "$PEAR_NGINX_DIR/conf.d/pearmium.conf" ]; then
-    nginx -t >/dev/null 2>&1
+    if ! nginx -t >/dev/null 2>&1; then
+      echo "FATAL: nginx -t failed after redirect update; restoring previous redirect configs" >&2
+      for f in "$pear_bak"/pearmium*-redirects.conf; do
+        [ -f "$f" ] && cp -a "$f" "$PEAR_NGINX_DIR/"
+      done
+      exit 1
+    fi
     systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
   fi
   exit 0

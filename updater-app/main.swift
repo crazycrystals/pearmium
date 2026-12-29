@@ -256,14 +256,30 @@ func statusLine() -> String {
 
 // MARK: - Running pear-updater.sh
 
+func isSafeOwnedDir(_ path: String) -> Bool {
+  var st = stat()
+  guard lstat(path, &st) == 0,
+        (st.st_mode & S_IFMT) == S_IFDIR,
+        st.st_uid == getuid() || st.st_uid == 0,
+        (st.st_mode & 0o022) == 0 else {
+    return false
+  }
+  return true
+}
+
 func runUpdater(_ extra: [String: String]) -> Int32 {
-  var dirSt = stat()
-  guard lstat(localDir, &dirSt) == 0,
-        (dirSt.st_mode & S_IFMT) == S_IFDIR,
-        dirSt.st_uid == getuid() || dirSt.st_uid == 0,
-        (dirSt.st_mode & 0o022) == 0 else {
-    warn("refusing unsafe updater directory (symlink, wrong owner, or group/world-writable)")
-    return 1
+  // Verify localDir and every parent up to HOME is a real, non-group/world-writable dir.
+  var curDir = localDir
+  let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+  while true {
+    guard isSafeOwnedDir(curDir) else {
+      warn("refusing unsafe updater directory or parent (symlink, wrong owner, or group/world-writable): \(curDir)")
+      return 1
+    }
+    if curDir == homeDir || curDir == "/" || curDir.isEmpty { break }
+    let parent = (curDir as NSString).deletingLastPathComponent
+    if parent == curDir { break }
+    curDir = parent
   }
   var st = stat()
   guard lstat(updaterScript, &st) == 0,
@@ -278,8 +294,11 @@ func runUpdater(_ extra: [String: String]) -> Int32 {
   p.arguments = [updaterScript]
   let inherited = ProcessInfo.processInfo.environment
   var env: [String: String] = [:]
-  for key in ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+  for key in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE"] {
     if let val = inherited[key] { env[key] = val }
+  }
+  if let td = inherited["TMPDIR"], isSafeOwnedDir(td) {
+    env["TMPDIR"] = td
   }
   env["PATH"] = updaterPATH
   env["PEAR_NOTIFIER"] = selfExe

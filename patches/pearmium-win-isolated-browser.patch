@@ -153,7 +153,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include "chrome/installer/util/util_constants.h"
  #include "chrome/windows_services/service_program/get_calling_process.h"
  #include "chrome/windows_services/service_program/scoped_client_impersonation.h"
-@@ -56,6 +71,380 @@
+@@ -56,6 +71,384 @@
        internal::ExtractProtectionLevel(protection_level));
  }
  
@@ -294,10 +294,14 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  // Derive profile/temp paths canonically from target_token rather than
 +  // trusting caller HKCU\Environment.
 +  if (target_token) {
-+    wchar_t prof_buf[MAX_PATH] = {};
-+    DWORD prof_len = static_cast<DWORD>(std::size(prof_buf));
-+    if (::GetUserProfileDirectoryW(target_token, prof_buf, &prof_len)) {
-+      env_map.insert_or_assign(L"USERPROFILE", std::wstring(prof_buf));
++    DWORD prof_len = 0;
++    ::GetUserProfileDirectoryW(target_token, nullptr, &prof_len);
++    if (prof_len > 1) {
++      std::wstring prof_buf(prof_len, L'\0');
++      if (::GetUserProfileDirectoryW(target_token, prof_buf.data(), &prof_len)) {
++        prof_buf.resize(wcsnlen(prof_buf.c_str(), prof_buf.size()));
++        env_map.insert_or_assign(L"USERPROFILE", std::move(prof_buf));
++      }
 +    }
 +    PWSTR appdata = nullptr;
 +    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0,
@@ -534,7 +538,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  }  // namespace
  
  HRESULT Elevator::RunRecoveryCRXElevated(const wchar_t* crx_path,
-@@ -280,10 +645,29 @@
+@@ -280,10 +649,29 @@
 +  LPSECURITY_ATTRIBUTES proc_sa_ptr = nullptr;
 +  LPSECURITY_ATTRIBUTES thread_sa_ptr = nullptr;
  #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
@@ -566,7 +570,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    base::win::StartupInformation startup_information;
    if (!startup_information.InitializeProcThreadAttributeList(
            /*attribute_count=*/1u)) {
-@@ -337,19 +721,25 @@
+@@ -337,19 +725,25 @@
      return kErrorCouldNotObtainUserEnvironment;
    }
  
@@ -595,7 +599,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
            /*lpCurrentDirectory=*/std::data(chrome_exe.DirName().value()),
            startup_information.startup_info(), &temp_process_info)) {
      PLOG(ERROR) << "Cannot create browser process.";
-@@ -377,7 +767,16 @@
+@@ -377,7 +771,16 @@
        return post_launch_status;
      }
    }

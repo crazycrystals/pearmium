@@ -150,6 +150,9 @@ if xcrun --find swiftc > /dev/null 2>&1; then
       [ "$pear_i" = 1 ] && say "    waiting for a running Pearmium Updater to finish"
       sleep 2
     done
+    if pgrep -fx "$PEAR_HELPER_EXE" > /dev/null 2>&1; then
+      die "Pearmium Updater is still running after 180s; refusing to swap bundle in place"
+    fi
     rm -rf "$PEAR_HELPER.new" "$PEAR_HELPER.old"
     ditto "$pear_build/Pearmium Updater.app" "$PEAR_HELPER.new"
     if [ -d "$PEAR_HELPER" ]; then

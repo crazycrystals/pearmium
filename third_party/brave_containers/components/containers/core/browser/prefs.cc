@@ -55,6 +55,23 @@ mojom::ContainerPtr ContainerFromDict(const base::DictValue& dict) {
     LOG(ERROR) << "Container has invalid name length";
     return nullptr;
   }
+  for (size_t i = 0; i < name->size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>((*name)[i]);
+    if (c < 0x20 || c == 0x7F) {
+      LOG(ERROR) << "Container name contains control character";
+      return nullptr;
+    }
+    // Reject UTF-8 bidirectional override/isolate characters (U+202A..U+202E, U+2066..U+2069).
+    if (c == 0xE2 && i + 2 < name->size()) {
+      const unsigned char b1 = static_cast<unsigned char>((*name)[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>((*name)[i + 2]);
+      if ((b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAE) ||
+          (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9)) {
+        LOG(ERROR) << "Container name contains bidi override";
+        return nullptr;
+      }
+    }
+  }
   if (*icon < 0 || *icon > static_cast<int>(mojom::Icon::kMaxValue)) {
     LOG(ERROR) << "Container has out-of-range icon";
     return nullptr;

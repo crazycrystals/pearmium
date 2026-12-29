@@ -109,7 +109,9 @@ function Pear-Toast([string]$title, [string]$body, [string]$tag, [string]$button
     $t.Tag = $tag; $t.Group = 'pearmium'
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($PEAR_AUMID).Show($t)
   } catch {
-    Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'Pearmium\notifier.log') -Encoding ASCII `
+    $logDir = Join-Path $env:LOCALAPPDATA 'Pearmium'
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force -ErrorAction SilentlyContinue | Out-Null }
+    Add-Content -LiteralPath (Join-Path $logDir 'notifier.log') -Encoding ASCII `
       -Value ('{0} toast failed: {1}' -f (Get-Date -Format o), $_.Exception.Message) -ErrorAction SilentlyContinue
   }
 }

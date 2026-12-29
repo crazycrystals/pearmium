@@ -50,15 +50,18 @@ diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
  #include "base/win/win_util.h"
  #include "ui/base/ui_base_switches.h"
  
-@@ -83,6 +90,15 @@
+@@ -83,6 +90,18 @@
    sei.fMask |= SEE_MASK_IDLIST;
    sei.lpIDList = path_id_list.get();
  
 +  // When running with CHROMIUM://ISOLATION, delegate shell launches to
 +  // explorer.exe so spawned applications never inherit the isolation claim.
 +  // Fail closed if explorer.exe delegation fails.
-+  if (auto token = base::win::AccessToken::FromCurrentProcess();
-+      token && token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
++  auto token = base::win::AccessToken::FromCurrentProcess();
++  if (!token) {
++    return false;
++  }
++  if (token->GetSecurityAttribute(L"CHROMIUM://ISOLATION").has_value()) {
 +    return ShellExecuteViaExplorer(path, verb, args, working_directory,
 +                                   SW_SHOWNORMAL);
 +  }
@@ -66,7 +69,7 @@ diff --git a/ui/base/win/shell.cc b/ui/base/win/shell.cc
    // Mitigate the issues caused by loading DLLs on a background thread
    // (http://crbug/973868).
    SCOPED_MAY_LOAD_LIBRARY_AT_BACKGROUND_PRIORITY();
-@@ -92,6 +108,93 @@
+@@ -92,6 +111,93 @@
  
  }  // namespace
  

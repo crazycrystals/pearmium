@@ -403,12 +403,19 @@ static int cmd_data_secure(void) {
                  L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag) <= 0) {
     return 1;
   }
+  wchar_t sys_file_sddl[160];
+  if (swprintf_s(sys_file_sddl, 160,
+                 L"%lsD:PAI(A;;FA;;;SY)(A;;FA;;;BA)", owner_tag) <= 0) {
+    return 1;
+  }
   int rc = ensure_locked_dir(sys_work_dir, sys_work_sddl);
   if (rc != 0)
     return rc;
   rc = ensure_locked_dir(stage_dir, sys_work_sddl);
   if (rc != 0)
     return rc;
+  if (secure_unexpected_subtree(sys_work_dir, sys_work_sddl, sys_file_sddl, 0) != 0)
+    return 6;
 
   wchar_t data_dir[MAX_PATH];
   wchar_t data_sddl[192];

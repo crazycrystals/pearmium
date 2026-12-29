@@ -47,11 +47,11 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
      const std::string& original_name);
 --- a/third_party/leveldatabase/env_chromium.cc
 +++ b/third_party/leveldatabase/env_chromium.cc
-@@ -15,6 +23,7 @@
+@@ -15,7 +23,7 @@
  #include "base/check_op.h"
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
-+#include "base/feature_list.h"
+ #include "base/feature_list.h"
  #include "base/files/file_error_or.h"
  #include "base/files/file_util.h"
  #include "base/format_macros.h"
@@ -66,17 +66,17 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
  #include "base/strings/string_util.h"
-@@ -59,6 +70,9 @@
+@@ -59,9 +70,9 @@
  namespace leveldb_env {
  namespace {
  
-+// `reuse_logs` leads to higher corruption rates. See crbug.com/1456246
-+BASE_FEATURE(kLevelDbDisableReuseLogs, base::FEATURE_ENABLED_BY_DEFAULT);
-+
+ // `reuse_logs` leads to higher corruption rates. See crbug.com/1456246
+ BASE_FEATURE(kLevelDbDisableReuseLogs, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +142,697 @@
+@@ -128,6 +142,711 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -367,12 +367,17 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +                                  "LevelDB block GCM auth failed");
 +      }
 +      if (block_off >= plain_buf.size()) {
++        PearCleanseBytes(plain_buf.data(), plain_buf.size());
 +        break;
 +      }
 +      size_t chunk = std::min(plain_buf.size() - block_off, to_read - copied);
 +      memcpy(scratch + copied, plain_buf.data() + block_off, chunk);
++      PearCleanseBytes(plain_buf.data(), plain_buf.size());
 +      copied += chunk;
 +      cur += chunk;
++    }
++    if (!plain_buf.empty()) {
++      PearCleanseBytes(plain_buf.data(), plain_buf.size());
 +    }
 +    *result = Slice(scratch, copied);
 +    return Status::OK();
@@ -588,9 +593,12 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +        return MakeIOError(filename_, "Seq encryption failed",
 +                           kWritableFileAppend);
 +      }
-+      if (!file_.WriteAtCurrentPosAndCheck(base::span(len_le)) ||
-+          !file_.WriteAtCurrentPosAndCheck(base::span(nonce)) ||
-+          !file_.WriteAtCurrentPosAndCheck(base::span(ct))) {
++      std::vector<uint8_t> frame;
++      frame.reserve(sizeof(len_le) + sizeof(nonce) + ct.size());
++      frame.insert(frame.end(), std::begin(len_le), std::end(len_le));
++      frame.insert(frame.end(), std::begin(nonce), std::end(nonce));
++      frame.insert(frame.end(), ct.begin(), ct.end());
++      if (!file_.WriteAtCurrentPosAndCheck(base::span(frame))) {
 +        base::File::Error error = base::File::GetLastFileError();
 +        return MakeIOError(filename_, base::File::ErrorToString(error),
 +                           kWritableFileAppend, error);
@@ -652,6 +660,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  }
 +
 +  ~EncryptedSeqSequentialFile() override {
++    if (!buf_.empty()) {
++      PearCleanseBytes(buf_.data(), buf_.size());
++    }
 +    PearCleanseBytes(key_, kPearKeySize);
 +  }
 +
@@ -756,6 +767,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    if (is_v2_) {
 +      frame_idx_++;
 +    }
++    if (!buf_.empty()) {
++      PearCleanseBytes(buf_.data(), buf_.size());
++    }
 +    buf_ = std::move(*plain);
 +    return Status::OK();
 +  }
@@ -774,7 +788,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  class ChromiumSequentialFile : public leveldb::SequentialFile {
   public:
    ChromiumSequentialFile(const std::string& fname, base::File f)
-@@ -494,6 +1169,9 @@
+@@ -494,6 +1183,9 @@
    // is that databases opens take longer as the open is blocked on compaction.
    reuse_logs = !base::SysInfo::IsLowEndDeviceOrPartialLowEndModeEnabled();
  #endif
@@ -784,7 +798,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    // By default use a single shared block cache to conserve memory. The owner of
    // this object can create their own, or set to NULL to have leveldb create a
    // new db-specific block cache.
-@@ -662,6 +1340,33 @@
+@@ -662,6 +1354,33 @@
    return patterns[code - 1];
  }
  
@@ -818,7 +832,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  bool IndicatesDiskFull(const leveldb::Status& status) {
    if (status.ok())
      return false;
-@@ -861,7 +1565,19 @@
+@@ -861,7 +1579,19 @@
      *size = 0;
      s = MakeIOError(fname, "Could not determine file size.", kGetFileSize);
    } else {
@@ -839,7 +853,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return s;
  }
-@@ -960,6 +1676,23 @@
+@@ -960,6 +1690,23 @@
                         path, base::File::FLAG_OPEN | base::File::FLAG_READ),
                     MakeIOError, fname, "Unable to create sequential file",
                     kNewSequentialFile);
@@ -863,7 +877,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumSequentialFile(fname, std::move(open_result));
    return Status::OK();
  }
-@@ -975,6 +1708,17 @@
+@@ -975,6 +1722,17 @@
                       return MakeIOError(fname, FileErrorString(error),
                                          kNewRandomAccessFile, error);
                     });
@@ -881,7 +895,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1740,23 @@
+@@ -996,6 +1754,23 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
@@ -905,7 +919,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1761,38 @@
+@@ -1005,6 +1775,38 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);

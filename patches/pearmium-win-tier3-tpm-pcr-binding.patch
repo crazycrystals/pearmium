@@ -98,7 +98,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                       final_payload, final_payload_len));
    dict->SetByDottedPath("os_crypt.app_bound_encrypted_key",
                          base::Base64Encode(wrapped));
-@@ -1859,6 +1864,437 @@
+@@ -1859,6 +1864,474 @@
    bool wer_excluded_ = false;
  };
  
@@ -116,7 +116,10 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +constexpr DWORD kAesGcmNonceSize = 12;
 +constexpr DWORD kAesGcmTagSize = 16;
 +constexpr DWORD kAes256KeySize = 32;
-+std::atomic<bool> g_tpm_pcr_create_failed{false};
++// Cooldown timestamp (GetTickCount64 ms) after transient TPM creation errors
++// instead of permanently disabling TPM PCR binding for the service lifetime.
++std::atomic<uint64_t> g_tpm_pcr_retry_after_ms{0};
++constexpr uint64_t kTpmPcrCreateRetryCooldownMs = 60000;
 +
 +DWORD ReadConfiguredTpmPcrMask() {
 +  base::win::RegKey key;
@@ -187,6 +190,32 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +      ::NCryptFreeObject(prov);
 +      return false;
 +    }
++#ifdef NCRYPT_PCP_PLATFORM_BINDING_PCRALGID_PROPERTY
++    const wchar_t* open_alg_prop = NCRYPT_PCP_PLATFORM_BINDING_PCRALGID_PROPERTY;
++#else
++    const wchar_t* open_alg_prop = L"PCP_PLATFORM_BINDING_PCRALGID";
++#endif
++    wchar_t actual_alg[32] = {};
++    DWORD alg_bytes = 0;
++    SECURITY_STATUS open_alg_st = ::NCryptGetProperty(
++        key, open_alg_prop, reinterpret_cast<PBYTE>(actual_alg),
++        static_cast<DWORD>(sizeof(actual_alg) - sizeof(wchar_t)), &alg_bytes, 0);
++    if (SUCCEEDED(open_alg_st)) {
++      actual_alg[std::size(actual_alg) - 1] = L'\0';
++      if (::_wcsicmp(actual_alg, L"SHA256") != 0) {
++        LOG(ERROR) << "Pearmium Tier 3: refusing TPM key bound to non-SHA256 PCR bank";
++        ::NCryptFreeObject(key);
++        key = 0;
++        ::NCryptFreeObject(prov);
++        return false;
++      }
++    } else if (IsTpmPcrBindingRequired()) {
++      LOG(ERROR) << "Pearmium Tier 3: unable to verify TPM key PCR hash algorithm";
++      ::NCryptFreeObject(key);
++      key = 0;
++      ::NCryptFreeObject(prov);
++      return false;
++    }
 +  }
 +  if (FAILED(st) && create_if_missing) {
 +    st = ::NCryptCreatePersistedKey(
@@ -215,7 +244,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +            key, alg_prop,
 +            reinterpret_cast<PBYTE>(const_cast<wchar_t*>(sha256_alg)),
 +            static_cast<DWORD>(sizeof(sha256_alg)), 0);
-+        if (FAILED(alg_st) && alg_st != NTE_NOT_SUPPORTED) {
++        if (FAILED(alg_st) && (alg_st != NTE_NOT_SUPPORTED || IsTpmPcrBindingRequired())) {
 +          st = alg_st;
 +        }
 +      }
@@ -229,9 +258,13 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +        st = ::NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
 +      }
 +      if (FAILED(st)) {
-+        g_tpm_pcr_create_failed.store(true, std::memory_order_release);
++        g_tpm_pcr_retry_after_ms.store(
++            ::GetTickCount64() + kTpmPcrCreateRetryCooldownMs,
++            std::memory_order_release);
 +        ::NCryptFreeObject(key);
 +        key = 0;
++      } else {
++        g_tpm_pcr_retry_after_ms.store(0, std::memory_order_release);
 +      }
 +    }
 +  }
@@ -245,8 +278,12 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +}
 +
 +bool IsTpmPcrAvailable() {
-+  if (!IsTpmPcrBindingEnabled() ||
-+      g_tpm_pcr_create_failed.load(std::memory_order_acquire)) {
++  if (!IsTpmPcrBindingEnabled()) {
++    return false;
++  }
++  const uint64_t retry_after =
++      g_tpm_pcr_retry_after_ms.load(std::memory_order_acquire);
++  if (retry_after != 0 && ::GetTickCount64() < retry_after) {
 +    return false;
 +  }
 +  NCRYPT_PROV_HANDLE prov = 0;
@@ -489,7 +526,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +        allow_key.ReadValueDW(L"TpmPcrAllowMaskDowngrade", &allow_downgrade) ==
 +            ERROR_SUCCESS &&
 +        allow_downgrade != 0;
-+    if (!permitted) {
++    if (!permitted || (pcr_mask & kDefaultTpmPcrMask) != kDefaultTpmPcrMask) {
 +      LOG(ERROR) << "Pearmium Tier 3: rejecting TPM blob with pcr_mask="
 +                 << pcr_mask << " (configured=" << configured_mask << ")";
 +      return false;
@@ -536,7 +573,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  }  // namespace
  
  HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
-@@ -1939,6 +2249,22 @@
+@@ -1939,6 +2286,22 @@
    base::win::ScopedLocalAlloc output_freer(output.pbData);
    ScopedLockedSecret lock_output(output.pbData, output.cbData);
  
@@ -559,7 +596,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
                                          output.cbData);
  
-@@ -1959,6 +2285,27 @@
+@@ -1959,6 +2322,27 @@
    input.cbData = length;
    input.pbData = reinterpret_cast<BYTE*>(ciphertext);
  
@@ -587,7 +624,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    DATA_BLOB intermediate = {};
  
    // Decrypt using the SYSTEM dpapi store.
-@@ -1972,7 +2296,6 @@
+@@ -1972,7 +2333,6 @@
    ScopedLockedSecret lock_intermediate(intermediate.pbData, intermediate.cbData);
  
    std::string plaintext_str;

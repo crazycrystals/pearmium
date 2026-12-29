@@ -190,7 +190,7 @@ int wmain(void) {
 
   STARTUPINFOW si = {sizeof(si)};
   PROCESS_INFORMATION pi = {0};
-  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, work_dir, &si,
+  if (!CreateProcessW(ps, cmd, NULL, NULL, FALSE, 0, NULL, sys_dir, &si,
                       &pi)) {
     DWORD err = GetLastError();
     SetConsoleCtrlHandler(ignore_ctrl, FALSE);

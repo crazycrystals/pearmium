@@ -300,7 +300,7 @@ echo "=== reconciling the patch set (dry) ==="
 PEAR_RECON=$(PEAR_SRC="$PEAR_SRC" PEAR_TRIVALENT="$PEAR_TRIVALENT_GIT" \
   bash -c 'cd "$1" && PEAR_HAVE=$(bash 04-apply-patches.sh --list) &&
            PEAR_KNOWN=$(grep -v "^#" patches/trivalent-known-patches.txt | grep -v "^[[:space:]]*$") &&
-           diff <(printf "%s\n" "$PEAR_KNOWN") <(printf "%s\n" "$PEAR_HAVE")' _ "$PEAR_ROOT" 2>&1) \
+           diff <(printf "%s\n" "$PEAR_KNOWN" | LC_ALL=C sort) <(printf "%s\n" "$PEAR_HAVE" | LC_ALL=C sort)' _ "$PEAR_ROOT" 2>&1) \
   || {
     echo "  upstream patch set differs from patches/trivalent-known-patches.txt:"
     printf '%s\n' "$PEAR_RECON" | grep -E '^[<>]' | sed 's/^/    /'

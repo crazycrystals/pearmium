@@ -93,6 +93,10 @@ if [ -n "$PEAR_GOOGLE_API_KEY" ] && [[ ! "$PEAR_GOOGLE_API_KEY" =~ ^AIza[A-Za-z0
 fi
 sed -i -e "s/@CPU@/$PEAR_MAC_CPU/g" -e "s/@GOOGLE_API_KEY@/$PEAR_GOOGLE_API_KEY/g" -e "s/@ACTION_POOL@/$PEAR_ACTION_POOL/g" "$PEAR_OUT/args.gn"
 if [ -n "${PEAR_MAC_DEPLOYMENT_TARGET:-}" ]; then
+  if [[ ! "$PEAR_MAC_DEPLOYMENT_TARGET" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "FATAL: PEAR_MAC_DEPLOYMENT_TARGET failed format validation: $PEAR_MAC_DEPLOYMENT_TARGET" >&2
+    exit 1
+  fi
   sed -i "s|@DEPLOY_TARGET@|mac_deployment_target = \"$PEAR_MAC_DEPLOYMENT_TARGET\"\nmac_min_system_version = \"$PEAR_MAC_DEPLOYMENT_TARGET\"|" "$PEAR_OUT/args.gn"
 else
   sed -i '/^@DEPLOY_TARGET@$/d' "$PEAR_OUT/args.gn"

@@ -9,7 +9,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
  #include <vector>
  
  #include "base/at_exit.h"
-@@ -328,6 +329,192 @@
+@@ -328,6 +329,201 @@
                        kWerDisableSnapshotHang);
        }
      }
@@ -108,8 +108,8 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            return ok;
 +          };
 +          constexpr ULONG kWatchedAccess =
-+              PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_DUP_HANDLE |
-+              PROCESS_CREATE_THREAD;
++              PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
++              PROCESS_DUP_HANDLE | PROCESS_CREATE_THREAD;
 +          PVOID self_object = nullptr;
 +          USHORT process_type_index = 0;
 +          std::vector<BYTE> buf(1 << 20);
@@ -137,11 +137,20 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +                               buf.data(), static_cast<ULONG>(buf.size()),
 +                               &needed);
 +            if (st == static_cast<LONG>(0xC0000004L /*STATUS_INFO_LENGTH_MISMATCH*/) &&
-+                needed > buf.size() && needed < (64u << 20)) {
++                needed > buf.size()) {
 +              if (self_real) {
 +                ::CloseHandle(self_real);
 +              }
-+              buf.resize(needed + (1u << 16));
++              if (needed < (64u << 20)) {
++                buf.resize(needed + (1u << 16));
++              } else {
++                static bool logged_cap = false;
++                if (!logged_cap) {
++                  logged_cap = true;
++                  ::OutputDebugStringW(
++                      L"Pearmium AntiDump: handle table exceeded 64 MiB cap; retrying next tick\n");
++                }
++              }
 +              continue;
 +            }
 +            if (st < 0 || buf.size() < offsetof(SystemHandleInfoEx, handles)) {

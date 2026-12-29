@@ -130,11 +130,27 @@ def pear_fetch_gcs(dep_path, bucket, objects, dry_run):
             ok = False
             continue
         os.makedirs(abs_path, exist_ok=True)
-        tmp_dest = dest + ".part"
+        src_real = os.path.realpath(PEAR_SRC)
+        abs_real = os.path.realpath(abs_path)
+        dest_real = os.path.realpath(dest)
+        if not (abs_real == src_real or abs_real.startswith(src_real + os.sep)) or \
+           not dest_real.startswith(abs_real + os.sep):
+            pear_log("    REFUSED: output_file escapes dep_path (%s)" % output_file)
+            ok = False
+            continue
+        os.makedirs(os.path.dirname(dest_real), exist_ok=True)
+        tmp_dest = dest_real + ".part"
         try:
             ctx = ssl.create_default_context()
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            with urllib.request.urlopen(url, context=ctx, timeout=120) as resp, \
+            class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    if not newurl.startswith("https://"):
+                        raise ValueError("refusing non-HTTPS redirect: %s" % newurl)
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+            opener = urllib.request.build_opener(
+                _HttpsOnlyRedirect(), urllib.request.HTTPSHandler(context=ctx))
+            with opener.open(url, timeout=120) as resp, \
                  open(tmp_dest, "wb") as out_fh:
                 shutil.copyfileobj(resp, out_fh, length=1 << 20)
         except Exception as exc:  # noqa: BLE001
@@ -147,7 +163,7 @@ def pear_fetch_gcs(dep_path, bucket, objects, dry_run):
         with open(tmp_dest, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        if h.hexdigest() != want:
+        if h.hexdigest().lower() != want.lower():
             pear_log("    SHA256 MISMATCH (got %s want %s)"
                      % (h.hexdigest(), want))
             os.remove(tmp_dest)

@@ -682,10 +682,12 @@ diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/
      } else {
        const size_t idx =
            static_cast<size_t>(id - IDC_CONTENT_CONTEXT_OPENLINK_CONTAINER_FIRST);
-@@ -4097,20 +4110,8 @@
+@@ -4097,20 +4110,9 @@
        }
      }
-     if (!container_id.empty() && params_.link_url.is_valid()) {
+-    if (!container_id.empty() && params_.link_url.is_valid()) {
++    if (!container_id.empty() && params_.link_url.is_valid() &&
++        params_.link_url.SchemeIsHTTPOrHTTPS()) {
 -      Profile* profile = GetProfile();
 -      auto partition_config = content::StoragePartitionConfig::Create(
 -          profile, containers::kContainersStoragePartitionDomain, container_id,

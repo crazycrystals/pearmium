@@ -706,7 +706,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +#include "chrome/browser/web_applications/web_app_provider.h"
 +#include "chrome/browser/web_applications/web_app_registrar.h"
  #include "chrome/install_static/install_util.h"
-@@ -74,6 +539,86 @@
+@@ -74,6 +539,93 @@
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(
                  profile->GetPath());
@@ -735,7 +735,14 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +          browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
 +        const std::string pwa_id = web_app::GetAppIdFromApplicationName(
 +            BrowserInitState::From(browser)->create_params().app_name);
-+        if (pwa_id.size() == 32 &&
++        auto is_valid_pwa_id = [](const std::string& id) {
++          if (id.size() != 32) return false;
++          for (char c : id) {
++            if (c < 'a' || c > 'p') return false;
++          }
++          return true;
++        };
++        if (is_valid_pwa_id(pwa_id) &&
 +            base::PathService::Get(base::FILE_EXE, &exe_path)) {
 +          std::unique_ptr<base::Environment> env(base::Environment::Create());
 +          base::FilePath icon_path = exe_path;
@@ -793,7 +800,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    // Apps set their relaunch details based on app's details.
    if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -86,29 +631,6 @@
+@@ -86,29 +638,6 @@
        ui::win::SetAppIdForWindow(app_id, hwnd_);
        web_app::UpdateRelaunchDetailsForApp(profile, extension, hwnd_);
        return;
@@ -837,14 +844,21 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
  #include "base/i18n/file_util_icu.h"
-@@ -172,6 +698,54 @@
+@@ -172,6 +698,61 @@
    std::wstring win_app_id(shell_integration::win::GetAppUserModelIdForApp(
        base::UTF8ToWide(app_name), shortcut_info.profile_path));
  
 +  // Pearmium Tier 2: export the PWA icon to Dropbox\<sid>\AppIcons\ (read-only
 +  // for the interactive user) and emit a validated descriptor JSON so
 +  // elevation_service places the shortcut on the user's Desktop/Start Menu.
-+  if (shortcut_info.app_id.size() == 32 &&
++  auto is_valid_pwa_id = [](const std::string& id) {
++    if (id.size() != 32) return false;
++    for (char c : id) {
++      if (c < 'a' || c > 'p') return false;
++    }
++    return true;
++  };
++  if (is_valid_pwa_id(shortcut_info.app_id) &&
 +      install_static::HasEnvironmentVariable("PEARMIUM_TIER2_APP_ICONS")) {
 +    std::optional<base::win::AccessToken> token =
 +        base::win::AccessToken::FromCurrentProcess();

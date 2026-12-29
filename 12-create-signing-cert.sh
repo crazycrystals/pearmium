@@ -81,6 +81,7 @@ security import "$PEAR_P12" \
   -T /usr/bin/security \
   2>&1 | sed 's/^/    /'
 unset PEAR_P12_PASS
+rm -f "$PEAR_P12"
 
 say "[5/5] trusting it for code signing"
 warn "macOS will ask for your login password to modify the trust settings"
@@ -96,7 +97,7 @@ say "available code-signing identities now:"
 security find-identity -v -p codesigning 2>&1 | sed 's/^/    /'
 
 echo
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$PEAR_CN"; then
+if security find-identity -v -p codesigning 2>/dev/null | grep -Fq -- "$PEAR_CN"; then
   say "SUCCESS - use identity: $PEAR_CN"
   echo "    pass to updater/codesign as PEAR_IDENTITY='$PEAR_CN'"
 else

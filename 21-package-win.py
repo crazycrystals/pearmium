@@ -289,10 +289,14 @@ def main():
             if not src_pat.startswith("WidevineCdm/"):
                 missing.append(src_pat)
             continue
+        stage_real = os.path.realpath(stage)
         for f in hits:
             d = os.path.join(stage, dst)
-            os.makedirs(d, exist_ok=True)
-            shutil.copy2(os.path.join(src_dir, f), os.path.join(d, f))
+            d_real = os.path.realpath(d)
+            if not (d_real == stage_real or d_real.startswith(stage_real + os.sep)):
+                sys.exit(f"REFUSED: chrome.release dst escapes stage dir: {dst}")
+            os.makedirs(d_real, exist_ok=True)
+            shutil.copy2(os.path.join(src_dir, f), os.path.join(d_real, f))
             copied += 1
 
     for m in missing:

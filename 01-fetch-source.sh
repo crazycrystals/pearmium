@@ -342,7 +342,7 @@ pear_fetch_tarball() {
     echo "FATAL: SHA-512 mismatch for $PEAR_TARBALL" >&2
     echo "  expected: $expected_sha512" >&2
     echo "  actual  : $actual_sha512" >&2
-    rm -f "$PEAR_TARBALL"
+    rm -f "$PEAR_TARBALL" "$hashes_file"
     exit 1
   fi
   echo "  ok   sha512 verified ($actual_sha512)"
@@ -399,7 +399,7 @@ solutions = [
     "custom_vars": {},
   },
 ]
-target_os = ["mac"]
+target_os = ["mac", "win"]
 PEAREOF
 
   echo "  --- gclient sync (nohooks) ---"
