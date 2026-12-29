@@ -312,7 +312,7 @@ static int secure_unexpected_subtree(const wchar_t* dir_path,
   if (!apply_sddl_to_dir(dir_path, dir_sddl))
     return 6;
   wchar_t pattern[MAX_PATH];
-  if (swprintf_s(pattern, MAX_PATH, L"%ls\*", dir_path) <= 0)
+  if (swprintf_s(pattern, MAX_PATH, L"%ls\\*", dir_path) <= 0)
     return 1;
   WIN32_FIND_DATAW ffd;
   HANDLE hFind = FindFirstFileW(pattern, &ffd);
@@ -327,7 +327,7 @@ static int secure_unexpected_subtree(const wchar_t* dir_path,
       break;
     }
     wchar_t child[MAX_PATH];
-    if (swprintf_s(child, MAX_PATH, L"%ls\%ls", dir_path, ffd.cFileName) <= 0) {
+    if (swprintf_s(child, MAX_PATH, L"%ls\\%ls", dir_path, ffd.cFileName) <= 0) {
       rc = 1;
       break;
     }
