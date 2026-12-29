@@ -6,8 +6,9 @@ set -uo pipefail
 # shellcheck source=lib/common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 # systemd oneshot / transient units may omit HOME/GOCACHE, which dawn/tint's Go generator requires.
-export HOME="${HOME:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || echo /tmp)}"
-export GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
+export HOME="${HOME:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || echo "$PEAR_ROOT")}"
+export GOCACHE="${GOCACHE:-$PEAR_ROOT/state/go-cache}"
+mkdir -p -m 700 "$GOCACHE"
 PEAR_SRC="${PEAR_SRC:-$PEAR_ROOT/chromium/src-trivalent}"
 PEAR_STATE="$PEAR_ROOT/state"
 PEAR_CPU="${PEAR_WIN_CPU:-x64}"
@@ -65,6 +66,12 @@ if [ -f "$PEAR_PREFIX-last-failure" ] && [ "${PEAR_FORCE:-0}" != "1" ] \
   fi
 fi
 
+exec 9>"$PEAR_STATE/build.lock"
+if ! flock -n 9; then
+  echo "another Pearmium build holds $PEAR_STATE/build.lock - exiting"
+  exit 0
+fi
+
 if pgrep -f '[0]6-build.sh' >/dev/null 2>&1 || pgrep -f '[n]inja -C' >/dev/null 2>&1; then
   echo "another build is running - not starting a Windows build next to it"
   exit 0
@@ -85,7 +92,7 @@ case "$pear_rc_sha" in
   *) pear_fail "unexpected rc.sha1: '${pear_rc_sha:-empty}'" ;;
 esac
 if [ ! -x "$pear_rc" ] || [ "$(sha1sum "$pear_rc" 2>/dev/null | awk '{print $1}')" != "$pear_rc_sha" ]; then
-  curl -fsSL "https://storage.googleapis.com/chromium-browser-clang/rc/$pear_rc_sha" \
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "https://storage.googleapis.com/chromium-browser-clang/rc/$pear_rc_sha" \
     -o "${pear_rc}.tmp" || pear_fail "rc download failed"
   pear_rc_got=$(sha1sum "${pear_rc}.tmp" | awk '{print $1}')
   [ "$pear_rc_got" = "$pear_rc_sha" ] || { rm -f "${pear_rc}.tmp"; pear_fail "rc sha1 mismatch ($pear_rc_got != $pear_rc_sha)"; }

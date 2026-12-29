@@ -68,26 +68,26 @@ pear_fetch_win_cdm() {
 
   # Stage 1: standalone wrapper -> updater.7z (7z returns exit 1/2 warnings on PE headers)
   7z x -y -o"$stage/s1" "$inst" updater.7z > "$PEAR_WV/7z-$cpu-s1.log" 2>&1 || true
-  [ -f "$stage/s1/updater.7z" ] || { echo "FAILED: updater.7z missing from $inst" >&2; exit 1; }
+  [ -f "$stage/s1/updater.7z" ] || { echo "FAILED: updater.7z missing from $inst" >&2; return 1; }
 
   # Stage 2: updater.7z -> *_chrome_installer.exe
   7z x -y -o"$stage/s2" "$stage/s1/updater.7z" '*_chrome_installer.exe' -r > "$PEAR_WV/7z-$cpu-s2.log" 2>&1
   local ch_inst
   ch_inst=$(find "$stage/s2" -name '*_chrome_installer.exe' | head -1 || true)
-  [ -n "$ch_inst" ] || { echo "FAILED: *_chrome_installer.exe missing inside updater.7z ($cpu)" >&2; exit 1; }
+  [ -n "$ch_inst" ] || { echo "FAILED: *_chrome_installer.exe missing inside updater.7z ($cpu)" >&2; return 1; }
 
   # Stage 3: *_chrome_installer.exe -> chrome.7z
   7z x -y -o"$stage/s3" "$ch_inst" > "$PEAR_WV/7z-$cpu-s3.log" 2>&1 || true
   c7z=$(find "$stage/s3" -iname '*.7z' | head -1 || true)
-  [ -n "$c7z" ] || { echo "FAILED: embedded chrome.7z missing ($cpu)" >&2; exit 1; }
+  [ -n "$c7z" ] || { echo "FAILED: embedded chrome.7z missing ($cpu)" >&2; return 1; }
 
   # Stage 4: chrome.7z -> Chrome-bin/*/WidevineCdm/* + chrome.dll (for official API key)
   7z x -y -o"$stage/s4" "$c7z" 'Chrome-bin/*/WidevineCdm/*' 'Chrome-bin/*/chrome.dll' > "$PEAR_WV/7z-$cpu-s4.log" 2>&1
   wv_src=$(find "$stage/s4" -maxdepth 4 -type d -name WidevineCdm | head -1 || true)
-  [ -n "$wv_src" ] || { echo "FAILED: WidevineCdm directory missing from $cpu archive" >&2; exit 1; }
+  [ -n "$wv_src" ] || { echo "FAILED: WidevineCdm directory missing from $cpu archive" >&2; return 1; }
   local chrome_dll api_key
   chrome_dll=$(find "$stage/s4" -maxdepth 4 -type f -name 'chrome.dll' | head -1 || true)
-  [ -n "$chrome_dll" ] || { echo "FAILED: chrome.dll missing from $cpu archive" >&2; exit 1; }
+  [ -n "$chrome_dll" ] || { echo "FAILED: chrome.dll missing from $cpu archive" >&2; return 1; }
   api_key=$(python3 - "$chrome_dll" <<'PYEOF'
 import re, sys
 data = open(sys.argv[1], "rb").read()

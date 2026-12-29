@@ -241,6 +241,11 @@ cat "$PEAR_DIST/manifest.json"
 PEAR_P12="$PEAR_ROOT/signing/pearsign.p12"
 PEAR_PASS_FILE="$PEAR_ROOT/signing/pearsign.pass"
 if [ -f "$PEAR_P12" ] && [ -f "$PEAR_PASS_FILE" ]; then
+  PEAR_PASS_MODE=$(stat -c '%a' "$PEAR_PASS_FILE" 2>/dev/null || stat -f '%Lp' "$PEAR_PASS_FILE" 2>/dev/null || echo "")
+  case "$PEAR_PASS_MODE" in
+    400|600) ;;
+    *) echo "FATAL: $PEAR_PASS_FILE must be chmod 400 or 600 (got ${PEAR_PASS_MODE:-unknown})" >&2; exit 1 ;;
+  esac
   PEAR_SIG_TMP=$(mktemp -d)
   trap 'rm -rf "${PEAR_SIG_TMP:-}"' EXIT INT TERM
   chmod 700 "$PEAR_SIG_TMP"

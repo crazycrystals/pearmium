@@ -42,7 +42,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/webui/pearmium_containers_ui.h
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,281 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -176,14 +176,19 @@ new file mode 100644
 +    }
 +    std::string name;
 +    base::TrimWhitespaceASCII(args[1].GetString(), base::TRIM_ALL, &name);
++    bool ok = false;
 +    if (IsSafeContainerName(name)) {
 +      auto list = LoadContainers();
-+      list.push_back(containers::mojom::Container::New(
-+          base::Uuid::GenerateRandomV4().AsLowercaseString(), name,
-+          containers::mojom::Icon::kPersonal, HexToColor(args[2].GetString())));
-+      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++      if (list.size() < 64) {
++        list.push_back(containers::mojom::Container::New(
++            base::Uuid::GenerateRandomV4().AsLowercaseString(), name,
++            containers::mojom::Icon::kPersonal,
++            HexToColor(args[2].GetString())));
++        containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++        ok = true;
++      }
 +    }
-+    ResolveJavascriptCallback(args[0], base::Value(true));
++    ResolveJavascriptCallback(args[0], base::Value(ok));
 +  }
 +
 +  void HandleUpdate(const base::ListValue& args) {
@@ -195,18 +200,22 @@ new file mode 100644
 +    const std::string& id = args[1].GetString();
 +    std::string name;
 +    base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL, &name);
++    bool ok = false;
 +    if (IsSafeContainerName(name)) {
 +      auto list = LoadContainers();
 +      for (auto& c : list) {
 +        if (c && c->id == id) {
 +          c->name = name;
 +          c->background_color = HexToColor(args[3].GetString());
++          ok = true;
 +          break;
 +        }
 +      }
-+      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++      if (ok) {
++        containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
++      }
 +    }
-+    ResolveJavascriptCallback(args[0], base::Value(true));
++    ResolveJavascriptCallback(args[0], base::Value(ok));
 +  }
 +
 +  void HandleDelete(const base::ListValue& args) {

@@ -12,6 +12,7 @@
 #include "brave/browser/containers/containers_service_factory.h"
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
 #include "brave/components/containers/core/browser/containers_service.h"
+#include "brave/components/containers/core/browser/temporary_container.h"
 #include "brave/components/containers/core/common/features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "content/public/browser/storage_partition_config.h"
@@ -35,7 +36,8 @@ GetUsedContainerStoragePartitionConfigs(Profile* profile) {
                         [&](const std::string& id) {
                           return content::StoragePartitionConfig::Create(
                               profile, kContainersStoragePartitionDomain, id,
-                              profile->IsOffTheRecord());
+                              profile->IsOffTheRecord() ||
+                                  IsTemporaryContainerId(id));
                         });
 }
 

@@ -41,7 +41,7 @@ else
 fi
 
 if [ -n "$PEAR_ID" ]; then
-  /usr/bin/codesign --force --sign "$PEAR_ID" "$PEAR_APP"
+  /usr/bin/codesign --force --options runtime --sign "$PEAR_ID" "$PEAR_APP"
 else
   /usr/bin/codesign --force --sign - "$PEAR_APP"
 fi

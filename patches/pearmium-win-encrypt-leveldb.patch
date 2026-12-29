@@ -846,14 +846,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1719,24 @@
+@@ -996,6 +1719,23 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
 +  uint8_t key[kPearKeySize] = {};
 +  if (ShouldEncryptLevelDBPath(fname)) {
-+    WaitForPearEncryptionKey();
-+    if (GetPearEncryptionKey(key)) {
++    if (WaitForPearEncryptionKey(key)) {
 +      if (UsePearBlockFormat(fname)) {
 +        *result = new EncryptedBlockWritableFile(
 +            fname, std::move(open_result.value()), key);
@@ -871,14 +870,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1740,39 @@
+@@ -1005,6 +1740,38 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
 +  uint8_t key[kPearKeySize] = {};
 +  if (ShouldEncryptLevelDBPath(fname) && !UsePearBlockFormat(fname)) {
-+    WaitForPearEncryptionKey();
-+    if (!GetPearEncryptionKey(key)) {
++    if (!WaitForPearEncryptionKey(key)) {
 +      return MakeIOError(fname, "LevelDB encryption key unavailable",
 +                         kNewAppendableFile,
 +                         base::File::FILE_ERROR_ACCESS_DENIED);
@@ -933,14 +931,15 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #if !BUILDFLAG(IS_ANDROID)
    void SetDataDirectory(
        const base::FilePath& path,
-@@ -74,6 +839,13 @@
+@@ -74,6 +839,14 @@
        mojo::PendingReceiver<mojom::Directory> receiver);
  #endif
  
 +#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-+  // Pearmium: Defer Local/Session Storage open until SetEncryptionKey arrives
-+  // (all-zero 32-byte key signals encryption unavailable/disabled).
++  // Pearmium: Defer Local/Session Storage open until SetEncryptionKey arrives.
++  // An all-zero 32-byte key signals fail-closed key unavailability.
 +  bool encryption_key_ready_ = false;
++  bool encryption_key_failed_ = false;
 +  std::vector<base::OnceClosure> pending_storage_opens_;
 +#endif
 +
@@ -949,7 +948,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
 --- a/components/services/storage/storage_service_impl.cc
 +++ b/components/services/storage/storage_service_impl.cc
-@@ -82,6 +854,31 @@
+@@ -82,6 +854,36 @@
    StorageAreaImpl::EnableAggressiveCommitDelay();
  }
  
@@ -969,11 +968,16 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 +  if (!all_zero && !encryption_key_ready_) {
 +    encryption_key_ready_ = true;
++    encryption_key_failed_ = false;
 +    std::vector<base::OnceClosure> pending = std::move(pending_storage_opens_);
 +    pending_storage_opens_.clear();
 +    for (auto& cb : pending) {
 +      std::move(cb).Run();
 +    }
++  } else if (all_zero && !encryption_key_ready_) {
++    // Fail closed without hanging pending Mojo receivers indefinitely.
++    encryption_key_failed_ = true;
++    pending_storage_opens_.clear();
 +  }
 +#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
 +}
@@ -981,11 +985,14 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #if !BUILDFLAG(IS_ANDROID)
  void StorageServiceImpl::SetDataDirectory(
      const base::FilePath& path,
-@@ -111,6 +906,15 @@
+@@ -111,6 +906,18 @@
  void StorageServiceImpl::BindLocalStorageControl(
      const std::optional<base::FilePath>& path,
      mojo::PendingReceiver<mojom::LocalStorageControl> receiver) {
 +#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++  if (encryption_key_failed_) {
++    return;
++  }
 +  if (!encryption_key_ready_) {
 +    pending_storage_opens_.push_back(
 +        base::BindOnce(&StorageServiceImpl::BindLocalStorageControl,
@@ -997,11 +1004,14 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (path.has_value()) {
      if (!path->IsAbsolute()) {
        // Refuse to bind LocalStorage for relative paths.
-@@ -140,6 +944,15 @@
+@@ -140,6 +944,18 @@
      const std::optional<base::FilePath>& path,
      bool clear_on_open,
      mojo::PendingReceiver<mojom::SessionStorageControl> receiver) {
 +#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
++  if (encryption_key_failed_) {
++    return;
++  }
 +  if (!encryption_key_ready_) {
 +    pending_storage_opens_.push_back(
 +        base::BindOnce(&StorageServiceImpl::BindSessionStorageControl,

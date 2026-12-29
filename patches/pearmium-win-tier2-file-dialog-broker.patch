@@ -513,7 +513,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      return false;
 +    }
 +    std::wstring canon_dir(dir_buf, dir_len);
-+    if (canon_dir.rfind(L"\\?\", 0) == 0) {
++    if (canon_dir.rfind(L"\\\\?\\", 0) == 0) {
 +      canon_dir.erase(0, 4);
 +    }
 +    canonical_downloads_dir = base::FilePath(canon_dir);

@@ -56,6 +56,14 @@ pear_heartbeat() {
 }
 trap pear_heartbeat EXIT
 
+# Atomic flock guard against overlapping fetch/patch/build/package runs.
+exec 9>"$PEAR_STATE/build.lock"
+if ! flock -n 9; then
+  echo "another Pearmium build holds $PEAR_STATE/build.lock - exiting without changes"
+  PEAR_OUTCOME="skipped-build-in-progress"
+  exit 0
+fi
+
 # Refuse to overlap an active manual/scheduled build (moving $PEAR_SRC breaks running ninja).
 if pgrep -f '[0]6-build.sh' >/dev/null 2>&1 || pgrep -f '[n]inja -C' >/dev/null 2>&1; then
   echo "a build is already in progress:"

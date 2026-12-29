@@ -36,6 +36,12 @@ fi
 if command -v codesign >/dev/null 2>&1; then
   echo "=== verifying DMG code signature ==="
   codesign --verify --verbose=2 "$PEAR_DMG"
+elif [ -z "${PEAR_DMG_SHA256:-}" ]; then
+  if [ "${PEAR_ALLOW_UNVERIFIED_DMG:-0}" != "1" ]; then
+    echo "FATAL: codesign unavailable on Linux; set PEAR_DMG_SHA256 (or PEAR_ALLOW_UNVERIFIED_DMG=1 for initial hash capture)" >&2
+    exit 1
+  fi
+  echo "WARN: proceeding with unverified DMG (PEAR_ALLOW_UNVERIFIED_DMG=1)" >&2
 fi
 sha256sum "$PEAR_DMG" > "$PEAR_DMG.sha256.tmp" && mv -f "$PEAR_DMG.sha256.tmp" "$PEAR_DMG.sha256"
 ls -lh "$PEAR_DMG"
@@ -54,6 +60,7 @@ find "$PEAR_WV/extract" -maxdepth 2 | head -20
 PEAR_HFS=$(find "$PEAR_WV/extract" -maxdepth 2 -iname '*.hfs' -o -maxdepth 2 -iname '*.hfsx' | head -1 || true)
 if [ -n "$PEAR_HFS" ]; then
   echo "=== stage2: unpacking $PEAR_HFS ==="
+  rm -rf "$PEAR_WV/extract2"
   7z x -y -o"$PEAR_WV/extract2" "$PEAR_HFS" > "$PEAR_WV/7z-stage2.log" 2>&1 || true
 fi
 

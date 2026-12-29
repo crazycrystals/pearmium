@@ -52,9 +52,9 @@ if [ -n "${PEAR_INSTALL_DIR:-}" ]; then
     /*)
       case "$PEAR_INSTALL_DIR" in
         *"/.."*|*"../"*|*"
-"*) PEAR_INSTALL_DIR="" ;;
+"*) echo "ERROR: invalid PEAR_INSTALL_DIR in $PEAR_CONF" >&2; exit 1 ;;
       esac ;;
-    *) PEAR_INSTALL_DIR="" ;;
+    *) echo "ERROR: invalid PEAR_INSTALL_DIR in $PEAR_CONF" >&2; exit 1 ;;
   esac
 fi
 if [ -n "${PEAR_PROFILE_DIR:-}" ]; then
@@ -87,13 +87,17 @@ pear_lock() {
   case "$max" in ''|*[!0-9]*) max=0 ;; esac
   while ! mkdir "$PEAR_LOCK" 2>/dev/null; do
     holder=$(cat "$PEAR_LOCK/pid" 2>/dev/null || echo)
+    case "$holder" in ''|*[!0-9]*) holder="" ;; esac
     mtime=$(stat -f %m "$PEAR_LOCK" 2>/dev/null || date +%s)
     age=$(( $(date +%s) - mtime ))
-    # Steal it if its owner is gone, or if it is older than any real run can be
+    # Steal it atomically if its owner is gone, or if it is older than any real run can be
     # (curl caps an artifact attempt at 30 min, and retries twice).
     if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } || [ "$age" -gt 10800 ]; then
-      pear_warn "removing stale updater lock (pid ${holder:-?}, ${age}s old)"
-      rm -rf "$PEAR_LOCK"
+      local stale="$PEAR_LOCK.stale.$$"
+      if mv "$PEAR_LOCK" "$stale" 2>/dev/null; then
+        pear_warn "removing stale updater lock (pid ${holder:-?}, ${age}s old)"
+        rm -rf "$stale"
+      fi
       continue
     fi
     if [ "$waited" -ge "$max" ]; then
@@ -190,13 +194,14 @@ pear_fetch_status()   { pear_curl "$PEAR_BASEURL/status.json"; }
 
 # Resumable artifact download; caller verifies sha256 before promoting .part.
 pear_fetch_artifact() {
-  local pear_rc
-  /usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - --max-time 1800 --retry 2 --retry-delay 3 \
-    -o "$2" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$1"
+  local pear_rc pear_http
+  pear_http=$(/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -C - --max-time 1800 --retry 2 --retry-delay 3 \
+    -w '%{http_code}' -o "$2" "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$1")
   pear_rc=$?
-  # Let sha256 handle partial/416 cases (curl 22 = HTTP 416 already complete, 33 = range unsupported).
+  # Only treat curl rc 22 as resumable-complete when HTTP status is 416; fail on 404/403/5xx.
   case "$pear_rc" in
-    0|22|33) return 0 ;;
+    0|33) return 0 ;;
+    22) [ "$pear_http" = "416" ] && return 0; return 22 ;;
     *) return "$pear_rc" ;;
   esac
 }
@@ -782,12 +787,19 @@ pear_say "sha256 verified"
 PEAR_EXTRACT_DIR=$(mktemp -d "$PEAR_STAGE/extract.XXXXXX")
 if [ "$PEAR_USE_ZIP" = "1" ]; then
   if ! /usr/bin/python3 - "$PEAR_STAGE/$PEAR_FILE" <<'PYZIP'
-import sys, zipfile
+import posixpath, stat, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:
     for info in zf.infolist():
         name = info.filename
         if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
             raise SystemExit(f"unsafe zip path: {name}")
+        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+            target = zf.read(info).decode("utf-8", errors="surrogateescape")
+            if target.startswith("/") or target.startswith("\\"):
+                raise SystemExit(f"unsafe absolute zip symlink: {name} -> {target}")
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+            if resolved == ".." or resolved.startswith("../"):
+                raise SystemExit(f"unsafe escaping zip symlink: {name} -> {target}")
 PYZIP
   then
     rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
@@ -798,13 +810,22 @@ PYZIP
     pear_warn "extraction failed"; exit 1
   fi
 else
-  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar -tf - | /usr/bin/python3 -c '
-import sys
-for line in sys.stdin:
-    name = line.rstrip("\r\n")
-    if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
-        raise SystemExit(1)
-'
+  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | /usr/bin/python3 - <<'PYTAR'
+import posixpath, sys, tarfile
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
+    for m in tf:
+        name = m.name
+        if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
+            raise SystemExit(f"unsafe tar path: {name}")
+        if m.issym() or m.islnk():
+            target = m.linkname
+            if target.startswith("/") or target.startswith("\\"):
+                raise SystemExit(f"unsafe absolute tar link: {name} -> {target}")
+            base = "" if m.islnk() else posixpath.dirname(name)
+            resolved = posixpath.normpath(posixpath.join(base, target))
+            if resolved == ".." or resolved.startswith("../"):
+                raise SystemExit(f"unsafe escaping tar link: {name} -> {target}")
+PYTAR
   then
     rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
     pear_warn "archive failed entry validation"; exit 1
@@ -919,10 +940,17 @@ if [ -n "$PEAR_BAD_ENT" ]; then
   pear_warn "refusing to install"
   exit 1
 fi
-if /usr/bin/codesign -dv "$PEAR_STAGE/$PEAR_APP_NAME" 2>&1 | grep -q 'flags=.*runtime'; then
-  pear_say "Hardened Runtime is active on $PEAR_APP_NAME"
+PEAR_NO_RUNTIME=""
+while IFS= read -r -d '' pear_rt_app; do
+  [ -d "$pear_rt_app" ] || continue
+  if ! /usr/bin/codesign -dv "$pear_rt_app" 2>&1 | grep -q 'flags=.*runtime'; then
+    PEAR_NO_RUNTIME="$PEAR_NO_RUNTIME$(basename "$pear_rt_app"); "
+  fi
+done < <(printf '%s\0' "$PEAR_STAGE/$PEAR_APP_NAME"; /usr/bin/find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
+if [ -z "$PEAR_NO_RUNTIME" ]; then
+  pear_say "Hardened Runtime is active on $PEAR_APP_NAME and helpers"
 else
-  pear_warn "Hardened Runtime flag is not set on $PEAR_APP_NAME - refusing to install"
+  pear_warn "Hardened Runtime flag missing on: $PEAR_NO_RUNTIME - refusing to install"
   exit 1
 fi
 

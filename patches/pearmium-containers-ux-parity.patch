@@ -996,7 +996,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
        base::DictValue d;
        d.Set("id", c->id);
        d.Set("name", c->name);
-@@ -171,10 +177,59 @@
+@@ -171,10 +177,63 @@
      }
      const std::string& id = args[1].GetString();
      auto list = LoadContainers();
@@ -1017,6 +1017,10 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 +      return;
 +    }
 +    const std::string& cid = args[1].GetString();
++    if (!containers::IsValidStoragePartitionKeyComponent(cid)) {
++      ResolveJavascriptCallback(args[0], base::Value(false));
++      return;
++    }
 +    const bool is_temp = containers::IsTemporaryContainerId(cid);
 +    bool known = is_temp;
 +    if (!known) {
@@ -1035,7 +1039,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 +        }
 +      }
 +    }
-+    ResolveJavascriptCallback(args[0], base::Value(true));
++    ResolveJavascriptCallback(args[0], base::Value(known));
 +  }
 +
 +  void HandleOpenTempTab(const base::ListValue& args) {

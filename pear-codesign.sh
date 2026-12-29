@@ -100,10 +100,13 @@ pear_codesign_bundle() {
 pear_verify_bundle() {
   local pear_app="$1"
   pear_say "verifying signature"
-  if /usr/bin/codesign --verify --deep --strict --verbose=2 "$pear_app" 2>&1 | sed 's/^/    /'; then
+  local pear_verify_rc=0
+  /usr/bin/codesign --verify --deep --strict --verbose=2 "$pear_app" 2>&1 | sed 's/^/    /' || pear_verify_rc=1
+  if [ "$pear_verify_rc" -eq 0 ] && [ "${PIPESTATUS[0]:-0}" -eq 0 ]; then
     pear_say "signature verifies"
   else
     pear_warn "codesign --verify reported issues (review output above)"
+    return 1
   fi
   pear_say "architecture:"
   local pear_exe_name

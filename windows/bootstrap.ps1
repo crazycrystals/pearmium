@@ -14,9 +14,13 @@ $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]:
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   Write-Host 'Pearmium installs for all users and needs administrator rights...'
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  $cmd = "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '$PEAR_SELF_URL' | iex"
   try {
-    Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('"{0}"' -f $cmd))
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+      Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
+    } else {
+      $cmd = "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '$PEAR_SELF_URL' | iex"
+      Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('"{0}"' -f $cmd))
+    }
   } catch { Write-Host 'Administrator rights were not granted; nothing was installed.' }
   return
 }
@@ -49,6 +53,7 @@ try {
   $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
   if ($exp -lt [datetimeoffset]::UtcNow) { throw "manifest expired at $($p.expires_at)" }
   if (-not $p.PSObject.Properties['built_at'] -or -not $p.built_at) { throw 'manifest missing required built_at field' }
+  [void][datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
   if ($p.top -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$' -or $p.top -match '\.\.' -or $p.filename -ne ($p.top + '.zip')) { throw 'manifest names have an unexpected shape' }
   if ($p.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'manifest sha256 has an unexpected shape' }
   Write-Host "Pearmium $($p.version): signature verified"
@@ -166,6 +171,7 @@ try {
   $instRc = $LASTEXITCODE
   Remove-Item -LiteralPath $boot -Recurse -Force -ErrorAction SilentlyContinue
   if ($instRc -ne 0) { throw "installer exited with code $instRc" }
+  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 } catch {
   Write-Host "INSTALL FAILED: $($_.Exception.Message)"
 }

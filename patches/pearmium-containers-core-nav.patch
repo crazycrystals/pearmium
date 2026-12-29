@@ -10,7 +10,7 @@ diff --git a/chrome/browser/ui/pearmium_container_utils.h b/chrome/browser/ui/pe
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/pearmium_container_utils.h
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,224 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -212,8 +212,13 @@ new file mode 100644
 +  nav.disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
 +  nav.initiator_origin = url::Origin();
 +  if (!container_id.empty()) {
-+    nav.storage_partition_config =
++    auto config =
 +        MakeContainerPartitionConfig(profile, container_id, is_temporary);
++    if (!config.has_value()) {
++      // Fail closed rather than silently falling back to the default partition.
++      return;
++    }
++    nav.storage_partition_config = std::move(config);
 +  }
 +  Navigate(&nav);
 +}
@@ -369,7 +374,7 @@ diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/b
 +      base::FeatureList::IsEnabled(containers::features::kContainers)) {
 +    const std::string cid =
 +        containers::GetContainerIdForWebContents(tab->GetContents());
-+    if (!cid.empty()) {
++    if (!cid.empty() && !containers::IsTemporaryContainerId(cid)) {
 +      extra_data["pearmium.container_id"] = cid;
 +    }
 +  }
@@ -469,7 +474,7 @@ diff --git a/chrome/browser/sessions/session_service.cc b/chrome/browser/session
 +#if BUILDFLAG(ENABLE_CONTAINERS)
 +  if (base::FeatureList::IsEnabled(containers::features::kContainers)) {
 +    const std::string cid = containers::GetContainerIdForWebContents(tab);
-+    if (!cid.empty()) {
++    if (!cid.empty() && !containers::IsTemporaryContainerId(cid)) {
 +      command_storage_manager()->AppendRebuildCommand(
 +          sessions::CreateAddTabExtraDataCommand(
 +              session_id, "pearmium.container_id", cid));

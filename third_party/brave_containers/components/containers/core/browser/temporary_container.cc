@@ -76,10 +76,20 @@ SkColor PickTemporaryContainerBackground() {
 }  // namespace
 
 bool IsTemporaryContainerId(std::string_view container_id) {
-  // Temporary container ids are prefixed with "t-" and should have the actual
-  // id after the prefix.
-  return container_id.size() > kTemporaryContainerIdPrefix.size() &&
-         container_id.starts_with(kTemporaryContainerIdPrefix);
+  // Temporary container ids are prefixed with "t-" and must only contain safe
+  // storage-partition characters (alphanumeric or hyphen) after the prefix.
+  if (container_id.size() <= kTemporaryContainerIdPrefix.size() ||
+      container_id.size() > 64 ||
+      !container_id.starts_with(kTemporaryContainerIdPrefix)) {
+    return false;
+  }
+  for (char c : container_id) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-')) {
+      return false;
+    }
+  }
+  return true;
 }
 
 mojom::ContainerPtr CreateTemporaryContainer(

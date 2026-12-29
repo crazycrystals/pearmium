@@ -233,6 +233,17 @@ function Pear-SecureDataDir {
       Set-Acl -LiteralPath $child.FullName -AclObject $bsAcl
       continue
     }
+    $childOwnerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($childOwnerSid -ne 'S-1-5-18' -and $childOwnerSid -ne 'S-1-5-32-544') {
+      throw "refusing pre-existing $($child.Name) not owned by SYSTEM/Administrators (owner=$childOwnerSid)"
+    }
+    if (-not $child.PSIsContainer) {
+      $fsutil = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+      $links = @(& $fsutil hardlink list $child.FullName 2>$null | Where-Object { $_.Trim() -ne '' })
+      if ($LASTEXITCODE -ne 0 -or $links.Count -gt 1) {
+        throw "refusing multi-link file inside data dir: $($child.FullName)"
+      }
+    }
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
     & $icacls $child.FullName /setowner $ownerArg /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed on $($child.FullName) (exit $LASTEXITCODE)" }
@@ -662,7 +673,12 @@ function Pear-EnsurePolicies {
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ExtensionSettings')) -and
             ((& $getVal 'SOFTWARE\Policies\Chromium' 'ProxyMode') -eq [string]$wantProxy) -and
             ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium' 'ProxySettings')) -and
-            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '1'))
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '1')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '2')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '3')) -and
+            ($null -ne (& $getVal 'SOFTWARE\Policies\Chromium\URLBlocklist' '4')) -and
+            ($null -eq (& $getVal 'SOFTWARE\Policies\Chromium\PolicyListMultipleSourceMergeList' '1')) -and
+            ($null -eq (& $getVal 'SOFTWARE\Policies\Chromium\PolicyDictionaryMultipleSourceMergeList' '1'))
     } finally {
       $hklm.Close()
     }
@@ -726,7 +742,10 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   Pear-Log "updating updater files in $PEAR_UPD..."
   foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PEAR_APP 'updater') -File) {
     if ($f.Name -like '*.ps1' -or $f.Name -eq 'pear-launch.exe') {
-      try { Pear-ReplaceFile $f.FullName (Join-Path $PEAR_UPD $f.Name) }
+      try {
+        if ($f.Name -eq 'pear-launch.exe') { Pear-VerifyPinnedAuthenticode $f.FullName }
+        Pear-ReplaceFile $f.FullName (Join-Path $PEAR_UPD $f.Name)
+      }
       catch { Pear-Log "WARN: could not update $($f.Name): $($_.Exception.Message)" }
     }
   }

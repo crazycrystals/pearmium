@@ -291,8 +291,12 @@ echo
 echo "############ BRANDING ############"
 # Idempotent sed branding (overrides Trivalent's PRODUCT_FULLNAME=Trivalent).
 PEAR_BRAND="${PEAR_BRAND:-Pearmium}"
+if ! printf '%s' "$PEAR_BRAND" | grep -Eq '^[A-Za-z0-9._ -]+$'; then
+  echo "PEAR_BRAND must match ^[A-Za-z0-9._ -]+$" >&2; exit 1
+fi
 PEAR_AUTHORS="${PEAR_AUTHORS:-Crystals, Claude Opus 5.5, Claude Opus 4.6, Claude Opus 5.0}"
-case "$PEAR_AUTHORS" in *'&'*|*'|'*|*'\'*|*'"'*|*'<'*|*'>'*) echo "PEAR_AUTHORS must not contain & | \\ \" < >" >&2; exit 1 ;; esac
+case "$PEAR_AUTHORS" in *'&'*|*'|'*|*'\'*|*'"'*|*'<'*|*'>'*|*"
+"*) echo "PEAR_AUTHORS must not contain & | \\ \" < > or newline" >&2; exit 1 ;; esac
 echo "  brand name: $PEAR_BRAND"
 
 # --- 1. channel string shown in chrome://version -------------------------

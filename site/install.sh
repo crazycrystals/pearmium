@@ -254,12 +254,19 @@ say "    sha256 verified"
 say "[3/6] extracting and verifying code signature"
 mkdir -p "$PEAR_TMP/unpack"
 /usr/bin/python3 - "$PEAR_TMP/$PEAR_ZIP" <<'PYZIP' || die "archive failed entry validation"
-import sys, zipfile
+import posixpath, stat, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:
     for info in zf.infolist():
         name = info.filename
         if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
             raise SystemExit(f"unsafe zip path: {name}")
+        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+            target = zf.read(info).decode("utf-8", errors="surrogateescape")
+            if target.startswith("/") or target.startswith("\\"):
+                raise SystemExit(f"unsafe absolute zip symlink: {name} -> {target}")
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+            if resolved == ".." or resolved.startswith("../"):
+                raise SystemExit(f"unsafe escaping zip symlink: {name} -> {target}")
 PYZIP
 /usr/bin/ditto -xk "$PEAR_TMP/$PEAR_ZIP" "$PEAR_TMP/unpack" \
   || die "extraction with ditto failed"
@@ -326,8 +333,11 @@ while IFS= read -r -d '' pear_check_app; do
   done
 done < <(printf '%s\0' "$PEAR_STAGE_APP"; /usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
 [ -z "$PEAR_BAD_ENT" ] || die "bundle contains forbidden entitlements: $PEAR_BAD_ENT"
-/usr/bin/codesign -dv "$PEAR_STAGE_APP" 2>&1 | /usr/bin/grep -q 'flags=.*runtime' \
-  || die "Hardened Runtime flag is not set on $PEAR_APP_NAME"
+while IFS= read -r -d '' pear_rt_app; do
+  [ -d "$pear_rt_app" ] || continue
+  /usr/bin/codesign -dv "$pear_rt_app" 2>&1 | /usr/bin/grep -q 'flags=.*runtime' \
+    || die "Hardened Runtime flag is not set on $(basename "$pear_rt_app")"
+done < <(printf '%s\0' "$PEAR_STAGE_APP"; /usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
 
 PEAR_GOT_PROFILE=$(/usr/bin/defaults read "$PEAR_STAGE_APP/Contents/Info" CrProductDirName 2>/dev/null || echo "")
 [ "$PEAR_GOT_PROFILE" = "$PEAR_PROFILE_DIR" ] \

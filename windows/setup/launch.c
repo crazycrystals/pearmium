@@ -159,7 +159,9 @@ static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
   BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
   PACL dacl = NULL;
   PSID owner = NULL;
+  PSID group = NULL;
   BOOL owner_defaulted = FALSE;
+  BOOL group_defaulted = FALSE;
   int ok = 0;
   if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) &&
       dacl_present &&
@@ -167,7 +169,12 @@ static int apply_sddl_to_dir(const wchar_t* path, const wchar_t* sddl) {
     SECURITY_INFORMATION sec_info = OWNER_SECURITY_INFORMATION |
                                     DACL_SECURITY_INFORMATION |
                                     PROTECTED_DACL_SECURITY_INFORMATION;
-    if (SetSecurityInfo(h, SE_FILE_OBJECT, sec_info, owner, NULL, dacl, NULL) ==
+    if (GetSecurityDescriptorGroup(sd, &group, &group_defaulted) && group) {
+      sec_info |= GROUP_SECURITY_INFORMATION;
+    } else {
+      group = NULL;
+    }
+    if (SetSecurityInfo(h, SE_FILE_OBJECT, sec_info, owner, group, dacl, NULL) ==
         ERROR_SUCCESS) {
       ok = 1;
     }
@@ -316,8 +323,10 @@ static int secure_unexpected_subtree(const wchar_t* dir_path,
     return 1;
   WIN32_FIND_DATAW ffd;
   HANDLE hFind = FindFirstFileW(pattern, &ffd);
-  if (hFind == INVALID_HANDLE_VALUE)
-    return 0;
+  if (hFind == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND) ? 0 : 6;
+  }
   int rc = 0;
   do {
     if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0)
@@ -338,6 +347,41 @@ static int secure_unexpected_subtree(const wchar_t* dir_path,
     }
     if (rc != 0)
       break;
+  } while (FindNextFileW(hFind, &ffd));
+  FindClose(hFind);
+  return rc;
+}
+
+static int check_subtree_no_reparse(const wchar_t* dir_path, int depth) {
+  if (depth > 16)
+    return 6;
+  wchar_t pattern[MAX_PATH];
+  if (swprintf_s(pattern, MAX_PATH, L"%ls\\*", dir_path) <= 0)
+    return 1;
+  WIN32_FIND_DATAW ffd;
+  HANDLE hFind = FindFirstFileW(pattern, &ffd);
+  if (hFind == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND) ? 0 : 6;
+  }
+  int rc = 0;
+  do {
+    if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0)
+      continue;
+    if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      rc = 6;
+      break;
+    }
+    if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      wchar_t child[MAX_PATH];
+      if (swprintf_s(child, MAX_PATH, L"%ls\\%ls", dir_path, ffd.cFileName) <= 0) {
+        rc = 1;
+        break;
+      }
+      rc = check_subtree_no_reparse(child, depth + 1);
+      if (rc != 0)
+        break;
+    }
   } while (FindNextFileW(hFind, &ffd));
   FindClose(hFind);
   return rc;
@@ -430,6 +474,8 @@ static int cmd_data_secure(void) {
                  L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag);
     }
     if (!apply_sddl_to_dir(sub, sddl_buf))
+      return 6;
+    if (check_subtree_no_reparse(sub, 0) != 0)
       return 6;
   }
 
@@ -524,7 +570,8 @@ static int cmd_data_log(void) {
   if (hCheck != INVALID_HANDLE_VALUE) {
     BY_HANDLE_FILE_INFORMATION fi;
     BOOL valid = check_handle_admin_owned_and_single_link(hCheck) &&
-                 GetFileInformationByHandle(hCheck, &fi);
+                 GetFileInformationByHandle(hCheck, &fi) &&
+                 (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
     CloseHandle(hCheck);
     if (!valid) {
       HeapFree(GetProcessHeap(), 0, buf);

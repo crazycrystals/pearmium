@@ -232,7 +232,8 @@ function Pear-DrainUpdaterLog([long]$offset) {
     $fs = [IO.File]::Open($PEAR_SYSLOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try {
       [void]$fs.Seek($offset, [IO.SeekOrigin]::Begin)
-      $bytes = New-Object byte[] ([int]($len - $offset))
+      $chunkSize = [int][Math]::Min(65536L, ($len - $offset))
+      $bytes = New-Object byte[] $chunkSize
       $read = $fs.Read($bytes, 0, $bytes.Length)
       if ($read -le 0) { return $offset }
       $txt = [Text.Encoding]::ASCII.GetString($bytes, 0, $read)

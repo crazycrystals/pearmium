@@ -120,15 +120,21 @@ def load_signer():
 
 
 def resolve_baseurl():
+    url = None
     if os.environ.get("PEAR_BASEURL"):
-        return os.environ["PEAR_BASEURL"].rstrip("/")
-    lib_common = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "common.sh")
-    if os.path.isfile(lib_common):
-        r = subprocess.run(["bash", "-c", '. "$1" && printf "%s" "$PEAR_BASEURL"', "_", lib_common],
-                           capture_output=True, text=True, check=False)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip().rstrip("/")
-    return "https://pearmium.blobfox.org"
+        url = os.environ["PEAR_BASEURL"].rstrip("/")
+    else:
+        lib_common = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "common.sh")
+        if os.path.isfile(lib_common):
+            r = subprocess.run(["bash", "-c", '. "$1" && printf "%s" "$PEAR_BASEURL"', "_", lib_common],
+                               capture_output=True, text=True, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                url = r.stdout.strip().rstrip("/")
+    if not url:
+        url = "https://pearmium.blobfox.org"
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?", url):
+        raise SystemExit(f"FATAL: PEAR_BASEURL must be an https:// origin without path/metacharacters (got {url!r})")
+    return url
 
 
 def render_ps1(src_path, der_b64, baseurl):

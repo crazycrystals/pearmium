@@ -48,8 +48,9 @@ if ! printf '%s' "$PEAR_BASEURL" | /usr/bin/grep -Eq '^https://[A-Za-z0-9.-]+(:[
 fi
 PEAR_IDENTITY="${PEAR_IDENTITY:-$(pear_conf_get PEAR_IDENTITY)}"
 case "$PEAR_IDENTITY" in
-  *"'"*|*'"'*|*'$'*|*'`'*|*'\'*)
-    die "PEAR_IDENTITY contains disallowed shell metacharacters"
+  *"'"*|*'"'*|*'$'*|*'`'*|*'\'*|*"
+"*)
+    die "PEAR_IDENTITY contains disallowed shell metacharacters or newline"
     ;;
 esac
 say "endpoint: $PEAR_BASEURL (arch: $PEAR_ARCH)"
@@ -137,13 +138,14 @@ if xcrun --find swiftc > /dev/null 2>&1; then
     warn "    signing identity '${PEAR_IDENTITY:-<none>}' not found - signing ad-hoc"
   fi
   pear_build=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-updater.XXXXXX")
+  trap 'rm -rf "${pear_build:-}"' EXIT
   pear_build_log=$(mktemp "${TMPDIR:-/tmp}/pearmium-updater-log.XXXXXX")
   chmod 600 "$pear_build_log"
   if "$PEAR_SCRIPTS/updater-app/build.sh" "$pear_build" "$pear_sign_id" > "$pear_build_log" 2>&1; then
     # Never swap the bundle out from under a running instance: it may be in the
     # middle of a Restart & Update, with the browser already closed.
     for pear_i in $(seq 1 90); do
-      pgrep -f "$PEAR_HELPER_EXE" > /dev/null 2>&1 || break
+      pgrep -fx "$PEAR_HELPER_EXE" > /dev/null 2>&1 || break
       [ "$pear_i" = 1 ] && say "    waiting for a running Pearmium Updater to finish"
       sleep 2
     done

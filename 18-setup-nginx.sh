@@ -299,6 +299,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
     }
     location ~ "^/[A-Za-z0-9._/-]+\.app\.zip\$" {
         default_type application/zip;
@@ -307,6 +308,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;
+        add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
     }
 
     # Windows channel (/win/x64, /win/arm64, installer, redirects).
@@ -320,6 +322,7 @@ server {
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;
+            add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
         }
         location ~ "^/win/(x64|arm64)/manifest\.sig\.json\$" {
             default_type application/json;
@@ -328,6 +331,7 @@ server {
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;
+            add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
         }
         # The front doors (21-package-win.py). install.ps1 MUST be text/plain:
         # Invoke-RestMethod returns bytes, not a string, for other types, and
@@ -421,7 +425,7 @@ for path in /win/x64/manifest.json /win/arm64/manifest.json /win/install.ps1 /wi
   printf "  %-24s -> %s\n" "$path" "$code"
 done
 for cpu in x64 arm64; do
-  art_win=$(python3 -c "import json;print(json.load(open('$PEAR_DIST_WIN/$cpu/manifest.json'))['filename'])" 2>/dev/null || echo '')
+  art_win=$(python3 -c "import base64,json;e=json.load(open('$PEAR_DIST_WIN/$cpu/manifest.json'));p=json.loads(base64.b64decode(e['payload'])) if 'payload' in e else e;print(p.get('filename',''))" 2>/dev/null || echo '')
   if [ -n "$art_win" ]; then
     code=$(curl -s -o /dev/null -w '%{http_code}' -r 0-1023 "http://127.0.0.1/win/$cpu/$art_win" || echo ERR)
     printf "  %-24s -> %s (ranged probe win-%s)\n" "artifact-win-$cpu" "$code" "$cpu"

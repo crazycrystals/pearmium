@@ -353,7 +353,7 @@ function Pear-ApplyMachineConfig([System.Collections.IDictionary]$cfg, [switch]$
 
   if ($t2 -ne $prevT2 -or ($t2 -eq 1 -and -not $prevT2Sid)) {
     $inst = Pear-GetInstallScript
-    if ($InvokeTier2Helper -and $inst) {
+    if ($InvokeTier2Helper -and $inst -and (Test-Path -LiteralPath (Join-Path $PEAR_ROOT 'Application'))) {
       $flag = if ($t2 -eq 1) { '-EnableDedicatedIdentity' } else { '-DisableDedicatedIdentity' }
       & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst $flag -NoPause | Out-Null
       if ($LASTEXITCODE -ne 0) {
@@ -455,15 +455,16 @@ function Pear-ImportAllConfig([string]$filePath) {
   if ($doc.schema -ne 1) { throw "Unsupported config schema '$($doc.schema)'." }
   if (-not $doc.machine) { throw "Config file is missing 'machine' section." }
 
+  $getField = { param($obj, $name, $def) if ($obj.PSObject.Properties[$name] -and $null -ne $obj.$name) { $obj.$name } else { $def } }
   $m = [ordered]@{}
-  $m['ExtensionPolicyMode'] = [string]$doc.machine.ExtensionPolicyMode
-  $m['AllowedExtensions'] = @($doc.machine.AllowedExtensions)
-  $m['AllowUnsafeFlags'] = [int]$doc.machine.AllowUnsafeFlags
-  $m['ProcessIsolationEnabled'] = [int]$doc.machine.ProcessIsolationEnabled
-  $m['DedicatedIdentityEnabled'] = [int]$doc.machine.DedicatedIdentityEnabled
-  $m['ProxyMode'] = [string]$doc.machine.ProxyMode
-  $m['AllowDowngrade'] = [int]$doc.machine.AllowDowngrade
-  $m['BaseUrl'] = if ($null -ne $doc.machine.BaseUrl) { [string]$doc.machine.BaseUrl } else { '' }
+  $m['ExtensionPolicyMode'] = [string](& $getField $doc.machine 'ExtensionPolicyMode' 'locked')
+  $m['AllowedExtensions'] = @(& $getField $doc.machine 'AllowedExtensions' @())
+  $m['AllowUnsafeFlags'] = [int](& $getField $doc.machine 'AllowUnsafeFlags' 0)
+  $m['ProcessIsolationEnabled'] = [int](& $getField $doc.machine 'ProcessIsolationEnabled' 1)
+  $m['DedicatedIdentityEnabled'] = [int](& $getField $doc.machine 'DedicatedIdentityEnabled' 0)
+  $m['ProxyMode'] = [string](& $getField $doc.machine 'ProxyMode' 'direct')
+  $m['AllowDowngrade'] = [int](& $getField $doc.machine 'AllowDowngrade' 0)
+  $m['BaseUrl'] = [string](& $getField $doc.machine 'BaseUrl' '')
   Pear-ApplyMachineConfig $m -InvokeTier2Helper
 
   if ($doc.PSObject.Properties['users'] -and $doc.users) {

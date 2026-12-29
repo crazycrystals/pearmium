@@ -248,6 +248,9 @@ public static class PearmiumLsaHelper {
   [DllImport("advapi32.dll", SetLastError = true)]
   static extern uint LsaStorePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, ref LSA_UNICODE_STRING PrivateData);
 
+  [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "LsaStorePrivateData")]
+  static extern uint LsaDeletePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, IntPtr PrivateData);
+
   [DllImport("advapi32.dll", SetLastError = true)]
   static extern uint LsaAddAccountRights(IntPtr PolicyHandle, byte[] AccountSid, LSA_UNICODE_STRING[] UserRights, uint CountOfRights);
 
@@ -278,6 +281,22 @@ public static class PearmiumLsaHelper {
       if (st != 0) throw new InvalidOperationException("LsaStorePrivateData failed: " + LsaNtStatusToWinError(st));
     } finally {
       Marshal.ZeroFreeGlobalAllocUnicode(v.Buffer);
+      Marshal.FreeHGlobal(k.Buffer);
+      LsaClose(policy);
+    }
+  }
+
+  public static void DeleteSecret(string keyName) {
+    var oa = new LSA_OBJECT_ATTRIBUTES();
+    oa.Length = (uint)Marshal.SizeOf(oa);
+    IntPtr policy;
+    uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, 0x00000004u, out policy);
+    if (st != 0) throw new InvalidOperationException("LsaOpenPolicy failed: " + LsaNtStatusToWinError(st));
+    LSA_UNICODE_STRING k = MakeLsaStr(keyName);
+    try {
+      st = LsaDeletePrivateData(policy, ref k, IntPtr.Zero);
+      if (st != 0 && st != 0xC0000034u) throw new InvalidOperationException("LsaDeletePrivateData failed: " + LsaNtStatusToWinError(st));
+    } finally {
       Marshal.FreeHGlobal(k.Buffer);
       LsaClose(policy);
     }
@@ -925,7 +944,7 @@ if ($Uninstall) {
     if ($RemoveDedicatedAccount) {
       try {
         Pear-EnsureLsaHelperType
-        [PearmiumLsaHelper]::StoreSecret($PEAR_TIER2_LSA_SECRET, '')
+        [PearmiumLsaHelper]::DeleteSecret($PEAR_TIER2_LSA_SECRET)
       } catch { }
       try { Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
       try { Remove-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue } catch { }
