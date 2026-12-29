@@ -77,7 +77,7 @@ int wmain(void) {
     return 1;
 
   HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(PEAR_SCRIPT_RES_ID),
-                            RT_RCDATA);
+                            MAKEINTRESOURCEW(10) /* RT_RCDATA */);
   if (!res) {
     fwprintf(stderr, L"PearmiumSetup: missing embedded installer script\n");
     return 1;
