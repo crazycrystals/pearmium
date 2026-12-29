@@ -44,7 +44,8 @@ pear_load_conf() {
 pear_load_conf "$PEAR_CONF"
 if [ -n "${PEAR_BASEURL:-}" ]; then
   if ! printf '%s' "$PEAR_BASEURL" | /usr/bin/grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
-    PEAR_BASEURL=""
+    echo "ERROR: invalid PEAR_BASEURL in $PEAR_CONF" >&2
+    exit 1
   fi
 fi
 if [ -n "${PEAR_INSTALL_DIR:-}" ]; then
@@ -906,7 +907,7 @@ pear_say "satisfies the pinned designated requirement (org.chromium.Chromium + o
 # Verify every Renderer/GPU helper carries allow-jit.
 PEAR_JIT_MISSING=""
 PEAR_JIT_OK=0
-while IFS= read -r pear_helper; do
+while IFS= read -r -d '' pear_helper; do
   [ -n "$pear_helper" ] || continue
   case "$(basename "$pear_helper")" in
     *Renderer*|*GPU*) ;;
@@ -920,9 +921,7 @@ while IFS= read -r pear_helper; do
   else
     PEAR_JIT_MISSING="$PEAR_JIT_MISSING$(basename "$pear_helper"); "
   fi
-done <<EOF
-$(find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
-EOF
+done < <(find "$PEAR_STAGE/$PEAR_APP_NAME/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
 if [ -n "$PEAR_JIT_MISSING" ]; then
   pear_warn "these renderer/GPU helpers are signed WITHOUT allow-jit: $PEAR_JIT_MISSING"
   pear_warn "the build box signed an incomplete entitlement set - refusing to install"
@@ -1050,7 +1049,7 @@ PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1)
 if [ -n "$PEAR_SMOKE" ] && printf '%s' "$PEAR_SMOKE" | grep -qF "$PEAR_VERSION"; then
   pear_say "smoke test OK: $PEAR_SMOKE"
   if [ -n "$PEAR_BUILT_AT" ] && [ ! -L "$PEAR_LAST_BUILT_FILE" ]; then
-    printf '%s\n' "$PEAR_BUILT_AT" > "$PEAR_LAST_BUILT_FILE.tmp" && chmod 600 "$PEAR_LAST_BUILT_FILE.tmp" && mv -f "$PEAR_LAST_BUILT_FILE.tmp" "$PEAR_LAST_BUILT_FILE"
+    pear_tmp_ts=$(mktemp "$PEAR_LOCAL/last-built-at.XXXXXX") && chmod 600 "$pear_tmp_ts" && printf '%s\n' "$PEAR_BUILT_AT" > "$pear_tmp_ts" && mv -f "$pear_tmp_ts" "$PEAR_LAST_BUILT_FILE"
   fi
   /usr/bin/touch "$PEAR_INSTALLED_APP" 2>/dev/null || true
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PEAR_INSTALLED_APP" >/dev/null 2>&1 || true

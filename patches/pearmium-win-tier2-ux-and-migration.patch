@@ -23,7 +23,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
  #include "base/win/scoped_com_initializer.h"
  #include "chrome/windows_services/service_program/process_wrl_module.h"
  #include "chrome/windows_services/service_program/service_delegate.h"
-@@ -389,6 +390,28 @@
+@@ -389,6 +390,30 @@
        !dacl.AddAllowedAce(Sids::Admins(), com_rights_execute_local) ||
        !dacl.AddAllowedAce(Sids::Interactive(), com_rights_execute_local)) {
      return E_ACCESSDENIED;
@@ -47,7 +47,9 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +    if (::ConvertStringSidToSidW(t2_sid_str.c_str(), &raw_sid)) {
 +      CSid t2_sid(static_cast<SID*>(raw_sid));
 +      ::LocalFree(raw_sid);
-+      dacl.AddAllowedAce(t2_sid, com_rights_execute_local);
++      if (!dacl.AddAllowedAce(t2_sid, com_rights_execute_local)) {
++        LOG(ERROR) << "Tier 2: AddAllowedAce failed for DedicatedIdentitySid";
++      }
 +    }
    }
  
@@ -84,7 +86,7 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
    std::wstring tier2_user_data_dir;
    std::wstring tier2_downloads_dir;
    std::wstring tier2_uploads_dir;
-@@ -588,6 +617,493 @@
+@@ -588,6 +617,495 @@
    return true;
  }
  
@@ -563,7 +565,9 @@ OURS. Applied AFTER pearmium-win-tier2-process-singleton.patch.
 +
 +  if (!CopyTreeWithoutReparsePoints(caller_token, src_user_data_dir,
 +                                    dst_user_data_dir)) {
-+    LOG(WARNING) << "Tier 2 migration: partial copy from " << src_user_data_dir;
++    LOG(WARNING) << "Tier 2 migration: partial copy from " << src_user_data_dir
++                 << "; will retry on next launch.";
++    return;
 +  }
 +  if (!RewrapAppBoundKeyForTier2(dst_local_state, caller_token,
 +                                 browser_token)) {

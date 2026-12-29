@@ -351,7 +351,7 @@ pear_fetch_tarball() {
   rm -rf "$PEAR_STAGE"
   mkdir -p "$PEAR_STAGE_SRC"
   # tarball root dir is chromium-<version>/ ; strip it into src/
-  XZ_OPT="-T0" tar --strip-components=1 -xJf "$PEAR_TARBALL" -C "$PEAR_STAGE_SRC"
+  XZ_OPT="-T0" tar --no-same-owner --no-same-permissions --strip-components=1 -xJf "$PEAR_TARBALL" -C "$PEAR_STAGE_SRC"
 }
 
 pear_prune_tarballs() {

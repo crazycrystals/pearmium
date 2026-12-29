@@ -229,7 +229,7 @@ function Pear-DrainUpdaterLog([long]$offset) {
     $len = (Get-Item -LiteralPath $PEAR_SYSLOG).Length
     if ($len -lt $offset) { $offset = 0L }
     if ($len -le $offset) { return $offset }
-    $fs = [IO.File]::Open($PEAR_SYSLOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $fs = [IO.File]::Open($PEAR_SYSLOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     try {
       [void]$fs.Seek($offset, [IO.SeekOrigin]::Begin)
       $chunkSize = [int][Math]::Min(65536L, ($len - $offset))

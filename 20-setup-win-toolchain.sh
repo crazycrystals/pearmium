@@ -84,10 +84,21 @@ ctx = ssl.create_default_context()
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 root_real = os.path.realpath(root)
 
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise RuntimeError(f"Refusing non-HTTPS redirect: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+opener = urllib.request.build_opener(
+    urllib.request.HTTPSHandler(context=ctx),
+    HttpsOnlyRedirectHandler(),
+)
+
 def fetch_bytes(u):
     if not u.startswith("https://"):
         raise RuntimeError(f"Refusing non-HTTPS URL: {u}")
-    with urllib.request.urlopen(u, timeout=60, context=ctx) as resp:
+    with opener.open(u, timeout=60) as resp:
         return resp.read()
 
 ch = json.loads(fetch_bytes(f"https://aka.ms/vs/{mv}/stable/channel"))
@@ -106,7 +117,9 @@ for pid in want:
         raise RuntimeError(f"Unsafe payload fileName: {q['fileName']}")
     f = os.path.join(out, fname)
     if not os.path.exists(f):
-        with urllib.request.urlopen(q["url"], timeout=120, context=ctx) as resp, open(f + ".tmp", "wb") as dst_f:
+        if not q["url"].startswith("https://"):
+            raise RuntimeError(f"Refusing non-HTTPS payload URL: {q['url']}")
+        with opener.open(q["url"], timeout=120) as resp, open(f + ".tmp", "wb") as dst_f:
             shutil.copyfileobj(resp, dst_f)
         os.replace(f + ".tmp", f)
     with open(f, "rb") as fh:

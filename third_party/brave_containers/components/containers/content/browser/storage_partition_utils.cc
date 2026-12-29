@@ -33,8 +33,12 @@ bool IsContainersStoragePartitionKey(std::string_view partition_domain,
 
 bool IsValidStoragePartitionKeyComponent(std::string_view component) {
   CHECK(base::FeatureList::IsEnabled(features::kContainers));
-  return !component.empty() && std::ranges::all_of(component, [](char c) {
-    return base::IsAsciiAlphaNumeric(c) || c == '-';
+  if (component.empty() || component.size() > 64 ||
+      component.find("..") != std::string_view::npos) {
+    return false;
+  }
+  return std::ranges::all_of(component, [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
   });
 }
 

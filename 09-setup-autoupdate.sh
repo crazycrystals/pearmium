@@ -138,7 +138,7 @@ if xcrun --find swiftc > /dev/null 2>&1; then
     warn "    signing identity '${PEAR_IDENTITY:-<none>}' not found - signing ad-hoc"
   fi
   pear_build=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-updater.XXXXXX")
-  trap 'rm -rf "${pear_build:-}"' EXIT
+  trap 'rm -rf "${pear_build:-}" "${pear_build_log:-}"' EXIT
   pear_build_log=$(mktemp "${TMPDIR:-/tmp}/pearmium-updater-log.XXXXXX")
   chmod 600 "$pear_build_log"
   if "$PEAR_SCRIPTS/updater-app/build.sh" "$pear_build" "$pear_sign_id" > "$pear_build_log" 2>&1; then

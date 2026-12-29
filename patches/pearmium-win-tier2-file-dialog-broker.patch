@@ -79,7 +79,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1407 @@
+@@ -2063,9 +2082,1409 @@
    return S_OK;
  }
  
@@ -395,7 +395,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +                                   FindExInfoBasic, &fd, FindExSearchNameMatch,
 +                                   nullptr, 0);
 +  if (find == INVALID_HANDLE_VALUE) {
-+    return true;
++    return ::GetLastError() == ERROR_FILE_NOT_FOUND;
 +  }
 +  absl::Cleanup close_find = [find] { ::FindClose(find); };
 +  do {
@@ -1142,11 +1142,10 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    {
 +      base::AutoLock state_lock(GetBrokerStateLock());
 +      base::DictValue state = LoadBrokerState(state_path);
-+      chosen = TakeBrokerEntry(state, "saves", req_target, /*remove=*/true);
++      chosen = TakeBrokerEntry(state, "saves", req_target, /*remove=*/false);
 +      if (const std::string* commit_dir = state.FindString("commit_dir")) {
 +        commit_dir_path = base::FilePath(base::UTF8ToWide(*commit_dir));
 +      }
-+      SaveBrokerState(state_path, state);
 +    }
 +    base::FilePath final_dest;
 +    {
@@ -1161,6 +1160,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    {
 +      base::AutoLock state_lock(GetBrokerStateLock());
 +      base::DictValue state = LoadBrokerState(state_path);
++      (void)TakeBrokerEntry(state, "saves", req_target, /*remove=*/true);
 +      PutBrokerEntry(state, "done", req_target, final_dest);
 +      SaveBrokerState(state_path, state);
 +    }
@@ -1178,7 +1178,9 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    if (resolved.empty()) {
 +      // Uncommitted Dropbox files lack broker-applied MOTW; never ShellExecute
 +      // them via open_item — downgrade to show_in_folder only.
-+      if (!IsStrictlyUnder(caller_dropbox, req_target)) {
++      if (!IsStrictlyUnder(downloads_dir, req_target) &&
++          !IsStrictlyUnder(uploads_dir, req_target) &&
++          !IsStrictlyUnder(caller_dropbox.Append(L"AppIcons"), req_target)) {
 +        return E_ACCESSDENIED;
 +      }
 +      resolved = req_target;
@@ -1747,7 +1749,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#endif  // CHROME_BROWSER_WIN_ISOLATED_BROWSER_TIER2_BROKER_H_
 --- /dev/null
 +++ b/chrome/browser/win/isolated_browser/tier2_broker.cc
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,176 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1895,8 +1897,13 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +}
 +
 +void OpenItemAsync(const base::FilePath& path) {
-+  PostBrokerAction(path == GetDropboxDownloadsDir() ? "open_downloads_folder"
-+                                                    : "open_item",
++  const base::FilePath downloads_dir =
++      GetDropboxDownloadsDir().StripTrailingSeparators();
++  const bool is_downloads_dir =
++      !downloads_dir.empty() &&
++      base::FilePath::CompareEqualIgnoreCase(
++          path.StripTrailingSeparators().value(), downloads_dir.value());
++  PostBrokerAction(is_downloads_dir ? "open_downloads_folder" : "open_item",
 +                   path);
 +}
 +

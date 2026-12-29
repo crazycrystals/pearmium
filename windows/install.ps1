@@ -469,6 +469,9 @@ function Pear-DisableDedicatedIdentity {
     Remove-ItemProperty -LiteralPath $appidKey -Name 'LaunchPermission' -ErrorAction SilentlyContinue
     Remove-ItemProperty -LiteralPath $appidKey -Name 'AccessPermission' -ErrorAction SilentlyContinue
   }
+  if (Get-Command Disable-LocalUser -ErrorAction SilentlyContinue) {
+    Disable-LocalUser -Name $PEAR_TIER2_USER -ErrorAction SilentlyContinue
+  }
 }
 
 function Pear-RemoveElevationServiceAndCom {
@@ -1061,7 +1064,18 @@ try {
   }
   Write-Host "Installing the Pearmium updater ($Cpu)..."
 
-  New-Item -ItemType Directory -Path $PEAR_UPD -Force | Out-Null
+  foreach ($checkDir in @($PEAR_INSTALL, $PEAR_UPD)) {
+    if (-not (Test-Path -LiteralPath $checkDir)) {
+      New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+    }
+    if (((Get-Item -LiteralPath $checkDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "refusing to use reparse point/junction: $checkDir"
+    }
+    $dirOwner = (Get-Acl -LiteralPath $checkDir).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($dirOwner -ne 'S-1-5-18' -and $dirOwner -ne 'S-1-5-32-544') {
+      throw "refusing install directory not owned by SYSTEM/Administrators: $checkDir (owner=$dirOwner)"
+    }
+  }
   foreach ($f in 'pear-updater.ps1', 'pear-notify.ps1', 'pear-manager.ps1', 'install.ps1', 'pear-launch.exe') {
     $src = Join-Path $PSScriptRoot $f
     $dst = Join-Path $PEAR_UPD $f

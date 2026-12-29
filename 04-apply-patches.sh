@@ -11,7 +11,7 @@ PEAR_TRIVALENT="${PEAR_TRIVALENT:-$PEAR_ROOT/trivalent}"
 PEAR_KNOWN="$PEAR_PATCHES/trivalent-known-patches.txt"
 PEAR_STAMP="$PEAR_SRC/.pear-patches-applied"
 # Must match Trivalent's _default_patch_fuzz for both forward apply and reverse check.
-PEAR_FUZZ="${PEAR_FUZZ:-0}"
+PEAR_FUZZ="${PEAR_FUZZ:-2}"
 
 # ---------------------------------------------------------------- exclusions
 pear_excluded() {

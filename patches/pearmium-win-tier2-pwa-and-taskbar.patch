@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,477 @@
+@@ -887,6 +914,516 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -378,8 +378,30 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  // SYSTEM-owned Tier 2 profile into AppIcons, then re-impersonate caller.
 +  ::RevertToSelf();
 +  base::FilePath ico_path;
++  std::string profile_dir = "Default";
++  {
++    constexpr std::wstring_view kProfFlag = L"--profile-directory=";
++    const std::wstring args_str(args);
++    const size_t pos = args_str.find(kProfFlag);
++    if (pos != std::wstring::npos) {
++      size_t start = pos + kProfFlag.size();
++      size_t end = std::wstring::npos;
++      if (start < args_str.size() && args_str[start] == L'"') {
++        ++start;
++        end = args_str.find(L'"', start);
++      } else {
++        end = args_str.find_first_of(L" \t", start);
++      }
++      const std::string cand = base::WideToUTF8(
++          end == std::wstring::npos ? args_str.substr(start)
++                                    : args_str.substr(start, end - start));
++      if (IsValidProfileDirName(cand)) {
++        profile_dir = cand;
++      }
++    }
++  }
 +  const bool exported = ExportPwaIconIfAvailable(
-+      user_data_dir, "Default", app_id, app_icons_dir, &ico_path);
++      user_data_dir, profile_dir, app_id, app_icons_dir, &ico_path);
 +  if (!::ImpersonateLoggedOnUser(imp_caller_token)) {
 +    return;
 +  }
@@ -412,9 +434,26 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +    return;
 +  }
 +  const DWORD existing_attrs = ::GetFileAttributesW(lnk_path.value().c_str());
-+  if (existing_attrs != INVALID_FILE_ATTRIBUTES &&
-+      (existing_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-+    return;
++  if (existing_attrs != INVALID_FILE_ATTRIBUTES) {
++    if ((existing_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++        (existing_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
++      return;
++    }
++    // Refuse to clobber an unrelated user shortcut on Desktop / Start Menu;
++    // only overwrite if it already targets Pearmium's chrome_proxy.exe.
++    Microsoft::WRL::ComPtr<IShellLinkW> existing_link;
++    Microsoft::WRL::ComPtr<IPersistFile> existing_pf;
++    wchar_t existing_target[MAX_PATH] = {};
++    if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr,
++                                  CLSCTX_INPROC_SERVER,
++                                  IID_PPV_ARGS(&existing_link))) ||
++        FAILED(existing_link.As(&existing_pf)) ||
++        FAILED(existing_pf->Load(lnk_path.value().c_str(), STGM_READ)) ||
++        FAILED(existing_link->GetPath(existing_target, MAX_PATH, nullptr, 0)) ||
++        !base::FilePath::CompareEqualIgnoreCase(existing_target,
++                                                chrome_proxy_exe.value())) {
++      return;
++    }
 +  }
 +  Microsoft::WRL::ComPtr<IShellLinkW> link;
 +  if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,

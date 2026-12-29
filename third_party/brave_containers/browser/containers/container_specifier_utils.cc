@@ -48,7 +48,8 @@ void DeserializeContainerSpecifier(const base::Value& value,
   }
 
   if (const std::string* container_id =
-          value.GetDict().FindString(kContainerIdKey)) {
+          value.GetDict().FindString(kContainerIdKey);
+      container_id && IsValidStoragePartitionKeyComponent(*container_id)) {
     container_specifier = ContainerId(*container_id);
   }
 }

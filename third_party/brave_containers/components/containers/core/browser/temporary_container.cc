@@ -80,12 +80,12 @@ bool IsTemporaryContainerId(std::string_view container_id) {
   // storage-partition characters (alphanumeric or hyphen) after the prefix.
   if (container_id.size() <= kTemporaryContainerIdPrefix.size() ||
       container_id.size() > 64 ||
+      container_id.find("..") != std::string_view::npos ||
       !container_id.starts_with(kTemporaryContainerIdPrefix)) {
     return false;
   }
   for (char c : container_id) {
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') || c == '-')) {
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
       return false;
     }
   }

@@ -617,7 +617,13 @@ func installAfterExit(appPath raw: String, pid: pid_t, version: String?, relaunc
       }
       if arg.hasPrefix("--profile-directory=") {
         let val = String(arg.dropFirst("--profile-directory=".count))
-        return !val.isEmpty && !val.contains("/") && !val.contains("\\") && !val.contains("..")
+        return !val.isEmpty && val.count <= 64 && !val.contains("..") &&
+          val.unicodeScalars.allSatisfy { sc in
+            (sc.value >= 0x30 && sc.value <= 0x39) ||
+            (sc.value >= 0x41 && sc.value <= 0x5A) ||
+            (sc.value >= 0x61 && sc.value <= 0x7A) ||
+            sc == "." || sc == "_" || sc == "-" || sc == " "
+          }
       }
       return false
     }

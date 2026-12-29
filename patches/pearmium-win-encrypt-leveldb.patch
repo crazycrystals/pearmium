@@ -55,13 +55,14 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  #include "base/files/file_error_or.h"
  #include "base/files/file_util.h"
  #include "base/format_macros.h"
-@@ -24,6 +33,9 @@
+@@ -24,6 +33,10 @@
  #include "base/notimplemented.h"
  #include "base/notreached.h"
  #include "base/process/process_metrics.h"
 +#include "base/rand_util.h"
 +#include "base/synchronization/waitable_event.h"
 +#include "crypto/aead.h"
++#include "third_party/boringssl/src/include/openssl/mem.h"
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
  #include "base/strings/string_util.h"
@@ -75,7 +76,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +142,690 @@
+@@ -128,6 +142,689 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -219,9 +220,8 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +}
 +
 +void PearCleanseBytes(uint8_t* ptr, size_t len) {
-+  volatile uint8_t* p = ptr;
-+  while (len--) {
-+    *p++ = 0;
++  if (ptr && len > 0) {
++    OPENSSL_cleanse(ptr, len);
 +  }
 +}
 +

@@ -452,7 +452,16 @@ function Pear-EnsureElevationService([string]$version) {
     try { $tlWin32 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win32" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
     try { $tlWin64 = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\TypeLib\$PEAR_ELEV_IID\1.0\0\win64" -Name '(default)' -ErrorAction Stop).'(default)' } catch { }
     try { $localSvc = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID" -Name 'LocalService' -ErrorAction Stop).'LocalService' } catch { }
-    if (-not $svc -or $svc.PathName -ne $quoted -or $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem' -or $localSvc -ne $PEAR_ELEV_SVC -or $tlWin32 -ne $exe -or $tlWin64 -ne $exe) {
+    $t2Enabled = ((Pear-RegValue 'DedicatedIdentityEnabled' 0) -eq 1)
+    $hasLaunchPerm = $false
+    $hasAccessPerm = $false
+    try {
+      $appIdProps = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Classes\AppID\$PEAR_ELEV_CLSID" -ErrorAction Stop
+      $hasLaunchPerm = ($null -ne $appIdProps.PSObject.Properties['LaunchPermission'] -and $null -ne $appIdProps.LaunchPermission)
+      $hasAccessPerm = ($null -ne $appIdProps.PSObject.Properties['AccessPermission'] -and $null -ne $appIdProps.AccessPermission)
+    } catch { }
+    $dcomDrift = if ($t2Enabled) { (-not $hasLaunchPerm -or -not $hasAccessPerm) } else { ($hasLaunchPerm -or $hasAccessPerm) }
+    if (-not $svc -or $svc.PathName -ne $quoted -or $svc.StartMode -ne 'Manual' -or $svc.StartName -ne 'LocalSystem' -or $localSvc -ne $PEAR_ELEV_SVC -or $tlWin32 -ne $exe -or $tlWin64 -ne $exe -or $dcomDrift) {
       Pear-SyncElevationService $version
       Pear-Log "registered $($PEAR_ELEV_SVC) for $version"
     }
@@ -711,7 +720,12 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   }
   try {
     Pear-Log "moving staged $version into $PEAR_APP..."
-    Move-Item -LiteralPath $tree -Destination $PEAR_APP
+    if ([IO.Path]::GetPathRoot($tree) -ieq [IO.Path]::GetPathRoot($PEAR_APP)) {
+      Move-Item -LiteralPath $tree -Destination $PEAR_APP
+    } else {
+      Copy-Item -LiteralPath $tree -Destination $PEAR_APP -Recurse -Force
+      Remove-Item -LiteralPath $tree -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # Same-volume moves preserve the source DACL; reset so Application\ inherits
     # Program Files ACLs (including ALL APPLICATION PACKAGES for AppContainer).
     & (Join-Path $env:SystemRoot 'System32\icacls.exe') $PEAR_APP /reset /T /Q /L | Out-Null
@@ -932,7 +946,7 @@ try {
       throw 'manifest missing required expires_at field'
     }
   } else {
-    $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
+    $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
     if ($exp -lt [datetimeoffset]::UtcNow -and (Pear-RegValue 'AllowExpiredManifest' 0) -ne 1) {
       throw "manifest expired at $($p.expires_at)"
     }
@@ -943,9 +957,9 @@ try {
       throw 'manifest missing required built_at field'
     }
   } else {
-    $offeredBuilt = [datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
+    $offeredBuilt = [datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
     if ($state.ContainsKey('last_built_at') -and $state['last_built_at']) {
-      $prevBuilt = [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)
+      $prevBuilt = [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal))
       if ($offeredBuilt -lt $prevBuilt -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
         throw "manifest built_at ($($p.built_at)) is older than previously accepted ($($state['last_built_at']))"
       }

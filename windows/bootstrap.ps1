@@ -16,9 +16,11 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   try {
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-      Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
+      $escPath = [regex]::Replace($PSCommandPath, '(\\)*"', '$1$1\"')
+      $escPath = [regex]::Replace($escPath, '(\\)+$', '$1$1')
+      Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $escPath))
     } else {
-      $cmd = "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm '$PEAR_SELF_URL' | iex"
+      $cmd = "`$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; `$t=Join-Path `$env:SystemRoot ('Temp\pearmium-boot-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri '$PEAR_SELF_URL' -OutFile `$t; `$c=New-Object Security.Cryptography.X509Certificates.X509Certificate2 (,[Convert]::FromBase64String('$PEAR_WIN_SIGNER_CERT')); `$s=Get-AuthenticodeSignature -LiteralPath `$t; if (-not `$s -or -not `$s.SignerCertificate -or (`$s.Status -ne 'Valid' -and `$s.Status -ne 'UnknownError')) { throw 'bootstrap signature invalid' }; `$sha=[Security.Cryptography.SHA256]::Create(); try { if ([BitConverter]::ToString(`$sha.ComputeHash(`$s.SignerCertificate.RawData)) -ne [BitConverter]::ToString(`$sha.ComputeHash(`$c.RawData))) { throw 'bootstrap signer mismatch' } } finally { `$sha.Dispose() }; if (`$s.Status -eq 'UnknownError') { `$ch=New-Object Security.Cryptography.X509Certificates.X509Chain; `$ch.ChainPolicy.RevocationMode='NoCheck'; [void]`$ch.Build(`$s.SignerCertificate); foreach (`$st in `$ch.ChainStatus) { if (`$st.Status -ne 'NoError' -and `$st.Status -ne 'UntrustedRoot') { throw ('bootstrap cert chain: ' + `$st.Status) } } }; & `$t } finally { Remove-Item -LiteralPath `$t -Force -ErrorAction SilentlyContinue }"
       Start-Process -FilePath $ps -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ('"{0}"' -f $cmd))
     }
   } catch { Write-Host 'Administrator rights were not granted; nothing was installed.' }
@@ -35,7 +37,7 @@ try {
   }
   Write-Host "Pearmium installer ($cpu)"
 
-  $raw = (Invoke-WebRequest -UseBasicParsing -Uri "$PEAR_BASEURL/win/$cpu/manifest.json" -Headers @{ 'Cache-Control' = 'no-cache' }).Content
+  $raw = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$PEAR_BASEURL/win/$cpu/manifest.json" -Headers @{ 'Cache-Control' = 'no-cache' }).Content
   $envelope = $raw | ConvertFrom-Json
   if ($envelope.schema -ne 1) { throw "unsupported manifest schema '$($envelope.schema)'" }
   $payload = [Convert]::FromBase64String($envelope.payload)
@@ -59,7 +61,8 @@ try {
   Write-Host "Pearmium $($p.version): signature verified"
 
   $data = Join-Path $env:ProgramData 'Pearmium'
-  $stage = Join-Path $data 'stage'
+  $sysWork = Join-Path $env:SystemRoot 'Temp\Pearmium'
+  $stage = Join-Path $sysWork 'stage'
   $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
   $isSystem = ($null -ne $curId.User -and $curId.User.Value -eq 'S-1-5-18')
   $ownerTag = if ($isSystem) { 'O:SYG:SY' } else { 'O:BAG:BA' }
@@ -128,6 +131,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
   $stageSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+  $sysSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+  if (-not (Test-Path -LiteralPath $sysWork)) {
+    $sysSec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sysSec.SetSecurityDescriptorSddlForm($sysSddl)
+    [void][System.IO.Directory]::CreateDirectory($sysWork, $sysSec)
+  }
+  if (((Get-Item -LiteralPath $sysWork -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "refusing to use reparse point/junction: $sysWork"
+  }
+  $sysOwnerSid = (Get-Acl -LiteralPath $sysWork).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($sysOwnerSid -ne 'S-1-5-18' -and $sysOwnerSid -ne 'S-1-5-32-544') {
+    throw "refusing pre-existing work directory not owned by SYSTEM/Administrators: $sysWork (owner=$sysOwnerSid)"
+  }
   if (-not (Test-Path -LiteralPath $stage)) {
     $stageSec = New-Object System.Security.AccessControl.DirectorySecurity
     $stageSec.SetSecurityDescriptorSddlForm($stageSddl)
@@ -194,20 +210,41 @@ try {
         $sig = Get-AuthenticodeSignature -LiteralPath $dst
         if ($null -eq $sig -or $null -eq $sig.SignerCertificate -or
             ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid -and
-             $sig.Status -ne [System.Management.Automation.SignatureStatus]::UnknownError) -or
-            ($sig.SignerCertificate.Thumbprint -ine $cert.Thumbprint)) {
-          throw "$rel Authenticode signature does not match pinned signer certificate"
+             $sig.Status -ne [System.Management.Automation.SignatureStatus]::UnknownError)) {
+          throw "$rel Authenticode signature is missing or invalid ($($sig.Status))"
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+          $gotFp = [BitConverter]::ToString($sha.ComputeHash($sig.SignerCertificate.RawData))
+          $wantFp = [BitConverter]::ToString($sha.ComputeHash($cert.RawData))
+        } finally { $sha.Dispose() }
+        if ($gotFp -ne $wantFp) {
+          throw "$rel Authenticode signer certificate SHA-256 does not match pinned cert"
+        }
+        if ($sig.Status -eq [System.Management.Automation.SignatureStatus]::UnknownError) {
+          $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+          $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+          [void]$chain.Build($sig.SignerCertificate)
+          foreach ($st in $chain.ChainStatus) {
+            if ($st.Status -ne [System.Security.Cryptography.X509Certificates.X509ChainStatusFlags]::NoError -and
+                $st.Status -ne [System.Security.Cryptography.X509Certificates.X509ChainStatusFlags]::UntrustedRoot) {
+              throw "$rel Authenticode certificate chain rejected: $($st.Status)"
+            }
+          }
         }
       }
     }
   } finally { $z.Dispose() }
 
   $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $boot 'updater\install.ps1') -Cpu $cpu -NoPause
-  $instRc = $LASTEXITCODE
-  Remove-Item -LiteralPath $boot -Recurse -Force -ErrorAction SilentlyContinue
-  if ($instRc -ne 0) { throw "installer exited with code $instRc" }
-  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+  try {
+    & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $boot 'updater\install.ps1') -Cpu $cpu -NoPause
+    $instRc = $LASTEXITCODE
+    if ($instRc -ne 0) { throw "installer exited with code $instRc" }
+  } finally {
+    Remove-Item -LiteralPath $boot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+  }
 } catch {
   Write-Host "INSTALL FAILED: $($_.Exception.Message)"
 }

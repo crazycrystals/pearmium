@@ -118,8 +118,8 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +            BOOL remote_dbg = FALSE;
 +            ::CheckRemoteDebuggerPresent(::GetCurrentProcess(), &remote_dbg);
 +            if (::IsDebuggerPresent() || remote_dbg) {
-+              LOG(WARNING)
-+                  << "Pearmium AntiDump: debugger detected on isolated browser";
++              ::OutputDebugStringW(
++                  L"Pearmium AntiDump: debugger detected on isolated browser\n");
 +              if (mode >= 2) {
 +                ::TerminateProcess(::GetCurrentProcess(), 0xDEAD0001);
 +              }

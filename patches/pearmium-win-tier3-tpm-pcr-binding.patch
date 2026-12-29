@@ -95,7 +95,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                       final_payload, final_payload_len));
    dict->SetByDottedPath("os_crypt.app_bound_encrypted_key",
                          base::Base64Encode(wrapped));
-@@ -1859,6 +1861,390 @@
+@@ -1859,6 +1861,418 @@
    bool wer_excluded_ = false;
  };
  
@@ -244,8 +244,20 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  NCRYPT_PROV_HANDLE p2 = 0;
 +  if (SUCCEEDED(::NCryptOpenStorageProvider(
 +          &p2, MS_PLATFORM_CRYPTO_PROVIDER, 0))) {
++    // Only report available if the key genuinely does not exist yet; if it
++    // exists with a mismatched PCR mask, avoid an infinite re-encrypt loop.
++    const std::wstring key_name = BuildTpmPcrKeyName(configured_mask);
++    NCRYPT_KEY_HANDLE k2 = 0;
++    SECURITY_STATUS st = ::NCryptOpenKey(p2, &k2, key_name.c_str(), 0,
++                                         NCRYPT_MACHINE_KEY_FLAG |
++                                             NCRYPT_SILENT_FLAG);
++    if (k2) {
++      ::NCryptFreeObject(k2);
++    }
 +    ::NCryptFreeObject(p2);
-+    return true;
++    if (st == NTE_BAD_KEYSET || st == NTE_NOT_FOUND) {
++      return true;
++    }
 +  }
 +  static bool logged_unavailable = false;
 +  if (!logged_unavailable) {
@@ -444,6 +456,22 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +
 +  if (pcr_mask == 0) {
 +    return false;
++  }
++  const DWORD configured_mask = ReadConfiguredTpmPcrMask();
++  if (pcr_mask != configured_mask) {
++    base::win::RegKey allow_key;
++    DWORD allow_downgrade = 0;
++    const bool permitted =
++        allow_key.Open(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Pearmium",
++                       KEY_READ | KEY_WOW64_64KEY) == ERROR_SUCCESS &&
++        allow_key.ReadValueDW(L"TpmPcrAllowMaskDowngrade", &allow_downgrade) ==
++            ERROR_SUCCESS &&
++        allow_downgrade != 0;
++    if (!permitted) {
++      LOG(ERROR) << "Pearmium Tier 3: rejecting TPM blob with pcr_mask="
++                 << pcr_mask << " (configured=" << configured_mask << ")";
++      return false;
++    }
 +  }
 +  NCRYPT_PROV_HANDLE prov = 0;
 +  NCRYPT_KEY_HANDLE key = 0;

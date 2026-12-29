@@ -307,8 +307,8 @@ new file mode 100644
 +  }
 +  constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
 +                               FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
-+                               DELETE | WRITE_DAC | WRITE_OWNER |
-+                               GENERIC_WRITE | GENERIC_ALL;
++                               FILE_DELETE_CHILD | DELETE | WRITE_DAC |
++                               WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
 +  for (DWORD i = 0; i < acl_info.AceCount; ++i) {
 +    LPVOID ace_ptr = nullptr;
 +    if (!::GetAce(acl, i, &ace_ptr) || !ace_ptr) {

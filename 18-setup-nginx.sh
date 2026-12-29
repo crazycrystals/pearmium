@@ -96,12 +96,18 @@ for cpu in ("x64", "arm64"):
         win_lines.append(redirect_block(f"/win/Pearmium-win-{cpu}.zip", f"/win/{cpu}/{wzip}"))
         win_lines.append(redirect_block(f"/win/{cpu}/Pearmium-win-{cpu}.zip", f"/win/{cpu}/{wzip}"))
 
+import tempfile
 for path, lines in ((out_mac, mac_lines), (out_win, win_lines)):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.writelines(lines)
-    os.replace(tmp, path)
-    os.chmod(path, 0o644)
+    fd, tmp = tempfile.mkstemp(prefix=".pear-redir-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.writelines(lines)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 print(
     f"  redirects: mac_arm64={arm_zip or 'none'} mac_x64={x64_zip or 'none'} "
