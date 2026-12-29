@@ -166,27 +166,25 @@ def build_setup(work, key_path, crt_path, der_b64, baseurl):
     else:
         raise SystemExit("FATAL: missing %s" % pear_ico)
     script = render_ps1(os.path.join(PEAR_WINDOWS, "bootstrap.ps1"), der_b64, baseurl)
-    enc = base64.b64encode(script.encode("utf-16-le")).decode()
-    # CreateProcess caps the command line at 32767 characters.
-    if len(enc) > 32000:
-        raise SystemExit("FATAL: bootstrap.ps1 is too long for -EncodedCommand (%d chars)" % len(enc))
-    with open(os.path.join(work, "bootstrap_encoded.h"), "w") as f:
-        f.write('static const wchar_t kPearScript[] = L"%s";\n' % enc)
+    # Sign install.ps1 first so both the standalone web script and the RCDATA
+    # copy embedded inside PearmiumSetup.exe carry the same Authenticode
+    # signature (avoids -EncodedCommand / stdin-pipe heuristics and removes
+    # the 32 KiB CreateProcessW command-line ceiling).
+    ps1 = os.path.join(work, "install.ps1")
+    with open(ps1, "wb") as f:
+        f.write(script.encode("ascii"))
+    authenticode(ps1, key_path, crt_path)
     env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""))
     run = lambda *a: subprocess.run(a, cwd=work, env=env, check=True, stdout=subprocess.DEVNULL)
     run("python3", os.path.join(PEAR_SRC, "build", "toolchain", "win", "rc", "rc.py"), "/fosetup.res", "setup.rc")
     run(os.path.join(bin_dir, "clang-cl"), "--target=x86_64-pc-windows-msvc", "/winsysroot", sysroot,
         "/O2", "/MT", "/W3", "/WX", "/c", "setup.c", "/Fosetup.obj")
     run(os.path.join(bin_dir, "lld-link"), "/winsysroot:" + sysroot, "/machine:x64", "/subsystem:console",
-        "/out:PearmiumSetup.exe", "setup.obj", "setup.res")
+        "/out:PearmiumSetup.exe", "setup.obj", "setup.res", "advapi32.lib", "bcrypt.lib")
     exe = os.path.join(work, "PearmiumSetup.exe")
     if b"requireAdministrator" not in open(exe, "rb").read():
         raise SystemExit("FATAL: PearmiumSetup.exe has no requireAdministrator manifest")
     authenticode(exe, key_path, crt_path)
-    ps1 = os.path.join(work, "install.ps1")
-    with open(ps1, "wb") as f:
-        f.write(script.encode("ascii"))
-    authenticode(ps1, key_path, crt_path)
     return exe, ps1
 
 

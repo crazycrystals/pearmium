@@ -1,4 +1,5 @@
-// 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST. Numeric, so no
-// windows.h is needed to compile this.
+// 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST, 10 = RT_RCDATA.
+// Numeric IDs so no windows.h is needed to compile this.
 1 24 "setup.manifest"
 1 ICON "pearmium.ico"
+101 10 "install.ps1"
