@@ -68,7 +68,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 index f228a8d..6062fa6 100644
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -4,14 +4,18 @@
+@@ -4,16 +4,20 @@
  
  #include "chrome/elevation_service/elevator.h"
  
@@ -79,6 +79,8 @@ index f228a8d..6062fa6 100644
 +#include <sddl.h>
  #include <stdint.h>
  #include <userenv.h>
+ #include <knownfolders.h>
+ #include <shlobj.h>
  
  #include <algorithm>
  #include <array>

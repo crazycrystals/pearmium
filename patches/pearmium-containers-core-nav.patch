@@ -519,7 +519,7 @@ diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/
  #include "base/not_fatal_until.h"
  #include "base/time/time.h"
  #include "base/version.h"
-@@ -442,6 +447,33 @@
+@@ -442,6 +447,42 @@
      }
  
      NavigateParams params(browser, tab.url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
@@ -541,6 +541,15 @@ diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/
 +        if (auto found = pearmium::containers_ui::FindContainerIdByName(
 +                profile_, cname)) {
 +          cli_container_id = std::move(*found);
++        } else {
++          // Fail closed: never downgrade an explicit --container=<name> launch
++          // to the default unisolated profile partition.
++          LOG(WARNING) << "Pearmium: --container '" << cname
++                       << "' not found; isolating in temporary container";
++          cli_container_is_temp = true;
++          cli_container_id =
++              pearmium::containers_ui::RegisterTemporaryContainer(
++                  profile_, std::optional<std::string_view>(cname));
 +        }
 +      }
 +      if (!cli_container_id.empty()) {

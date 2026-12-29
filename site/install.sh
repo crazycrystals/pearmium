@@ -322,8 +322,8 @@ PEARHELPERS
   || die "no renderer/GPU helpers found under Frameworks"
 
 PEAR_BAD_ENT=""
-while IFS= read -r -d '' pear_check_app; do
-  [ -d "$pear_check_app" ] || continue
+while IFS= read -r pear_check_app; do
+  [ -n "$pear_check_app" ] && [ -d "$pear_check_app" ] || continue
   pear_check_xml=$(/usr/bin/codesign -d --entitlements - --xml "$pear_check_app" 2>/dev/null || true)
   for pear_forbid in \
       com.apple.security.get-task-allow \
@@ -334,13 +334,19 @@ while IFS= read -r -d '' pear_check_app; do
       PEAR_BAD_ENT="$PEAR_BAD_ENT$(basename "$pear_check_app"):$pear_forbid; "
     fi
   done
-done < <(printf '%s\0' "$PEAR_STAGE_APP"; /usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
+done <<PEARENTS
+$PEAR_STAGE_APP
+$(/usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
+PEARENTS
 [ -z "$PEAR_BAD_ENT" ] || die "bundle contains forbidden entitlements: $PEAR_BAD_ENT"
-while IFS= read -r -d '' pear_rt_app; do
-  [ -d "$pear_rt_app" ] || continue
+while IFS= read -r pear_rt_app; do
+  [ -n "$pear_rt_app" ] && [ -d "$pear_rt_app" ] || continue
   /usr/bin/codesign -dv "$pear_rt_app" 2>&1 | /usr/bin/grep -q 'flags=.*runtime' \
     || die "Hardened Runtime flag is not set on $(basename "$pear_rt_app")"
-done < <(printf '%s\0' "$PEAR_STAGE_APP"; /usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' -print0 2>/dev/null)
+done <<PEARRT
+$PEAR_STAGE_APP
+$(/usr/bin/find "$PEAR_STAGE_APP/Contents/Frameworks" -maxdepth 5 -name '*.app' 2>/dev/null)
+PEARRT
 
 PEAR_GOT_PROFILE=$(/usr/bin/defaults read "$PEAR_STAGE_APP/Contents/Info" CrProductDirName 2>/dev/null || echo "")
 [ "$PEAR_GOT_PROFILE" = "$PEAR_PROFILE_DIR" ] \
@@ -402,11 +408,13 @@ PEAR_GOT_UPDATER_PLIST=$(/usr/bin/shasum -a 256 "$PEAR_TMP/com.pear.chromium.upd
   || die "com.pear.chromium.updater.plist sha256 mismatch (got $PEAR_GOT_UPDATER_PLIST, want $PEAR_UPDATER_PLIST_SHA)"
 
 pear_atomic_install() {
-  local src="$1" dst="$2" mode="$3" tmp
-  [ ! -L "$dst" ] || rm -f "$dst"
-  tmp=$(/usr/bin/mktemp "$(dirname "$dst")/.pear-tmp.XXXXXX") || die "mktemp failed for $dst"
-  cp -f "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst" \
-    || { rm -f "$tmp"; die "failed to install $dst"; }
+  _pear_ai_src="$1"
+  _pear_ai_dst="$2"
+  _pear_ai_mode="$3"
+  [ ! -L "$_pear_ai_dst" ] || rm -f "$_pear_ai_dst"
+  _pear_ai_tmp=$(/usr/bin/mktemp "$(dirname "$_pear_ai_dst")/.pear-tmp.XXXXXX") || die "mktemp failed for $_pear_ai_dst"
+  cp -f "$_pear_ai_src" "$_pear_ai_tmp" && chmod "$_pear_ai_mode" "$_pear_ai_tmp" && mv -f "$_pear_ai_tmp" "$_pear_ai_dst" \
+    || { rm -f "$_pear_ai_tmp"; die "failed to install $_pear_ai_dst"; }
 }
 pear_atomic_install "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh" 700
 

@@ -52,10 +52,11 @@ try {
   if ($p.version -notmatch '^[0-9]{1,9}(\.[0-9]{1,9}){3}$') { throw 'manifest version has an unexpected shape' }
   if ($envelope.version -ne $p.version) { throw 'manifest envelope version disagrees with signed payload' }
   if (-not $p.PSObject.Properties['expires_at'] -or -not $p.expires_at) { throw 'manifest missing required expires_at field' }
-  $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture)
+  $utcStyle = ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+  $exp = [datetimeoffset]::Parse([string]$p.expires_at, [System.Globalization.CultureInfo]::InvariantCulture, $utcStyle)
   if ($exp -lt [datetimeoffset]::UtcNow) { throw "manifest expired at $($p.expires_at)" }
   if (-not $p.PSObject.Properties['built_at'] -or -not $p.built_at) { throw 'manifest missing required built_at field' }
-  [void][datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture)
+  [void][datetimeoffset]::Parse([string]$p.built_at, [System.Globalization.CultureInfo]::InvariantCulture, $utcStyle)
   if ($p.top -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$' -or $p.top -match '\.\.' -or $p.filename -ne ($p.top + '.zip')) { throw 'manifest names have an unexpected shape' }
   if ($p.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'manifest sha256 has an unexpected shape' }
   Write-Host "Pearmium $($p.version): signature verified"
@@ -144,6 +145,9 @@ try {
   if ($sysOwnerSid -ne 'S-1-5-18' -and $sysOwnerSid -ne 'S-1-5-32-544') {
     throw "refusing pre-existing work directory not owned by SYSTEM/Administrators: $sysWork (owner=$sysOwnerSid)"
   }
+  $sysAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $sysAcl.SetSecurityDescriptorSddlForm($sysSddl)
+  Set-Acl -LiteralPath $sysWork -AclObject $sysAcl
   if (-not (Test-Path -LiteralPath $stage)) {
     $stageSec = New-Object System.Security.AccessControl.DirectorySecurity
     $stageSec.SetSecurityDescriptorSddlForm($stageSddl)
@@ -163,14 +167,15 @@ try {
       try {
         $prevState = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
         if ($prevState.last_built_at) {
-          $curBuilt = [DateTimeOffset]::Parse([string]$p.built_at, [Globalization.CultureInfo]::InvariantCulture)
-          $prevBuilt = [DateTimeOffset]::Parse([string]$prevState.last_built_at, [Globalization.CultureInfo]::InvariantCulture)
+          $curBuilt = [DateTimeOffset]::Parse([string]$p.built_at, [Globalization.CultureInfo]::InvariantCulture, $utcStyle)
+          $prevBuilt = [DateTimeOffset]::Parse([string]$prevState.last_built_at, [Globalization.CultureInfo]::InvariantCulture, $utcStyle)
           if ($curBuilt -lt $prevBuilt) {
             throw "REFUSING ROLLBACK: manifest built_at ($($p.built_at)) is older than installed ($($prevState.last_built_at))"
           }
         }
       } catch {
         if ($_.Exception.Message -like 'REFUSING ROLLBACK:*') { throw }
+        Write-Warning "Could not parse $stateFile for anti-rollback check: $($_.Exception.Message)"
       }
     }
   }

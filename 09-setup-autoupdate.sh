@@ -138,7 +138,8 @@ if xcrun --find swiftc > /dev/null 2>&1; then
     warn "    signing identity '${PEAR_IDENTITY:-<none>}' not found - signing ad-hoc"
   fi
   pear_build=$(mktemp -d "${TMPDIR:-/tmp}/pearmium-updater.XXXXXX")
-  trap 'rm -rf "${pear_build:-}" "${pear_build_log:-}"' EXIT
+  pear_keep_log=0
+  trap 'rm -rf "${pear_build:-}"; [ "${pear_keep_log:-0}" = "1" ] || rm -f "${pear_build_log:-}"' EXIT
   pear_build_log=$(mktemp "${TMPDIR:-/tmp}/pearmium-updater-log.XXXXXX")
   chmod 600 "$pear_build_log"
   if "$PEAR_SCRIPTS/updater-app/build.sh" "$pear_build" "$pear_sign_id" > "$pear_build_log" 2>&1; then
@@ -170,6 +171,7 @@ if xcrun --find swiftc > /dev/null 2>&1; then
       warn "    the installed app does not verify - keeping the script launcher"
     fi
   else
+    pear_keep_log=1
     warn "    building the app failed (log: $pear_build_log) - keeping the script launcher"
   fi
   rm -rf "$pear_build"

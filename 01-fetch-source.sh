@@ -455,8 +455,6 @@ pear_reusable=0
 if [ "$pear_have_version" = "$PEAR_VERSION" ]; then
   if [ "$(cat "$PEAR_SRC/$PEAR_DONE" 2>/dev/null)" = "$PEAR_VERSION" ]; then
     pear_reusable=1
-  elif [ ! -d "$PEAR_SRC/.git" ]; then
-    pear_reusable=1
   else
     echo "  $PEAR_SRC is $PEAR_VERSION but was never completed - refetching"
   fi

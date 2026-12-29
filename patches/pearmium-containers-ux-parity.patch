@@ -1063,7 +1063,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
  };
  
  class PearmiumContainersDataSource : public content::URLDataSource {
-@@ -199,26 +254,49 @@
+@@ -199,26 +254,50 @@
      if (url.path() == "/containers.js") {
        static constexpr char kJs[] = R"JS(import {sendWithPromise} from 'chrome://resources/js/cr.js';
  const listEl = document.getElementById('list');
@@ -1098,7 +1098,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 -    const del = document.createElement('button'); del.textContent = 'Delete';
 -    del.onclick = async () => { await sendWithPromise('deleteContainer', c.id); refresh(); };
 -    row.append(col, name, save, del); listEl.append(row);
-+    save.onclick = async () => { await sendWithPromise('updateContainer', c.id, name.value, col.value); flash('Saved ' + name.value); refresh(); };
++    save.onclick = async () => { const ok = await sendWithPromise('updateContainer', c.id, name.value, col.value); flash(ok ? ('Saved ' + name.value) : 'Invalid container name'); refresh(); };
 +    const del = document.createElement('button'); del.textContent = 'Delete'; del.className = 'danger';
 +    del.onclick = async () => {
 +      if (!confirm('Remove container "' + c.name + '" from menus? Open tabs will stay isolated until closed.')) return;
@@ -1110,15 +1110,17 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
  document.getElementById('addBtn').onclick = async () => {
    const n = document.getElementById('newName');
    if (!n.value.trim()) return;
-   await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
+-  await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
 -  n.value = ''; refresh();
-+  flash('Added ' + n.value.trim()); n.value = ''; refresh();
++  const ok = await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
++  if (ok) { flash('Added ' + n.value.trim()); n.value = ''; } else { flash('Invalid container name'); }
++  refresh();
  };
 +document.getElementById('tempBtn').onclick = () => sendWithPromise('openTempContainerTab');
  refresh();)JS";
        std::move(callback).Run(
            base::MakeRefCounted<base::RefCountedString>(std::string(kJs)));
-@@ -226,21 +304,31 @@
+@@ -226,21 +305,31 @@
      }
      static constexpr char kHtml[] = R"HTML(<!doctype html>
  <meta charset="utf-8"><meta name="color-scheme" content="light dark">

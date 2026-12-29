@@ -981,7 +981,8 @@ pear_say "profile dir pinned correctly on the build box: $PEAR_GOT_PROFILE"
 # ------------------------------------------------------- install
 PEAR_EXEC="${PEAR_APP_NAME%.app}"
 PEAR_EXEC_PATH="$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC"
-if pgrep -f "^${PEAR_EXEC_PATH}( |$)" > /dev/null 2>&1; then
+PEAR_EXEC_RE=$(printf '%s' "$PEAR_EXEC_PATH" | /usr/bin/sed 's/[][\.^$*+?(){}|]/\\&/g')
+if pgrep -f "^${PEAR_EXEC_RE}( |$)" > /dev/null 2>&1; then
   pear_say "$PEAR_EXEC is running - deferring swap until it exits (next run will retry)"
   pear_ready_set "$PEAR_VERSION"
   PEAR_DEFER_MARK="$PEAR_LOCAL/last-notified-deferred"

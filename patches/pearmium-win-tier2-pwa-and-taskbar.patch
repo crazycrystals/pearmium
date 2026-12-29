@@ -24,16 +24,17 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    ]
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -8,9 +10,13 @@
+@@ -8,11 +10,14 @@
  #include <dpapi.h>
  #include <ntsecapi.h>
  #include <oleauto.h>
 +#include <propsys.h>
  #include <sddl.h>
-+#include <shlobj.h>
 +#include <shobjidl.h>
  #include <stdint.h>
  #include <userenv.h>
+ #include <knownfolders.h>
+ #include <shlobj.h>
 +#include <wrl/client.h>
  
  #include <algorithm>
@@ -689,7 +690,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
          iso_ctx->tier2_caller_is_default_browser ? L"1" : L"0");
 --- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
-@@ -5,8 +464,14 @@
+@@ -5,9 +464,15 @@
  #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
  
  #include "base/command_line.h"
@@ -704,6 +705,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
  #include "base/win/windows_version.h"
 +#include "chrome/browser/web_applications/web_app_provider.h"
 +#include "chrome/browser/web_applications/web_app_registrar.h"
+ #include "chrome/install_static/install_util.h"
 @@ -74,6 +539,86 @@
                  profile->GetPath())
            : shell_integration::win::GetAppUserModelIdForBrowser(

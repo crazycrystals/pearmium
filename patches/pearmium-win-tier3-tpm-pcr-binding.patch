@@ -71,7 +71,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    sys_in.cbData = base::checked_cast<DWORD>(tpm_unsealed.size());
    }
    DATA_BLOB user_blob = {};
-@@ -1019,9 +1039,21 @@
+@@ -1019,9 +1039,24 @@
    base::win::ScopedLocalAlloc sys_out_freer(sys_out.pbData);
  
 -  std::vector<uint8_t> wrapped(sizeof(kAppBoundPrefix) + sys_out.cbData);
@@ -85,6 +85,9 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    LOG(ERROR)
 +        << "Tier 2 migration: TpmPcrBindingRequired is set but TPM sealing failed.";
 +    return false;
++  } else if (IsTpmPcrBindingEnabled()) {
++    LOG(WARNING)
++        << "Tier 2 migration: TPM PCR sealing failed; falling back to DPAPI-only.";
 +  }
 +
 +  std::vector<uint8_t> wrapped(sizeof(kAppBoundPrefix) + final_payload_len);
@@ -95,7 +98,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                       final_payload, final_payload_len));
    dict->SetByDottedPath("os_crypt.app_bound_encrypted_key",
                          base::Base64Encode(wrapped));
-@@ -1859,6 +1861,418 @@
+@@ -1859,6 +1864,437 @@
    bool wer_excluded_ = false;
  };
  
@@ -113,6 +116,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +constexpr DWORD kAesGcmNonceSize = 12;
 +constexpr DWORD kAesGcmTagSize = 16;
 +constexpr DWORD kAes256KeySize = 32;
++std::atomic<bool> g_tpm_pcr_create_failed{false};
 +
 +DWORD ReadConfiguredTpmPcrMask() {
 +  base::win::RegKey key;
@@ -199,6 +203,22 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                                 reinterpret_cast<PBYTE>(&key_usage),
 +                                 sizeof(key_usage), 0);
 +      }
++      // Explicitly pin the SHA-256 PCR bank (fallback only if unsupported).
++      if (SUCCEEDED(st)) {
++#ifdef NCRYPT_PCP_PLATFORM_BINDING_PCRALGID_PROPERTY
++        const wchar_t* alg_prop = NCRYPT_PCP_PLATFORM_BINDING_PCRALGID_PROPERTY;
++#else
++        const wchar_t* alg_prop = L"PCP_PLATFORM_BINDING_PCRALGID";
++#endif
++        const wchar_t sha256_alg[] = L"SHA256";
++        SECURITY_STATUS alg_st = ::NCryptSetProperty(
++            key, alg_prop,
++            reinterpret_cast<PBYTE>(const_cast<wchar_t*>(sha256_alg)),
++            static_cast<DWORD>(sizeof(sha256_alg)), 0);
++        if (FAILED(alg_st) && alg_st != NTE_NOT_SUPPORTED) {
++          st = alg_st;
++        }
++      }
 +      // Bind key release to the selected TPM 2.0 PCR bitmask (default PCR 7).
 +      if (SUCCEEDED(st)) {
 +        st = ::NCryptSetProperty(
@@ -209,6 +229,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +        st = ::NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
 +      }
 +      if (FAILED(st)) {
++        g_tpm_pcr_create_failed.store(true, std::memory_order_release);
 +        ::NCryptFreeObject(key);
 +        key = 0;
 +      }
@@ -224,7 +245,8 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +}
 +
 +bool IsTpmPcrAvailable() {
-+  if (!IsTpmPcrBindingEnabled()) {
++  if (!IsTpmPcrBindingEnabled() ||
++      g_tpm_pcr_create_failed.load(std::memory_order_acquire)) {
 +    return false;
 +  }
 +  NCRYPT_PROV_HANDLE prov = 0;
@@ -514,7 +536,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  }  // namespace
  
  HRESULT Elevator::EncryptData(ProtectionLevel protection_level,
-@@ -1939,6 +2227,18 @@
+@@ -1939,6 +2249,22 @@
    base::win::ScopedLocalAlloc output_freer(output.pbData);
    ScopedLockedSecret lock_output(output.pbData, output.cbData);
  
@@ -529,11 +551,15 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  if (IsTpmPcrBindingRequired()) {
 +    return E_FAIL;
 +  }
++  if (IsTpmPcrBindingEnabled()) {
++    LOG(WARNING)
++        << "Pearmium Tier 3: TPM PCR sealing failed; falling back to DPAPI-only.";
++  }
 +
    *ciphertext = ::SysAllocStringByteLen(reinterpret_cast<LPCSTR>(output.pbData),
                                          output.cbData);
  
-@@ -1959,6 +2259,27 @@
+@@ -1959,6 +2285,27 @@
    input.cbData = length;
    input.pbData = reinterpret_cast<BYTE*>(ciphertext);
  
@@ -561,7 +587,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
    DATA_BLOB intermediate = {};
  
    // Decrypt using the SYSTEM dpapi store.
-@@ -1972,7 +2270,6 @@
+@@ -1972,7 +2296,6 @@
    ScopedLockedSecret lock_intermediate(intermediate.pbData, intermediate.cbData);
  
    std::string plaintext_str;

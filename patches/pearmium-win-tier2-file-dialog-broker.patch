@@ -23,10 +23,9 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -11,7 +11,11 @@
+@@ -11,8 +11,12 @@
  #include <propsys.h>
  #include <sddl.h>
- #include <shlobj.h>
 +#include <shellapi.h>
 +#include <shlwapi.h>
  #include <shobjidl.h>
@@ -34,6 +33,8 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#include <atomic>
  #include <stdint.h>
  #include <userenv.h>
+ #include <knownfolders.h>
+ #include <shlobj.h>
  #include <wrl/client.h>
 @@ -33,6 +36,7 @@
  #include "base/files/file_enumerator.h"
@@ -79,7 +80,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1409 @@
+@@ -2063,9 +2082,1520 @@
    return S_OK;
  }
  
@@ -632,10 +633,50 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    }
 +  }
 +  // Enforce at least Internet Zone (ZoneId >= 3) on browser-staged downloads
-+  // so a compromised browser cannot downgrade MotW to Local Machine / Intranet.
++  // so a compromised browser cannot downgrade MotW via case-insensitive INI
++  // keys (e.g. zoneid=0 alongside ZoneId=3). Parse case-insensitively, reject
++  // duplicate ZoneId entries, and emit a canonical sanitized Zone.Identifier.
 +  {
-+    bool valid_zone = false;
++    auto ascii_iequals = [](std::string_view a, std::string_view b) {
++      if (a.size() != b.size()) {
++        return false;
++      }
++      for (size_t i = 0; i < a.size(); ++i) {
++        unsigned char ca = static_cast<unsigned char>(a[i]);
++        unsigned char cb = static_cast<unsigned char>(b[i]);
++        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
++        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
++        if (ca != cb) {
++          return false;
++        }
++      }
++      return true;
++    };
++    auto trim_ws = [](std::string_view s) {
++      while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
++        s.remove_prefix(1);
++      }
++      while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
++        s.remove_suffix(1);
++      }
++      return s;
++    };
++    auto is_safe_url_val = [](std::string_view v) {
++      if (v.empty() || v.size() > 2048) {
++        return false;
++      }
++      for (unsigned char c : v) {
++        if (c < 0x20 || c == 0x7f) {
++          return false;
++        }
++      }
++      return true;
++    };
++    char zone_char = 0;
++    bool zone_conflict = false;
 +    bool in_zone_transfer = false;
++    std::string referrer_url;
++    std::string host_url;
 +    size_t pos = 0;
 +    while (pos < motw.size()) {
 +      size_t eol = motw.find('\n', pos);
@@ -646,17 +687,30 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      if (!line.empty() && line.back() == '\r') {
 +        line.remove_suffix(1);
 +      }
-+      if (line == "[ZoneTransfer]") {
++      line = trim_ws(line);
++      if (ascii_iequals(line, "[ZoneTransfer]")) {
 +        in_zone_transfer = true;
 +      } else if (!line.empty() && line.front() == '[') {
 +        in_zone_transfer = false;
-+      } else if (in_zone_transfer && line.rfind("ZoneId=", 0) == 0) {
-+        std::string_view val = line.substr(7);
-+        if (val.size() == 1 && (val[0] == '3' || val[0] == '4')) {
-+          valid_zone = true;
-+        } else {
-+          valid_zone = false;
-+          break;
++      } else if (in_zone_transfer) {
++        size_t eq = line.find('=');
++        if (eq != std::string_view::npos) {
++          std::string_view key = trim_ws(line.substr(0, eq));
++          std::string_view val = trim_ws(line.substr(eq + 1));
++          if (ascii_iequals(key, "ZoneId")) {
++            if (zone_char != 0 || val.size() != 1 ||
++                (val[0] != '3' && val[0] != '4')) {
++              zone_conflict = true;
++              break;
++            }
++            zone_char = val[0];
++          } else if (ascii_iequals(key, "ReferrerUrl") &&
++                     referrer_url.empty() && is_safe_url_val(val)) {
++            referrer_url.assign(val.data(), val.size());
++          } else if (ascii_iequals(key, "HostUrl") && host_url.empty() &&
++                     is_safe_url_val(val)) {
++            host_url.assign(val.data(), val.size());
++          }
 +        }
 +      }
 +      if (eol == std::string::npos) {
@@ -664,8 +718,19 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      }
 +      pos = eol + 1;
 +    }
-+    if (!valid_zone) {
++    if (zone_conflict || (zone_char != '3' && zone_char != '4')) {
 +      motw = kDefaultMotw;
++    } else {
++      std::string canonical = "[ZoneTransfer]\r\nZoneId=";
++      canonical.push_back(zone_char);
++      canonical += "\r\n";
++      if (!referrer_url.empty()) {
++        canonical += "ReferrerUrl=" + referrer_url + "\r\n";
++      }
++      if (!host_url.empty()) {
++        canonical += "HostUrl=" + host_url + "\r\n";
++      }
++      motw = std::move(canonical);
 +    }
 +  }
 +
@@ -702,6 +767,11 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      return false;
 +    }
 +    const base::FilePath base_name = staged.BaseName();
++    const std::wstring& bn = base_name.value();
++    if (bn.empty() || bn == L"." || bn == L".." ||
++        bn.find_first_of(L":\\/") != std::wstring::npos) {
++      return false;
++    }
 +    for (int attempt = 0; attempt < 100 && !dst.is_valid(); ++attempt) {
 +      const base::FilePath candidate =
 +          attempt == 0
@@ -1046,13 +1116,55 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      out.Set("filter_index",
 +              dlg ? dlg->FindInt("filter_index").value_or(0) : 0);
 +      if (picked && !picked->empty() && dlg->FindBool("ok").value_or(false)) {
-+        const base::FilePath stage_root =
-+            (type == 4 ? downloads_dir : uploads_dir).Append(L".pear_stage");
++        const base::FilePath stage_parent =
++            (type == 4 ? downloads_dir : uploads_dir);
++        const base::FilePath stage_root = stage_parent.Append(L".pear_stage");
 +        const base::FilePath stage_job = stage_root.Append(job_id);
-+        PruneStaleFilesAsUser(stage_root, /*depth=*/kBrokerMaxStageDepth);
-+        ::CreateDirectoryW(stage_root.value().c_str(), nullptr);
-+        if (!::CreateDirectoryW(stage_job.value().c_str(), nullptr)) {
-+          return E_FAIL;
++        if (type != 1) {
++          PruneStaleFilesAsUser(stage_root, /*depth=*/kBrokerMaxStageDepth);
++          ::CreateDirectoryW(stage_root.value().c_str(), nullptr);
++          base::win::ScopedHandle sr_h(::CreateFileW(
++              stage_root.value().c_str(), FILE_READ_ATTRIBUTES,
++              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++              OPEN_EXISTING,
++              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++              nullptr));
++          BY_HANDLE_FILE_INFORMATION sr_info = {};
++          if (!sr_h.is_valid() ||
++              !::GetFileInformationByHandle(sr_h.get(), &sr_info) ||
++              (sr_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
++              (sr_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++            return E_FAIL;
++          }
++          base::win::ScopedHandle sp_h(::CreateFileW(
++              stage_parent.value().c_str(), FILE_READ_ATTRIBUTES,
++              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++              OPEN_EXISTING,
++              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++              nullptr));
++          wchar_t sr_final[MAX_PATH * 2] = {};
++          wchar_t sp_final[MAX_PATH * 2] = {};
++          DWORD sr_len = ::GetFinalPathNameByHandleW(
++              sr_h.get(), sr_final, std::size(sr_final), FILE_NAME_NORMALIZED);
++          DWORD sp_len = sp_h.is_valid()
++                             ? ::GetFinalPathNameByHandleW(
++                                   sp_h.get(), sp_final, std::size(sp_final),
++                                   FILE_NAME_NORMALIZED)
++                             : 0;
++          if (sr_len == 0 || sr_len >= std::size(sr_final) ||
++              sp_len == 0 || sp_len >= std::size(sp_final)) {
++            return E_FAIL;
++          }
++          const base::FilePath expected_sr =
++              base::FilePath(std::wstring(sp_final, sp_len))
++                  .Append(L".pear_stage");
++          if (!base::FilePath::CompareEqualIgnoreCase(
++                  std::wstring_view(sr_final, sr_len), expected_sr.value())) {
++            return E_FAIL;
++          }
++          if (!::CreateDirectoryW(stage_job.value().c_str(), nullptr)) {
++            return E_FAIL;
++          }
 +        }
 +        int files_left = kBrokerMaxStageFiles;
 +        uint64_t budget = kBrokerMaxStageBytes;
@@ -1288,6 +1400,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
 +      return false;
 +    }
++    base::win::ScopedHandle verify_h;
 +    if (action == "open_folder") {
 +      if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
 +        return false;
@@ -1297,7 +1410,6 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +          !IsAllowedOpenExtension(target)) {
 +        return false;
 +      }
-+      base::win::ScopedHandle verify_h;
 +      if (!OpenRegularFile(target, FILE_READ_ATTRIBUTES,
 +                           FILE_SHARE_READ | FILE_SHARE_WRITE,
 +                           /*require_single_link=*/true, &verify_h)) {
@@ -1537,13 +1649,13 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
 --- a/chrome/elevation_service/BUILD.gn
 +++ b/chrome/elevation_service/BUILD.gn
-@@ -82,9 +1301,13 @@
+@@ -82,11 +1301,13 @@
    libs = [
      "advapi32.lib",
      "crypt32.lib",
-+    "ole32.lib",
+     "ole32.lib",
      "rpcrt4.lib",
-+    "shell32.lib",
+     "shell32.lib",
 +    "shlwapi.lib",
      "user32.lib",
      "userenv.lib",

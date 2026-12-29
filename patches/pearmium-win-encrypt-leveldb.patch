@@ -76,7 +76,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +142,689 @@
+@@ -128,6 +142,697 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -105,6 +105,11 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +std::atomic<bool>& GetPearHasKeyFlag() {
 +  static std::atomic<bool> has_key{false};
 +  return has_key;
++}
++
++std::atomic<bool>& GetPearKeyFailedFlag() {
++  static std::atomic<bool> key_failed{false};
++  return key_failed;
 +}
 +
 +uint8_t* GetPearKeyStorage() {
@@ -147,6 +152,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +bool WaitForPearEncryptionKey(uint8_t out_key[kPearKeySize]) {
 +  if (GetPearEncryptionKey(out_key)) {
 +    return true;
++  }
++  if (GetPearKeyFailedFlag().load(std::memory_order_acquire)) {
++    return false;
 +  }
 +  GetPearKeyReadyEvent().TimedWait(base::Seconds(10));
 +  return GetPearEncryptionKey(out_key);
@@ -766,7 +774,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  class ChromiumSequentialFile : public leveldb::SequentialFile {
   public:
    ChromiumSequentialFile(const std::string& fname, base::File f)
-@@ -494,6 +1161,9 @@
+@@ -494,6 +1169,9 @@
    // is that databases opens take longer as the open is blocked on compaction.
    reuse_logs = !base::SysInfo::IsLowEndDeviceOrPartialLowEndModeEnabled();
  #endif
@@ -776,7 +784,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    // By default use a single shared block cache to conserve memory. The owner of
    // this object can create their own, or set to NULL to have leveldb create a
    // new db-specific block cache.
-@@ -662,6 +1332,20 @@
+@@ -662,6 +1340,33 @@
    return patterns[code - 1];
  }
  
@@ -784,8 +792,21 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +  if (key.size() != kPearKeySize) {
 +    return;
 +  }
++  bool all_zero = true;
++  for (uint8_t b : key) {
++    if (b != 0) {
++      all_zero = false;
++      break;
++    }
++  }
 +  base::AutoLock lock(GetPearKeyLock());
++  if (all_zero) {
++    GetPearKeyFailedFlag().store(true, std::memory_order_release);
++    GetPearKeyReadyEvent().Signal();
++    return;
++  }
 +  memcpy(GetPearKeyStorage(), key.data(), kPearKeySize);
++  GetPearKeyFailedFlag().store(false, std::memory_order_release);
 +  GetPearHasKeyFlag().store(true, std::memory_order_release);
 +  GetPearKeyReadyEvent().Signal();
 +}
@@ -797,7 +818,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  bool IndicatesDiskFull(const leveldb::Status& status) {
    if (status.ok())
      return false;
-@@ -861,7 +1544,19 @@
+@@ -861,7 +1565,19 @@
      *size = 0;
      s = MakeIOError(fname, "Could not determine file size.", kGetFileSize);
    } else {
@@ -818,7 +839,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    }
    return s;
  }
-@@ -960,6 +1655,23 @@
+@@ -960,6 +1676,23 @@
                         path, base::File::FLAG_OPEN | base::File::FLAG_READ),
                     MakeIOError, fname, "Unable to create sequential file",
                     kNewSequentialFile);
@@ -842,7 +863,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumSequentialFile(fname, std::move(open_result));
    return Status::OK();
  }
-@@ -975,6 +1687,17 @@
+@@ -975,6 +1708,17 @@
                       return MakeIOError(fname, FileErrorString(error),
                                          kNewRandomAccessFile, error);
                     });
@@ -860,7 +881,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    if (file_cache_) {
      *result = new ChromiumEvictableRandomAccessFile(
          std::move(file_path), std::move(file), filesystem_.get(),
-@@ -996,6 +1719,23 @@
+@@ -996,6 +1740,23 @@
      return MakeIOError(fname, "Unable to create writable file",
                         kNewWritableFile, open_result.error());
    }
@@ -884,7 +905,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
    *result = new ChromiumWritableFile(fname, std::move(open_result.value()),
                                       filesystem_.get());
    return Status::OK();
-@@ -1005,6 +1740,38 @@
+@@ -1005,6 +1761,38 @@
                                        leveldb::WritableFile** result) {
    *result = nullptr;
    FilePath path = FilePath::FromUTF8Unsafe(fname);
@@ -1051,29 +1072,36 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -201,6 +1017,11 @@
+@@ -201,6 +1017,16 @@
  // If true, Storage Service instances will always be started in-process.
  bool g_force_in_process_storage_service = false;
  
-+std::vector<uint8_t>& GetPendingStorageServiceEncryptionKey() {
-+  static base::NoDestructor<std::vector<uint8_t>> key;
-+  return *key;
++struct PendingStorageKey {
++  uint8_t bytes[32] = {};
++  bool has_key = false;
++};
++
++PendingStorageKey& GetPendingStorageServiceEncryptionKey() {
++  static PendingStorageKey storage;
++  return storage;
 +}
 +
  mojo::Remote<storage::mojom::StorageService>& GetStorageServiceRemoteStorage() {
    // NOTE: This use of sequence-local storage is only to ensure that the Remote
    // only lives as long as the UI-thread sequence, since the UI-thread sequence
-@@ -280,6 +1101,9 @@
+@@ -280,6 +1106,11 @@
              switches::kEnableAggressiveDOMStorageFlushing)) {
        remote->EnableAggressiveDomStorageFlushing();
      }
-+    if (auto& k = GetPendingStorageServiceEncryptionKey(); k.size() == 32) {
-+      remote->SetEncryptionKey(k);
++    if (auto& k = GetPendingStorageServiceEncryptionKey(); k.has_key) {
++      std::vector<uint8_t> tmp(k.bytes, k.bytes + sizeof(k.bytes));
++      remote->SetEncryptionKey(tmp);
++      OPENSSL_cleanse(tmp.data(), tmp.size());
 +    }
    }
    return remote;
  }
-@@ -3692,6 +4516,24 @@
+@@ -3692,6 +4523,23 @@
                GetNetworkContext(), CreateURLLoaderFactoryParams());
  }
  
@@ -1084,10 +1112,9 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +    return;
 +  }
 +  auto& pending = GetPendingStorageServiceEncryptionKey();
-+  if (!pending.empty()) {
-+    OPENSSL_cleanse(pending.data(), pending.size());
-+  }
-+  pending = key;
++  OPENSSL_cleanse(pending.bytes, sizeof(pending.bytes));
++  memcpy(pending.bytes, key.data(), sizeof(pending.bytes));
++  pending.has_key = true;
 +  mojo::Remote<storage::mojom::StorageService>& remote =
 +      GetStorageServiceRemoteStorage();
 +  if (remote) {
@@ -1123,7 +1150,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  
  #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
    os_crypt_async::SecretPortalKeyProvider::RegisterLocalPrefs(registry);
-@@ -1727,6 +2573,56 @@
+@@ -1727,6 +2573,65 @@
           scoped_refptr<os_crypt_async::Encryptor> encryptor) {
          base::UmaHistogramTimes("OSCrypt.AsyncInitialization.Time",
                                  base::TimeTicks::Now() - start_time);
@@ -1143,9 +1170,13 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +          const std::string b64 = ls->GetString("pearmium.leveldb_key");
 +          if (!b64.empty()) {
 +            if (auto enc_bytes = base::Base64Decode(b64)) {
-+              if (auto plain = encryptor->DecryptData(*enc_bytes);
-+                  plain && plain->size() == 32) {
-+                key.assign(plain->begin(), plain->end());
++              if (auto plain = encryptor->DecryptData(*enc_bytes)) {
++                if (plain->size() == 32) {
++                  key.assign(plain->begin(), plain->end());
++                }
++                if (!plain->empty()) {
++                  OPENSSL_cleanse(plain->data(), plain->size());
++                }
 +              }
 +            }
 +            if (key.size() != 32) {
@@ -1156,11 +1187,14 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +          } else {
 +            key.resize(32);
 +            base::RandBytes(base::span(key));
-+            if (auto enc = encryptor->EncryptString(
-+                    std::string(reinterpret_cast<const char*>(key.data()),
-+                                key.size()))) {
++            std::string key_str(reinterpret_cast<const char*>(key.data()),
++                                key.size());
++            auto enc = encryptor->EncryptString(key_str);
++            OPENSSL_cleanse(key_str.data(), key_str.size());
++            if (enc) {
 +              ls->SetString("pearmium.leveldb_key", base::Base64Encode(*enc));
 +            } else {
++              OPENSSL_cleanse(key.data(), key.size());
 +              key.clear();
 +            }
 +          }
@@ -1169,12 +1203,14 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +            content::StoragePartition::SetStorageServiceEncryptionKey(key);
 +            OPENSSL_cleanse(key.data(), key.size());
 +          } else {
-+            content::StoragePartition::SetStorageServiceEncryptionKey(
-+                std::vector<uint8_t>(32, 0));
++            const std::vector<uint8_t> zero_key(32, 0);
++            leveldb_env::SetEncryptionKey(base::span(zero_key));
++            content::StoragePartition::SetStorageServiceEncryptionKey(zero_key);
 +          }
 +        } else {
-+          content::StoragePartition::SetStorageServiceEncryptionKey(
-+              std::vector<uint8_t>(32, 0));
++          const std::vector<uint8_t> zero_key(32, 0);
++          leveldb_env::SetEncryptionKey(base::span(zero_key));
++          content::StoragePartition::SetStorageServiceEncryptionKey(zero_key);
 +        }
 +#endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
        },

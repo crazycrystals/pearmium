@@ -194,7 +194,7 @@ def build_setup(work, key_path, crt_path, der_b64, baseurl):
     run(os.path.join(bin_dir, "clang-cl"), "--target=x86_64-pc-windows-msvc", "/winsysroot", sysroot,
         "/O2", "/MT", "/W3", "/WX", "/c", "setup.c", "/Fosetup.obj")
     run(os.path.join(bin_dir, "lld-link"), "/winsysroot:" + sysroot, "/machine:x64", "/subsystem:console",
-        "/out:PearmiumSetup.exe", "setup.obj", "setup.res", "advapi32.lib", "bcrypt.lib")
+        "/out:PearmiumSetup.exe", "setup.obj", "setup.res", "advapi32.lib")
     exe = os.path.join(work, "PearmiumSetup.exe")
     if b"requireAdministrator" not in open(exe, "rb").read():
         raise SystemExit("FATAL: PearmiumSetup.exe has no requireAdministrator manifest")

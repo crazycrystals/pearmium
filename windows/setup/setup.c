@@ -10,7 +10,6 @@
 // removes the temporary directory as soon as PowerShell exits.
 // Built by 21-package-win.py with Chromium's clang-cl, lld-link, and rc.py.
 #include <windows.h>
-#include <bcrypt.h>
 #include <sddl.h>
 #include <wchar.h>
 
@@ -22,6 +21,24 @@ static BOOL WINAPI ignore_ctrl(DWORD type) {
   return (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) ? TRUE : FALSE;
 }
 
+typedef LONG(WINAPI* PFN_BCryptGenRandom)(PVOID, PUCHAR, ULONG, ULONG);
+#define PEAR_BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002UL
+
+static int fill_system_random(unsigned char* buf, ULONG len) {
+  // Dynamically load bcrypt.dll from System32 only (avoiding static import
+  // sideloading before wmain() calls SetDefaultDllDirectories).
+  HMODULE h = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!h) {
+    return 0;
+  }
+  PFN_BCryptGenRandom fn =
+      (PFN_BCryptGenRandom)GetProcAddress(h, "BCryptGenRandom");
+  int ok = (fn != NULL &&
+            fn(NULL, buf, len, PEAR_BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+  FreeLibrary(h);
+  return ok;
+}
+
 static int make_secure_temp_dir(const wchar_t* win_dir,
                                 PSECURITY_DESCRIPTOR sd,
                                 wchar_t* out_dir,
@@ -29,8 +46,7 @@ static int make_secure_temp_dir(const wchar_t* win_dir,
   SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
   for (int attempt = 0; attempt < 16; ++attempt) {
     unsigned char rnd[16];
-    if (BCryptGenRandom(NULL, rnd, sizeof(rnd),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+    if (!fill_system_random(rnd, (ULONG)sizeof(rnd))) {
       return 0;
     }
     wchar_t hex[33];

@@ -118,8 +118,8 @@ echo "=== [4/4] self-test: break the channel, prove the watchdog fixes it ==="
 # Stop the timer during the test so its 1s OnActiveSec does not race systemctl stop.
 systemctl stop pear-channel-ensure.timer
 systemctl stop nginx
-systemctl stop "$PEAR_MOUNT_MAIN" "$PEAR_MOUNT_SITE" 2>/dev/null || true
-echo "  after stop:   mount=$(systemctl is-active "$PEAR_MOUNT_MAIN") sitemount=$(systemctl is-active "$PEAR_MOUNT_SITE") nginx=$(systemctl is-active nginx)"
+systemctl stop "$PEAR_MOUNT_MAIN" "$PEAR_MOUNT_SITE" ${PEAR_MOUNT_WIN:+"$PEAR_MOUNT_WIN"} 2>/dev/null || true
+echo "  after stop:   mount=$(systemctl is-active "$PEAR_MOUNT_MAIN") sitemount=$(systemctl is-active "$PEAR_MOUNT_SITE")${PEAR_MOUNT_WIN:+ winmount=$(systemctl is-active "$PEAR_MOUNT_WIN")} nginx=$(systemctl is-active nginx)"
 # Prove we actually broke it, or the "repair" below proves nothing.
 if [ "$(systemctl is-active nginx)" = "active" ]; then
   echo "  SELF-TEST INVALID - could not stop nginx, so a later 'active' means nothing"
@@ -131,12 +131,16 @@ sleep 1
 systemctl start pear-channel-ensure.timer
 PEAR_M=$(systemctl is-active "$PEAR_MOUNT_MAIN")
 PEAR_S=$(systemctl is-active "$PEAR_MOUNT_SITE")
+PEAR_W="active"
+if [ -n "${PEAR_MOUNT_WIN:-}" ]; then
+  PEAR_W=$(systemctl is-active "$PEAR_MOUNT_WIN")
+fi
 PEAR_N=$(systemctl is-active nginx)
-echo "  after repair: mount=$PEAR_M sitemount=$PEAR_S nginx=$PEAR_N"
-if [ "$PEAR_M" = "active" ] && [ "$PEAR_S" = "active" ] && [ "$PEAR_N" = "active" ] && [ -s "$PEAR_WWW/manifest.json" ]; then
+echo "  after repair: mount=$PEAR_M sitemount=$PEAR_S${PEAR_MOUNT_WIN:+ winmount=$PEAR_W} nginx=$PEAR_N"
+if [ "$PEAR_M" = "active" ] && [ "$PEAR_S" = "active" ] && [ "$PEAR_W" = "active" ] && [ "$PEAR_N" = "active" ] && [ -s "$PEAR_WWW/manifest.json" ]; then
   echo "  SELF-TEST PASS - watchdog restored the channel and the docroot is populated"
 else
-  echo "  SELF-TEST FAIL - mount=$PEAR_M sitemount=$PEAR_S nginx=$PEAR_N manifest=$([ -s "$PEAR_WWW/manifest.json" ] && echo present || echo MISSING)"
+  echo "  SELF-TEST FAIL - mount=$PEAR_M sitemount=$PEAR_S${PEAR_MOUNT_WIN:+ winmount=$PEAR_W} nginx=$PEAR_N manifest=$([ -s "$PEAR_WWW/manifest.json" ] && echo present || echo MISSING)"
   exit 1
 fi
 
