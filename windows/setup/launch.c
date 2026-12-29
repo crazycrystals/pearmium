@@ -251,7 +251,10 @@ static int ensure_locked_file(const wchar_t* path, const wchar_t* sddl) {
     DWORD err = GetLastError();
     return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : 1;
   }
-  if (!check_handle_admin_owned_and_single_link(h)) {
+  BY_HANDLE_FILE_INFORMATION fi;
+  if (!GetFileInformationByHandle(h, &fi) ||
+      (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      !check_handle_admin_owned_and_single_link(h)) {
     CloseHandle(h);
     return 6;
   }
@@ -298,6 +301,46 @@ static int ensure_locked_dir(const wchar_t* path, const wchar_t* sddl) {
   if (!apply_sddl_to_dir(path, sddl))
     return 6;
   return 0;
+}
+
+static int secure_unexpected_subtree(const wchar_t* dir_path,
+                                     const wchar_t* dir_sddl,
+                                     const wchar_t* file_sddl,
+                                     int depth) {
+  if (depth > 16)
+    return 6;
+  if (!apply_sddl_to_dir(dir_path, dir_sddl))
+    return 6;
+  wchar_t pattern[MAX_PATH];
+  if (swprintf_s(pattern, MAX_PATH, L"%ls\*", dir_path) <= 0)
+    return 1;
+  WIN32_FIND_DATAW ffd;
+  HANDLE hFind = FindFirstFileW(pattern, &ffd);
+  if (hFind == INVALID_HANDLE_VALUE)
+    return 0;
+  int rc = 0;
+  do {
+    if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0)
+      continue;
+    if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      rc = 6;
+      break;
+    }
+    wchar_t child[MAX_PATH];
+    if (swprintf_s(child, MAX_PATH, L"%ls\%ls", dir_path, ffd.cFileName) <= 0) {
+      rc = 1;
+      break;
+    }
+    if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      rc = secure_unexpected_subtree(child, dir_sddl, file_sddl, depth + 1);
+    } else {
+      rc = ensure_locked_file(child, file_sddl);
+    }
+    if (rc != 0)
+      break;
+  } while (FindNextFileW(hFind, &ffd));
+  FindClose(hFind);
+  return rc;
 }
 
 static int cmd_data_secure(void) {
@@ -443,7 +486,7 @@ static int cmd_data_secure(void) {
         wchar_t locked_dir_sddl[192];
         if (swprintf_s(locked_dir_sddl, 192,
                        L"%lsD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", owner_tag) <= 0 ||
-            !apply_sddl_to_dir(child, locked_dir_sddl)) {
+            secure_unexpected_subtree(child, locked_dir_sddl, file_sddl, 0) != 0) {
           FindClose(hFind);
           return 6;
         }
@@ -500,7 +543,9 @@ static int cmd_data_log(void) {
           return 6;
         }
       }
-      MoveFileExW(log_path, rot_path, MOVEFILE_REPLACE_EXISTING);
+      if (!MoveFileExW(log_path, rot_path, MOVEFILE_REPLACE_EXISTING)) {
+        // Rotation failed (e.g. locked log); continue appending rather than losing logs.
+      }
     }
   }
   HANDLE h = CreateFileW(log_path,
@@ -518,7 +563,7 @@ static int cmd_data_log(void) {
     return 6;
   }
   DWORD written = 0;
-  int ok = (len == 0) || WriteFile(h, buf, len, &written, NULL);
+  int ok = (len == 0) || (WriteFile(h, buf, len, &written, NULL) && written == len);
   CloseHandle(h);
   HeapFree(GetProcessHeap(), 0, buf);
   return ok ? 0 : 1;
@@ -569,10 +614,27 @@ static int cmd_data_write_state(void) {
     DeleteFileW(tmp_path);
     return 1;
   }
-  return MoveFileExW(tmp_path, dst_path,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-             ? 0
-             : 1;
+  HANDLE hDst = CreateFileW(
+      dst_path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (hDst != INVALID_HANDLE_VALUE) {
+    BY_HANDLE_FILE_INFORMATION dst_fi;
+    BOOL dst_ok = GetFileInformationByHandle(hDst, &dst_fi) &&
+                  (dst_fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                  check_handle_admin_owned_and_single_link(hDst);
+    CloseHandle(hDst);
+    if (!dst_ok) {
+      DeleteFileW(tmp_path);
+      return 6;
+    }
+  }
+  if (!MoveFileExW(tmp_path, dst_path,
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp_path);
+    return 1;
+  }
+  return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance,

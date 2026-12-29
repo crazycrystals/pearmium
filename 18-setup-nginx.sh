@@ -67,6 +67,8 @@ def redirect_block(route, target):
     return (
         f"location = {route} {{\n"
         f"    add_header Cache-Control \"no-store\" always;\n"
+        f"    add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;\n"
+        f"    add_header Content-Security-Policy \"default-src 'none'; base-uri 'none'; frame-ancestors 'none'\" always;\n"
         f"    add_header X-Content-Type-Options \"nosniff\" always;\n"
         f"    add_header X-Frame-Options \"DENY\" always;\n"
         f"    add_header Referrer-Policy \"no-referrer\" always;\n"
@@ -333,6 +335,8 @@ server {
         location = /win/install.ps1 {
             default_type "text/plain; charset=us-ascii";
             add_header Cache-Control "no-store" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;
@@ -340,6 +344,8 @@ server {
         location = /win/PearmiumSetup.exe {
             default_type application/vnd.microsoft.portable-executable;
             add_header Cache-Control "no-store" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;
@@ -347,6 +353,8 @@ server {
         location ~ "^/win/(x64|arm64)/[^/]+\.zip\$" {
             default_type application/zip;
             add_header Cache-Control "public, max-age=86400" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Referrer-Policy "no-referrer" always;
@@ -361,6 +369,8 @@ server {
         root $PEAR_WWW_SITE;
         default_type "text/plain; charset=utf-8";
         add_header Cache-Control "no-store" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Content-Security-Policy "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;
@@ -373,6 +383,7 @@ server {
         index index.html;
         try_files \$uri \$uri/index.html =404;
         add_header Cache-Control "no-cache" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "no-referrer" always;

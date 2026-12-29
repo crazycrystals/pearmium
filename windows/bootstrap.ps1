@@ -84,11 +84,9 @@ try {
     if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "refusing reparse point inside data dir: $($child.FullName)"
     }
-    if ($child.Name -in @('Profiles', 'Dropbox', 'BrokerState')) {
-      $ownerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-      if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
-        throw "refusing pre-existing $($child.Name) directory not owned by SYSTEM/Administrators (owner=$ownerSid)"
-      }
+    $ownerSid = (Get-Acl -LiteralPath $child.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -ne 'S-1-5-18' -and $ownerSid -ne 'S-1-5-32-544') {
+      throw "refusing pre-existing $($child.Name) not owned by SYSTEM/Administrators (owner=$ownerSid)"
     }
     if ($child.Name -eq 'Profiles') {
       $t2Sid = ''
@@ -151,7 +149,7 @@ try {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $z = [System.IO.Compression.ZipFile]::OpenRead($zip)
   try {
-    foreach ($f in 'install.ps1', 'pear-updater.ps1', 'pear-notify.ps1', 'pear-launch.exe') {
+    foreach ($f in 'install.ps1', 'pear-updater.ps1', 'pear-notify.ps1', 'pear-manager.ps1', 'pear-launch.exe') {
       $rel = "updater/$f"
       $want = $p.files.$rel
       if (-not ($want -is [string]) -or $want -notmatch '^[0-9a-f]{64}$') { throw "the signed list has no $rel" }

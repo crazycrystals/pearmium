@@ -34,11 +34,13 @@ void ContainersWebContentsUserData::CopyContainerStateForDiscardedContents(
   }
 
   std::string container_id;
-  const auto& config = old_contents->GetSiteInstance()
-                           ->GetSecurityPrincipal()
-                           .GetStoragePartitionConfig();
-  if (IsContainersStoragePartition(config)) {
-    container_id = config.partition_name();
+  if (auto* site_instance = old_contents->GetSiteInstance();
+      site_instance &&
+      IsContainersStoragePartition(
+          site_instance->GetSecurityPrincipal().GetStoragePartitionConfig())) {
+    container_id = site_instance->GetSecurityPrincipal()
+                       .GetStoragePartitionConfig()
+                       .partition_name();
   } else if (const ContainersWebContentsUserData* const old_user_data =
                  ContainersWebContentsUserData::FromWebContents(old_contents)) {
     container_id = old_user_data->container_id();

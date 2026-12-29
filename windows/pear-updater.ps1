@@ -470,7 +470,7 @@ function Pear-ReplaceFile([string]$src, [string]$dst) {
   } catch {
     if (-not (Test-Path -LiteralPath $dst)) { throw }
   }
-  $aside = '{0}.pear-old-{1}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+  $aside = '{0}.pear-old-{1}-{2}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
   Move-Item -LiteralPath $dst -Destination $aside -Force
   try {
     Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -918,6 +918,7 @@ try {
       throw "manifest expired at $($p.expires_at)"
     }
   }
+  $candidateBuiltAt = $null
   if (-not $p.PSObject.Properties['built_at'] -or -not $p.built_at) {
     if ((Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
       throw 'manifest missing required built_at field'
@@ -929,9 +930,11 @@ try {
       if ($offeredBuilt -lt $prevBuilt -and (Pear-RegValue 'AllowDowngrade' 0) -ne 1) {
         throw "manifest built_at ($($p.built_at)) is older than previously accepted ($($state['last_built_at']))"
       }
-    }
-    if (-not $state.ContainsKey('last_built_at') -or -not $state['last_built_at'] -or $offeredBuilt -gt [datetimeoffset]::Parse([string]$state['last_built_at'], [System.Globalization.CultureInfo]::InvariantCulture)) {
-      $state['last_built_at'] = $offeredBuilt.ToUniversalTime().ToString('o')
+      if ($offeredBuilt -gt $prevBuilt) {
+        $candidateBuiltAt = $offeredBuilt.ToUniversalTime().ToString('o')
+      }
+    } else {
+      $candidateBuiltAt = $offeredBuilt.ToUniversalTime().ToString('o')
     }
   }
 
@@ -1002,6 +1005,7 @@ try {
   $r = Pear-Install $tree $files $want $state
   if ($r -eq 'in-use') {
     Remove-Item -LiteralPath $x -Recurse -Force
+    if ($candidateBuiltAt) { $state['last_built_at'] = $candidateBuiltAt }
     $state['state'] = 'update-ready'
     if ($Force -or $forced) { $state['forced'] = $true }
     Pear-WriteState $state
@@ -1016,6 +1020,7 @@ try {
   $state['installed_at'] = Pear-Now
   $state['staged'] = $null
   $state['forced'] = $false
+  if ($candidateBuiltAt) { $state['last_built_at'] = $candidateBuiltAt }
   $state['state'] = 'installed'
   $state['failure'] = $null
   Pear-WriteState $state

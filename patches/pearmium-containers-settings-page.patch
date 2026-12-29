@@ -42,7 +42,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 new file mode 100644
 --- /dev/null
 +++ b/chrome/browser/ui/webui/pearmium_containers_ui.h
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,272 @@
 +// Copyright 2026 The Pearmium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -146,6 +146,28 @@ new file mode 100644
 +    ResolveJavascriptCallback(args[0], out);
 +  }
 +
++  static bool IsSafeContainerName(const std::string& name) {
++    if (name.empty() || name.size() > 64) {
++      return false;
++    }
++    for (size_t i = 0; i < name.size(); ++i) {
++      const unsigned char c = static_cast<unsigned char>(name[i]);
++      if (c < 0x20 || c == 0x7f) {
++        return false;
++      }
++      // Reject UTF-8 bidi override/isolate controls (U+202A..202E, U+2066..2069).
++      if (c == 0xe2 && i + 2 < name.size()) {
++        const unsigned char b1 = static_cast<unsigned char>(name[i + 1]);
++        const unsigned char b2 = static_cast<unsigned char>(name[i + 2]);
++        if ((b1 == 0x80 && b2 >= 0xaa && b2 <= 0xae) ||
++            (b1 == 0x81 && b2 >= 0xa6 && b2 <= 0xa9)) {
++          return false;
++        }
++      }
++    }
++    return true;
++  }
++
 +  void HandleAdd(const base::ListValue& args) {
 +    AllowJavascript();
 +    if (args.size() < 3 || !args[0].is_string() || !args[1].is_string() ||
@@ -154,7 +176,7 @@ new file mode 100644
 +    }
 +    std::string name;
 +    base::TrimWhitespaceASCII(args[1].GetString(), base::TRIM_ALL, &name);
-+    if (!name.empty()) {
++    if (IsSafeContainerName(name)) {
 +      auto list = LoadContainers();
 +      list.push_back(containers::mojom::Container::New(
 +          base::Uuid::GenerateRandomV4().AsLowercaseString(), name,
@@ -173,15 +195,17 @@ new file mode 100644
 +    const std::string& id = args[1].GetString();
 +    std::string name;
 +    base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL, &name);
-+    auto list = LoadContainers();
-+    for (auto& c : list) {
-+      if (c && c->id == id && !name.empty()) {
-+        c->name = name;
-+        c->background_color = HexToColor(args[3].GetString());
-+        break;
++    if (IsSafeContainerName(name)) {
++      auto list = LoadContainers();
++      for (auto& c : list) {
++        if (c && c->id == id) {
++          c->name = name;
++          c->background_color = HexToColor(args[3].GetString());
++          break;
++        }
 +      }
++      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
 +    }
-+    containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
 +    ResolveJavascriptCallback(args[0], base::Value(true));
 +  }
 +

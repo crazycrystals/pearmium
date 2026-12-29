@@ -560,6 +560,8 @@ PEAR_ZIP_SIZE=$(pear_json_get "$PEAR_MANIFEST" zip_size_bytes 0)
 PEAR_APP_NAME=$(pear_json_get "$PEAR_MANIFEST" app_name "")
 [ -n "$PEAR_APP_NAME" ] || PEAR_APP_NAME="Chromium.app"
 PEAR_MANIFEST_ARCH=$(pear_json_get "$PEAR_MANIFEST" arch "")
+PEAR_MIN_MACOS=$(pear_json_get "$PEAR_MANIFEST" min_macos "")
+PEAR_BUILT_AT=$(pear_json_get "$PEAR_MANIFEST" built_at "")
 PEAR_EXPIRES_AT=$(pear_json_get "$PEAR_MANIFEST" expires_at "")
 if [ -z "$PEAR_EXPIRES_AT" ]; then
   pear_warn "manifest missing required expires_at field - refusing"
@@ -590,6 +592,34 @@ if [ -n "$PEAR_MANIFEST_ARCH" ] && [ "$PEAR_MANIFEST_ARCH" != "$PEAR_ARCH" ]; th
   pear_warn "manifest arch is '$PEAR_MANIFEST_ARCH', expected '$PEAR_ARCH' - refusing"
   exit 1
 fi
+if [ -n "$PEAR_MIN_MACOS" ]; then
+  pear_valid "$PEAR_MIN_MACOS" '^[0-9]+(\.[0-9]+){1,2}$' \
+    || { pear_warn "manifest min_macos '$PEAR_MIN_MACOS' has unexpected shape - refusing"; exit 1; }
+  PEAR_OS_VER=$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "")
+  if [ -n "$PEAR_OS_VER" ] && ! /usr/bin/python3 -c '
+import sys
+def ver(s): return tuple(int(x) for x in s.split("."))
+sys.exit(0 if ver(sys.argv[1]) >= ver(sys.argv[2]) else 1)
+' "$PEAR_OS_VER" "$PEAR_MIN_MACOS" 2>/dev/null; then
+    pear_warn "Pearmium $PEAR_VERSION requires macOS $PEAR_MIN_MACOS+ (this Mac is $PEAR_OS_VER) - skipping"
+    PEAR_QUIET_FAIL=1
+    exit 0
+  fi
+fi
+PEAR_LAST_BUILT_FILE="$PEAR_LOCAL/last-built-at"
+if [ -n "$PEAR_BUILT_AT" ] && [ -f "$PEAR_LAST_BUILT_FILE" ] && [ ! -L "$PEAR_LAST_BUILT_FILE" ] && [ "${PEAR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+  PEAR_PREV_BUILT=$(/bin/cat "$PEAR_LAST_BUILT_FILE" 2>/dev/null || true)
+  if [ -n "$PEAR_PREV_BUILT" ] && ! /usr/bin/python3 -c '
+import datetime, sys
+cur = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+prev = datetime.datetime.fromisoformat(sys.argv[2].replace("Z", "+00:00"))
+sys.exit(0 if cur >= prev else 1)
+' "$PEAR_BUILT_AT" "$PEAR_PREV_BUILT" 2>/dev/null; then
+    pear_warn "REFUSING ROLLBACK: manifest built_at ($PEAR_BUILT_AT) is older than previously accepted ($PEAR_PREV_BUILT)"
+    PEAR_QUIET_FAIL=1
+    exit 1
+  fi
+fi
 # Prefer .app.zip (extracted with stock /usr/bin/ditto -xk, zero Homebrew deps)
 # whenever the manifest advertises it; fall back to .tar.zst only for legacy
 # manifests or pre-signing artifacts when zstd is installed.
@@ -618,9 +648,18 @@ case "$PEAR_WANT_SIZE" in ''|*[!0-9]*) PEAR_WANT_SIZE=0 ;; esac
 
 PEAR_INSTALLED_APP="$PEAR_INSTALL_DIR/$PEAR_APP_NAME"
 PEAR_HAVE="none"
-if [ -d "$PEAR_INSTALLED_APP" ]; then
+if [ -L "$PEAR_INSTALLED_APP" ]; then
+  pear_warn "refusing to operate on symlink at $PEAR_INSTALLED_APP"
+  exit 1
+elif [ -d "$PEAR_INSTALLED_APP" ]; then
   PEAR_HAVE=$(/usr/bin/defaults read "$PEAR_INSTALLED_APP/Contents/Info" \
     CFBundleShortVersionString 2>/dev/null || echo "unknown")
+  if ! pear_valid "$PEAR_HAVE" '^[0-9]+(\.[0-9]+){1,3}$'; then
+    if [ "${PEAR_FORCE:-0}" != "1" ] && [ "${PEAR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+      pear_warn "cannot verify installed version ('$PEAR_HAVE') - refusing to bypass downgrade check (set PEAR_FORCE=1 to override)"
+      exit 1
+    fi
+  fi
 fi
 pear_say "installed=$PEAR_HAVE available=$PEAR_VERSION"
 
@@ -742,12 +781,35 @@ pear_say "sha256 verified"
 # bundle signature before promoting it into $PEAR_STAGE/$PEAR_APP_NAME.
 PEAR_EXTRACT_DIR=$(mktemp -d "$PEAR_STAGE/extract.XXXXXX")
 if [ "$PEAR_USE_ZIP" = "1" ]; then
+  if ! /usr/bin/python3 - "$PEAR_STAGE/$PEAR_FILE" <<'PYZIP'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    for info in zf.infolist():
+        name = info.filename
+        if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
+            raise SystemExit(f"unsafe zip path: {name}")
+PYZIP
+  then
+    rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
+    pear_warn "archive failed entry validation"; exit 1
+  fi
   if ! /usr/bin/ditto -xk "$PEAR_STAGE/$PEAR_FILE" "$PEAR_EXTRACT_DIR"; then
     rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
     pear_warn "extraction failed"; exit 1
   fi
 else
-  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar -C "$PEAR_EXTRACT_DIR" -xf -; then
+  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar -tf - | /usr/bin/python3 -c '
+import sys
+for line in sys.stdin:
+    name = line.rstrip("\r\n")
+    if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
+        raise SystemExit(1)
+'
+  then
+    rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
+    pear_warn "archive failed entry validation"; exit 1
+  fi
+  if ! /usr/bin/env zstd -dc "$PEAR_STAGE/$PEAR_FILE" | tar --no-same-owner --no-same-permissions -C "$PEAR_EXTRACT_DIR" -xf -; then
     rm -rf "$PEAR_EXTRACT_DIR" "$PEAR_STAGE/$PEAR_FILE"
     pear_warn "extraction failed"; exit 1
   fi
@@ -941,6 +1003,9 @@ fi
 PEAR_SMOKE=$("$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC" --version 2>&1)
 if [ -n "$PEAR_SMOKE" ] && printf '%s' "$PEAR_SMOKE" | grep -qF "$PEAR_VERSION"; then
   pear_say "smoke test OK: $PEAR_SMOKE"
+  if [ -n "$PEAR_BUILT_AT" ] && [ ! -L "$PEAR_LAST_BUILT_FILE" ]; then
+    printf '%s\n' "$PEAR_BUILT_AT" > "$PEAR_LAST_BUILT_FILE.tmp" && chmod 600 "$PEAR_LAST_BUILT_FILE.tmp" && mv -f "$PEAR_LAST_BUILT_FILE.tmp" "$PEAR_LAST_BUILT_FILE"
+  fi
   /usr/bin/touch "$PEAR_INSTALLED_APP" 2>/dev/null || true
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$PEAR_INSTALLED_APP" >/dev/null 2>&1 || true
   pear_ready_clear "installed successfully"

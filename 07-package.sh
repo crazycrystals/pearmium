@@ -192,6 +192,10 @@ PEAR_PATCH_COMMIT=$(sed -n 's/^trivalent_commit="\(.*\)"$/\1/p' "$PEAR_PSTAMP" 2
 : "${PEAR_PATCH_COMMIT:=unknown}"
 echo "  patch provenance: $PEAR_PATCH_SRC @ $PEAR_PATCH_COMMIT"
 PEAR_MIN_MACOS=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("LSMinimumSystemVersion",""))' "$PEAR_APP/Contents/Info.plist" 2>/dev/null || true)
+if [ -n "$PEAR_MIN_MACOS" ] && ! printf '%s' "$PEAR_MIN_MACOS" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
+  echo "WARN: ignoring unexpected LSMinimumSystemVersion '$PEAR_MIN_MACOS'" >&2
+  PEAR_MIN_MACOS=""
+fi
 PEAR_UPDATER_SH_SHA=$(sha256sum "$PEAR_ROOT/pear-updater.sh" | awk '{print $1}')
 PEAR_UPDATER_PLIST_SHA=$(sha256sum "$PEAR_ROOT/com.pear.chromium.updater.plist" | awk '{print $1}')
 python3 - "$PEAR_DIST/manifest.json.tmp" "$PEAR_VERSION" "$(basename "$PEAR_TAR")" "$(basename "$PEAR_ZIP")" "$PEAR_APP_NAME" "$PEAR_SHA" "$PEAR_SIZE" "$PEAR_ZIP_SHA" "$PEAR_ZIP_SIZE" "$PEAR_UPDATER_SH_SHA" "$PEAR_UPDATER_PLIST_SHA" "$PEAR_MAC_CPU" "${PEAR_MIN_MACOS:-13.0}" "$(date -Is)" "$PEAR_WV_OK" "$PEAR_ENT_N" "$PEAR_SIGNED" "$PEAR_CERT_SHA1" "$PEAR_PATCH_SRC" "$PEAR_PATCH_COMMIT" <<'PYEOF'
@@ -242,8 +246,8 @@ if [ -f "$PEAR_P12" ] && [ -f "$PEAR_PASS_FILE" ]; then
   chmod 700 "$PEAR_SIG_TMP"
   PEAR_P12_PASS=$(cat "$PEAR_PASS_FILE")
   export PEAR_P12_PASS
-  openssl pkcs12 -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null \
-    || openssl pkcs12 -legacy -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null
+  ( umask 077 && { openssl pkcs12 -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null \
+    || openssl pkcs12 -legacy -in "$PEAR_P12" -passin env:PEAR_P12_PASS -nocerts -nodes -out "$PEAR_SIG_TMP/key.pem" 2>/dev/null; } )
   unset PEAR_P12_PASS
   openssl dgst -sha256 -sign "$PEAR_SIG_TMP/key.pem" -binary "$PEAR_DIST/manifest.json" > "$PEAR_SIG_TMP/sig.bin"
   python3 - "$PEAR_DIST/manifest.json" "$PEAR_SIG_TMP/sig.bin" "$PEAR_VERSION" "$PEAR_DIST/manifest.sig.json.tmp" <<'PYEOF'

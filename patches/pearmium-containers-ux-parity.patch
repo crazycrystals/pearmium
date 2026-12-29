@@ -996,7 +996,7 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
        base::DictValue d;
        d.Set("id", c->id);
        d.Set("name", c->name);
-@@ -147,8 +153,46 @@
+@@ -171,10 +177,59 @@
      }
      const std::string& id = args[1].GetString();
      auto list = LoadContainers();
@@ -1008,20 +1008,31 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 +    }
      std::erase_if(list, [&](const auto& c) { return c && c->id == id; });
      containers::SetContainersToPrefs(list, *GetProfile()->GetPrefs());
-+    ResolveJavascriptCallback(args[0], base::Value(true));
-+  }
+     ResolveJavascriptCallback(args[0], base::Value(true));
+   }
 +
 +  void HandleOpenTab(const base::ListValue& args) {
 +    AllowJavascript();
 +    if (args.size() < 2 || !args[0].is_string() || !args[1].is_string()) {
 +      return;
 +    }
-+    if (auto* tab = tabs::TabInterface::MaybeGetFromContents(
-+            web_ui()->GetWebContents())) {
-+      if (auto* browser = tab->GetBrowserWindowInterface()) {
-+        const std::string& cid = args[1].GetString();
-+        const bool is_temp = cid.rfind("t-", 0) == 0;
-+        pearmium::containers_ui::OpenNewTabInContainer(browser, cid, is_temp);
++    const std::string& cid = args[1].GetString();
++    const bool is_temp = containers::IsTemporaryContainerId(cid);
++    bool known = is_temp;
++    if (!known) {
++      for (const auto& c : LoadContainers()) {
++        if (c && c->id == cid) {
++          known = true;
++          break;
++        }
++      }
++    }
++    if (known) {
++      if (auto* tab = tabs::TabInterface::MaybeGetFromContents(
++              web_ui()->GetWebContents())) {
++        if (auto* browser = tab->GetBrowserWindowInterface()) {
++          pearmium::containers_ui::OpenNewTabInContainer(browser, cid, is_temp);
++        }
 +      }
 +    }
 +    ResolveJavascriptCallback(args[0], base::Value(true));
@@ -1040,51 +1051,14 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
 +        pearmium::containers_ui::OpenNewTabInContainer(browser, tid, true);
 +      }
 +    }
-     ResolveJavascriptCallback(args[0], base::Value(true));
-   }
++    ResolveJavascriptCallback(args[0], base::Value(true));
++  }
  };
-@@ -175,44 +219,77 @@
-                         GotDataCallback callback) override {
-     static constexpr char kHtml[] = R"HTML(<!doctype html>
- <meta charset="utf-8"><meta name="color-scheme" content="light dark">
--<title>Pearmium Containers</title>
-+<title>Pearmium Container Tabs</title>
- <style>
--  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
--  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
--  .row input[type=text] { flex: 1; padding: .4rem; }
--  button { padding: .4rem .8rem; cursor: pointer; }
-+  body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
-+  h1 { margin-bottom: .25rem; }
-+  .hint { color: #888; font-size: .92rem; margin-top: 0; }
-+  .toolbar, .row { display: flex; gap: .5rem; align-items: center; margin: .6rem 0; }
-+  .row { padding: .45rem .6rem; border: 1px solid rgba(128,128,128,.25); border-radius: 10px; }
-+  .row input[type=text], .toolbar input[type=text] { flex: 1; padding: .4rem .55rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); }
-+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; min-width: 56px; text-align: center; }
-+  button { padding: .4rem .75rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); cursor: pointer; background: transparent; color: inherit; }
-+  button.primary { background: #3f39e8; color: #fff; border-color: #3f39e8; }
-+  button.danger:hover { border-color: #dc2626; color: #dc2626; }
-+  .status { font-size: .88rem; color: #16a34a; min-height: 1.2em; }
- </style>
--<h1>Containers</h1>
--<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
--<div class="row">
--  <input id="newName" type="text" placeholder="New container name">
--  <input id="newColor" type="color" value="#3f39e8">
--  <button id="addBtn">Add</button>
-+<h1>Container Tabs</h1>
-+<p class="hint">Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds. Right-click any link, tab, or the <b>+</b> button to open tabs in a container.</p>
-+<div class="toolbar">
-+  <input id="newName" type="text" placeholder="New container name (e.g. Banking, Alt Account)">
-+  <input id="newColor" type="color" value="#3f39e8" title="Container color">
-+  <button id="addBtn" class="primary">Add Container</button>
-+  <button id="tempBtn">New Temporary Container</button>
- </div>
-+<div id="status" class="status"></div>
- <div id="list"></div>
-+<p class="hint">Tip: You can also launch URLs from the command line with <code>--container="Work"</code> or <code>--temporary-container</code>. Deleting a container removes it from menus; open tabs keep their color and isolation until closed. Temporary containers use in-memory storage.</p>
- <script type="module">
- import {sendWithPromise} from 'chrome://resources/js/cr.js';
+ 
+ class PearmiumContainersDataSource : public content::URLDataSource {
+@@ -199,26 +254,49 @@
+     if (url.path() == "/containers.js") {
+       static constexpr char kJs[] = R"JS(import {sendWithPromise} from 'chrome://resources/js/cr.js';
  const listEl = document.getElementById('list');
 +const statusEl = document.getElementById('status');
 +function flash(msg) {
@@ -1131,13 +1105,55 @@ diff --git a/chrome/browser/ui/webui/pearmium_containers_ui.h b/chrome/browser/u
    if (!n.value.trim()) return;
    await sendWithPromise('addContainer', n.value, document.getElementById('newColor').value);
 -  n.value = ''; refresh();
--};
 +  flash('Added ' + n.value.trim()); n.value = ''; refresh();
-+};
+ };
 +document.getElementById('tempBtn').onclick = () => sendWithPromise('openTempContainerTab');
- refresh();
- </script>)HTML";
+ refresh();)JS";
+       std::move(callback).Run(
+           base::MakeRefCounted<base::RefCountedString>(std::string(kJs)));
+@@ -226,21 +304,31 @@
+     }
+     static constexpr char kHtml[] = R"HTML(<!doctype html>
+ <meta charset="utf-8"><meta name="color-scheme" content="light dark">
+-<title>Pearmium Containers</title>
++<title>Pearmium Container Tabs</title>
+ <style>
+-  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; }
+-  .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
+-  .row input[type=text] { flex: 1; padding: .4rem; }
+-  button { padding: .4rem .8rem; cursor: pointer; }
++  body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }
++  h1 { margin-bottom: .25rem; }
++  .hint { color: #888; font-size: .92rem; margin-top: 0; }
++  .toolbar, .row { display: flex; gap: .5rem; align-items: center; margin: .6rem 0; }
++  .row { padding: .45rem .6rem; border: 1px solid rgba(128,128,128,.25); border-radius: 10px; }
++  .row input[type=text], .toolbar input[type=text] { flex: 1; padding: .4rem .55rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); }
++  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; min-width: 56px; text-align: center; }
++  button { padding: .4rem .75rem; border-radius: 6px; border: 1px solid rgba(128,128,128,.4); cursor: pointer; background: transparent; color: inherit; }
++  button.primary { background: #3f39e8; color: #fff; border-color: #3f39e8; }
++  button.danger:hover { border-color: #dc2626; color: #dc2626; }
++  .status { font-size: .88rem; color: #16a34a; min-height: 1.2em; }
+ </style>
+-<h1>Containers</h1>
+-<p>Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds.</p>
+-<div class="row">
+-  <input id="newName" type="text" placeholder="New container name">
+-  <input id="newColor" type="color" value="#3f39e8">
+-  <button id="addBtn">Add</button>
++<h1>Container Tabs</h1>
++<p class="hint">Each container isolates cookies, Local Storage, IndexedDB, Service Workers, and anti-fingerprinting noise seeds. Right-click any link, tab, or the <b>+</b> button to open tabs in a container.</p>
++<div class="toolbar">
++  <input id="newName" type="text" placeholder="New container name (e.g. Banking, Alt Account)">
++  <input id="newColor" type="color" value="#3f39e8" title="Container color">
++  <button id="addBtn" class="primary">Add Container</button>
++  <button id="tempBtn">New Temporary Container</button>
+ </div>
++<div id="status" class="status"></div>
+ <div id="list"></div>
++<p class="hint">Tip: You can also launch URLs from the command line with <code>--container="Work"</code> or <code>--temporary-container</code>. Deleting a container removes it from menus; open tabs keep their color and isolation until closed. Temporary containers use in-memory storage.</p>
+ <script type="module" src="containers.js"></script>)HTML";
      std::move(callback).Run(
+         base::MakeRefCounted<base::RefCountedString>(std::string(kHtml)));
 diff --git a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
 --- a/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts
 +++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html.ts

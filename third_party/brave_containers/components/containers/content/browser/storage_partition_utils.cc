@@ -65,12 +65,13 @@ std::string GetContainerIdForWebContents(content::WebContents* web_contents) {
     return std::string();
   }
 
-  const auto& config = web_contents->GetSiteInstance()
-                           ->GetSecurityPrincipal()
-                           .GetStoragePartitionConfig();
-  if (std::string_view id = GetContainerIdFromStoragePartitionConfig(config);
-      !id.empty()) {
-    return std::string(id);
+  if (auto* site_instance = web_contents->GetSiteInstance()) {
+    const auto& config =
+        site_instance->GetSecurityPrincipal().GetStoragePartitionConfig();
+    if (std::string_view id = GetContainerIdFromStoragePartitionConfig(config);
+        !id.empty()) {
+      return std::string(id);
+    }
   }
 
   const ContainersWebContentsUserData* user_data =

@@ -213,7 +213,7 @@ OURS. Applied AFTER pearmium-win-tier2-pwa-and-taskbar.patch.
 +      const base::span<const uint8_t> payload = validation_data.subspan<2>();
 +      const std::string_view payload_sv(
 +          reinterpret_cast<const char*>(payload.data()), payload.size());
-+      const size_t delim_pos = payload_sv.find(kTier2CallerSidDelimiter);
++      const size_t delim_pos = payload_sv.rfind(kTier2CallerSidDelimiter);
 +      const base::span<const uint8_t> path_part =
 +          delim_pos == std::string_view::npos ? payload
 +                                              : payload.first(delim_pos);

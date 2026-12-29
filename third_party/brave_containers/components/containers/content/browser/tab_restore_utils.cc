@@ -6,6 +6,7 @@
 #include "brave/components/containers/content/browser/tab_restore_utils.h"
 
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
+#include "brave/components/containers/core/browser/temporary_container.h"
 #include "brave/components/containers/core/common/features.h"
 #include "components/sessions/core/serialized_navigation_entry.h"
 #include "content/public/browser/browser_context.h"
@@ -38,7 +39,9 @@ GetStoragePartitionConfigToRestore(
                                       storage_partition_key->second)) {
     return content::StoragePartitionConfig::Create(
         browser_context, storage_partition_key->first,
-        storage_partition_key->second, browser_context->IsOffTheRecord());
+        storage_partition_key->second,
+        browser_context->IsOffTheRecord() ||
+            IsTemporaryContainerId(storage_partition_key->second));
   }
 
   return std::nullopt;

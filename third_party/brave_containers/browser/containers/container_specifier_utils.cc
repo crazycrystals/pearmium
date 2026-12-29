@@ -9,6 +9,7 @@
 #include "brave/browser/containers/containers_service_factory.h"
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
 #include "brave/components/containers/core/browser/containers_service.h"
+#include "brave/components/containers/core/browser/temporary_container.h"
 #include "brave/components/containers/core/common/features.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
@@ -76,7 +77,8 @@ GetStoragePartitionConfigForContainerSpecifier(
               container_specifier)) {
     return content::StoragePartitionConfig::Create(
         browser_context, kContainersStoragePartitionDomain, *container_id,
-        browser_context->IsOffTheRecord());
+        browser_context->IsOffTheRecord() ||
+            IsTemporaryContainerId(*container_id));
   }
 
   return std::nullopt;

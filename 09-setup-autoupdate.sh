@@ -72,6 +72,8 @@ function run() {
 }
 PEARJXA
   ) || die "manifest.json is not valid or has no filename"
+printf '%s' "$pear_artifact" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*\.(app\.zip|tar\.zst)$' \
+  || die "manifest artifact name has unexpected shape: $pear_artifact"
 pear_c_status=$(pear_code "$PEAR_BASEURL/status.json")
 pear_c_missing=$(pear_code "$PEAR_BASEURL/__pear_nope__")
 pear_c_range=$(pear_code -r 0-0 "$PEAR_BASEURL$PEAR_CHANNEL_PREFIX/$pear_artifact")
@@ -94,6 +96,7 @@ if [ "$pear_req" != "$pear_want_req" ] && [ "$pear_req" != "$pear_want_req_alt" 
   die "csreq does not exactly match pinned requirement: $pear_req"
 fi
 cp -f "$PEAR_CSREQ_SRC" "$PEAR_LOCAL/pearmium-designated.csreq"
+chmod 600 "$PEAR_LOCAL/pearmium-designated.csreq"
 say "    $pear_req"
 
 say "[4/6] writing updater.conf"
@@ -144,10 +147,16 @@ if xcrun --find swiftc > /dev/null 2>&1; then
       [ "$pear_i" = 1 ] && say "    waiting for a running Pearmium Updater to finish"
       sleep 2
     done
-    rm -rf "$PEAR_HELPER.new"
+    rm -rf "$PEAR_HELPER.new" "$PEAR_HELPER.old"
     ditto "$pear_build/Pearmium Updater.app" "$PEAR_HELPER.new"
-    rm -rf "$PEAR_HELPER"
-    mv "$PEAR_HELPER.new" "$PEAR_HELPER"
+    if [ -d "$PEAR_HELPER" ]; then
+      mv "$PEAR_HELPER" "$PEAR_HELPER.old"
+    fi
+    if ! mv "$PEAR_HELPER.new" "$PEAR_HELPER"; then
+      [ -d "$PEAR_HELPER.old" ] && mv "$PEAR_HELPER.old" "$PEAR_HELPER"
+      die "failed to install $PEAR_HELPER"
+    fi
+    rm -rf "$PEAR_HELPER.old"
     # So that a notification click can find it: macOS launches the app that
     # posted a notification by bundle id, through LaunchServices.
     "$PEAR_LSREGISTER" -f "$PEAR_HELPER" || true

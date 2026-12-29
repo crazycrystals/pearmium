@@ -176,6 +176,8 @@ def pear_fetch_gcs(dep_path, bucket, objects, dry_run):
             elif dest.endswith(".zip"):
                 with zipfile.ZipFile(dest) as zf:
                     for info in zf.infolist():
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            raise ValueError("unsafe zip symlink entry: %s" % info.filename)
                         target = os.path.realpath(os.path.join(root_real, info.filename))
                         if target != root_real and not target.startswith(root_real + os.sep):
                             raise ValueError("unsafe zip member path: %s" % info.filename)
@@ -198,6 +200,9 @@ def pear_fetch_git_pinned(dep_path, url_at_rev, dry_run):
     pear_log("    git %s @ %s" % (url, rev))
     if dry_run:
         return True
+    if not url.startswith("https://"):
+        pear_log("    REFUSED: non-HTTPS git URL: %s" % url)
+        return False
     if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
         pear_log("    REFUSED: pin is not a full commit hash")
         return False

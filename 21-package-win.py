@@ -374,9 +374,10 @@ def main():
     setup_exe, setup_ps1 = build_setup(os.path.join(args.dist, "setup-build"), key_path, crt_path, der_b64, baseurl)
     print("  PearmiumSetup.exe %d KB, install.ps1 signed" % (os.path.getsize(setup_exe) >> 10))
     env_path = os.path.join(args.dist, stage_name + ".manifest.json")
-    with open(env_path, "w") as f:
+    with open(env_path + ".tmp", "w") as f:
         json.dump(envelope, f, indent=1)
         f.write("\n")
+    os.replace(env_path + ".tmp", env_path)
     print("  %s (%d MB) sha256 %s, %d files" % (zip_path, os.path.getsize(zip_path) >> 20, zip_sha, len(files)))
     print("  %s" % env_path)
 

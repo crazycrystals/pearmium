@@ -60,8 +60,15 @@ remote="$1"
 branch="$2"
 cd "$remote"
 git pull --ff-only origin "$branch"
-mkdir -p site/updater
-git ls-files -z 'pear-*.sh' 'com.pear.*.plist' | xargs -0 -I{} cp -f '{}' site/updater/
+rm -rf site/updater.new site/updater.old
+mkdir -p site/updater.new
+git ls-files -z 'pear-*.sh' 'com.pear.*.plist' | xargs -0 -I{} cp -f '{}' site/updater.new/
+chmod -R a+rX site/updater.new
+if [ -d site/updater ]; then
+  mv site/updater site/updater.old
+fi
+mv site/updater.new site/updater
+rm -rf site/updater.old
 chmod -R a+rX site
 REMOTE_DEPLOY
 
@@ -113,8 +120,10 @@ PEAREOF
 if [ "$pear_triv" = "MISSING" ]; then
   warn "no Trivalent checkout at $PEAR_REMOTE/trivalent (10-autobuild.sh will clone it on next run)"
 else
-  set -- $pear_triv
-  printf "  trivalent checkout : %s on %s, %s patches\n" "$1" "$2" "$3"
+  IFS=' ' read -r pear_t_sha pear_t_branch pear_t_count <<EOF
+$pear_triv
+EOF
+  printf "  trivalent checkout : %s on %s, %s patches\n" "$pear_t_sha" "$pear_t_branch" "$pear_t_count"
 fi
 printf "  known manifest     : %s patches\n" "$(grep -vc '^#\|^[[:space:]]*$' patches/trivalent-known-patches.txt)"
 

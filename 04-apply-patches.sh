@@ -135,8 +135,9 @@ apply_pear_patch() {
     fi
     pear_ok=$((pear_ok+1))
   else
-    # If a later patch shifted context, patch(1) detects it via reverse heuristic.
-    if grep -q "Reversed (or previously applied) patch detected" "$PEAR_DRY_LOG"; then
+    # Only treat as already-applied when reverse heuristic triggered AND no hunk failed.
+    if grep -q "Reversed (or previously applied) patch detected" "$PEAR_DRY_LOG" \
+       && ! grep -qE "FAILED|can't find file|No file to patch" "$PEAR_DRY_LOG"; then
       pear_skip=$((pear_skip+1))
       return
     fi

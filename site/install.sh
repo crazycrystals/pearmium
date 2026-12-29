@@ -210,9 +210,18 @@ mkdir -p "$PEAR_INSTALL_DIR" 2>/dev/null || true
 
 PEAR_INSTALLED_APP="$PEAR_INSTALL_DIR/$PEAR_APP_NAME"
 PEAR_EXEC="${PEAR_APP_NAME%.app}"
-if [ -d "$PEAR_INSTALLED_APP" ]; then
+if [ -L "$PEAR_INSTALLED_APP" ]; then
+  die "refusing to overwrite symlink at $PEAR_INSTALLED_APP"
+elif [ -d "$PEAR_INSTALLED_APP" ]; then
   PEAR_HAVE=$(/usr/bin/defaults read "$PEAR_INSTALLED_APP/Contents/Info" \
     CFBundleShortVersionString 2>/dev/null || echo "unknown")
+  case "$PEAR_HAVE" in
+    *[!0-9.]*|''|.*|*.)
+      if [ "${PEAR_FORCE:-0}" != "1" ] && [ "${PEAR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+        die "cannot verify installed version ($PEAR_HAVE); refusing install (set PEAR_FORCE=1 to override)"
+      fi
+      ;;
+  esac
   if pear_ver_lt "$PEAR_VERSION" "$PEAR_HAVE"; then
     die "refusing downgrade: installed $PEAR_HAVE is newer than offered $PEAR_VERSION"
   fi
@@ -244,6 +253,14 @@ say "    sha256 verified"
 
 say "[3/6] extracting and verifying code signature"
 mkdir -p "$PEAR_TMP/unpack"
+/usr/bin/python3 - "$PEAR_TMP/$PEAR_ZIP" <<'PYZIP' || die "archive failed entry validation"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    for info in zf.infolist():
+        name = info.filename
+        if name.startswith("/") or name.startswith("\\") or ".." in name.replace("\\", "/").split("/"):
+            raise SystemExit(f"unsafe zip path: {name}")
+PYZIP
 /usr/bin/ditto -xk "$PEAR_TMP/$PEAR_ZIP" "$PEAR_TMP/unpack" \
   || die "extraction with ditto failed"
 PEAR_STAGE_APP="$PEAR_TMP/unpack/$PEAR_APP_NAME"
@@ -329,7 +346,7 @@ if ! mv "$PEAR_STAGE_APP" "$PEAR_INSTALLED_APP"; then
 fi
 
 /usr/bin/xattr -cr "$PEAR_INSTALLED_APP" 2>/dev/null || true
-if ! /usr/bin/codesign --verify --deep --strict -R "=$PEAR_WANT_REQ" "$PEAR_INSTALLED_APP" >/dev/null 2>&1; then
+if ! /usr/bin/codesign --verify --deep --strict -R "=$pear_want_req_alt" "$PEAR_INSTALLED_APP" >/dev/null 2>&1; then
   warn "post-move signature verification failed - rolling back"
   rm -rf "$PEAR_INSTALLED_APP"
   [ -d "$PEAR_INSTALLED_APP.pear-old" ] && mv "$PEAR_INSTALLED_APP.pear-old" "$PEAR_INSTALLED_APP"

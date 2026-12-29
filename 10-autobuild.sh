@@ -383,7 +383,7 @@ bash "$PEAR_ROOT/17-publish-status.sh" >/dev/null 2>&1 || true
 PEAR_OUTCOME="built"
 
 echo "=== cleaning up previous source tree ==="
-rm -rf "$PEAR_ROOT/chromium/src.prev"
+rm -rf "$PEAR_SRC.prev"
 
 echo "############ AUTOBUILD COMPLETE: $PEAR_NEW_VERSION ############"
 cat "$PEAR_ROOT/dist/manifest.json"

@@ -37,14 +37,16 @@ diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/thir
  #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
  
  namespace blink {
-@@ -126,19 +127,47 @@
+@@ -126,19 +127,55 @@
  void AnalyserNode::getFloatFrequencyData(NotShared<DOMFloat32Array> array) {
    GetAnalyserHandler().GetFloatFrequencyData(array.Get(),
                                               context()->currentTime());
 +  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
 +    auto* ctx = GetExecutionContext();
 +    const std::string key =
-+        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++        (ctx && ctx->GetSecurityOrigin())
++            ? ctx->GetSecurityOrigin()->ToString().Utf8()
++            : std::string();
 +    ApplyHeliumAudioFloatJitter(
 +        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
 +  }
@@ -56,7 +58,9 @@ diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/thir
 +  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
 +    auto* ctx = GetExecutionContext();
 +    const std::string key =
-+        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++        (ctx && ctx->GetSecurityOrigin())
++            ? ctx->GetSecurityOrigin()->ToString().Utf8()
++            : std::string();
 +    ApplyHeliumAudioByteJitter(
 +        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
 +  }
@@ -67,7 +71,9 @@ diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/thir
 +  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
 +    auto* ctx = GetExecutionContext();
 +    const std::string key =
-+        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++        (ctx && ctx->GetSecurityOrigin())
++            ? ctx->GetSecurityOrigin()->ToString().Utf8()
++            : std::string();
 +    ApplyHeliumAudioFloatJitter(
 +        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
 +  }
@@ -78,7 +84,9 @@ diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/thir
 +  if (IsHeliumAudioNoiseEnabled() && array && array->Data()) {
 +    auto* ctx = GetExecutionContext();
 +    const std::string key =
-+        ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++        (ctx && ctx->GetSecurityOrigin())
++            ? ctx->GetSecurityOrigin()->ToString().Utf8()
++            : std::string();
 +    ApplyHeliumAudioByteJitter(
 +        array->AsSpan(), DeriveHeliumToken(HeliumNoiseFeature::kAudio, key));
 +  }

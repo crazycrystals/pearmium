@@ -46,7 +46,7 @@ done
 resolve_user_home() {
   local u="$1"
   [[ "$u" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid username: $u"
-  /usr/bin/dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
+  /usr/bin/dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '/^NFSHomeDirectory: /{sub(/^NFSHomeDirectory: /, ""); print}'
 }
 
 TARGET_HOME=$(resolve_user_home "$TARGET_USER" || true)
@@ -71,8 +71,10 @@ case "$ACTION" in
 
     say "writing ProxyMode=direct into $PEAR_MANAGED_PLIST"
     python3 - "$PEAR_MANAGED_PLIST" <<'PY'
-import os, plistlib, sys
+import os, plistlib, sys, tempfile
 path = sys.argv[1]
+if os.path.islink(path):
+    raise SystemExit(f"refusing symlink: {path}")
 data = {}
 if os.path.exists(path):
     with open(path, "rb") as fh:
@@ -80,11 +82,16 @@ if os.path.exists(path):
     if isinstance(existing, dict):
         data = existing
 data["ProxyMode"] = "direct"
-tmp = path + ".tmp"
-with open(tmp, "wb") as fh:
-    plistlib.dump(data, fh)
-os.chmod(tmp, 0o644)
-os.replace(tmp, path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".pear-plist.")
+try:
+    with os.fdopen(fd, "wb") as fh:
+        plistlib.dump(data, fh)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
 PY
     chown root:wheel "$PEAR_MANAGED_PLIST"
     chmod 644 "$PEAR_MANAGED_PLIST"
@@ -92,6 +99,7 @@ PY
 
     if [ "$ENFORCE_CS" -eq 1 ]; then
       say "enabling strict CS_VALID enforcement marker: $PEAR_ENFORCE_CS"
+      [ ! -L "$PEAR_ENFORCE_CS" ] || die "refusing symlink: $PEAR_ENFORCE_CS"
       : > "$PEAR_ENFORCE_CS"
       chown root:wheel "$PEAR_ENFORCE_CS"
       chmod 644 "$PEAR_ENFORCE_CS"
@@ -146,18 +154,25 @@ PY
     if [ -f "$PEAR_MANAGED_PLIST" ]; then
       say "removing ProxyMode from $PEAR_MANAGED_PLIST"
       python3 - "$PEAR_MANAGED_PLIST" <<'PY'
-import os, plistlib, sys
+import os, plistlib, sys, tempfile
 path = sys.argv[1]
+if os.path.islink(path):
+    raise SystemExit(f"refusing symlink: {path}")
 with open(path, "rb") as fh:
     data = plistlib.load(fh)
 if isinstance(data, dict):
     data.pop("ProxyMode", None)
     if data:
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as fh:
-            plistlib.dump(data, fh)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".pear-plist.")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                plistlib.dump(data, fh)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
     else:
         os.remove(path)
 PY

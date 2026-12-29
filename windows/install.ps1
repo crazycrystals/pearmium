@@ -1058,7 +1058,7 @@ try {
         # allows renaming a running image, so move it aside and copy in the new
         # one; the sidecar is swept by the updater on its next run.
         if (-not (Test-Path -LiteralPath $dst)) { throw }
-        $aside = '{0}.pear-old-{1}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
+        $aside = '{0}.pear-old-{1}-{2}' -f $dst, [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'), ([guid]::NewGuid().ToString('N').Substring(0, 8))
         Move-Item -LiteralPath $dst -Destination $aside -Force
         try { Copy-Item -LiteralPath $src -Destination $dst -Force }
         catch { Move-Item -LiteralPath $aside -Destination $dst -Force; throw }

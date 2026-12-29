@@ -109,7 +109,7 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
  #include "base/win/registry.h"
  #include "base/win/scoped_bstr.h"
  #include "base/win/scoped_variant.h"
-@@ -403,6 +407,109 @@
+@@ -403,6 +407,151 @@
    return false;
  }
  
@@ -175,19 +175,61 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
 +                       FILE_ATTRIBUTE_DIRECTORY)) != 0) {
 +    return false;
 +  }
-+  // Verify updater_dir and pear-notify.ps1 are owned by SYSTEM or Administrators.
++  // Verify updater_dir and pear-notify.ps1 are owned by SYSTEM/Administrators
++  // and have no non-admin write/delete/ACL-modify ACEs in their DACL.
 +  auto is_admin_owned = [](const base::FilePath& p) -> bool {
 +    PSID owner = nullptr;
++    PACL dacl = nullptr;
 +    PSECURITY_DESCRIPTOR sd = nullptr;
-+    if (::GetNamedSecurityInfoW(p.value().c_str(), SE_FILE_OBJECT,
-+                                OWNER_SECURITY_INFORMATION, &owner, nullptr,
-+                                nullptr, nullptr, &sd) != ERROR_SUCCESS ||
++    if (::GetNamedSecurityInfoW(
++            p.value().c_str(), SE_FILE_OBJECT,
++            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner,
++            nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS ||
 +        !sd) {
 +      return false;
 +    }
-+    const bool ok = owner &&
-+                    (::IsWellKnownSid(owner, WinLocalSystemSid) ||
-+                     ::IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
++    auto is_admin_sid = [](PSID sid) -> bool {
++      return sid && (::IsWellKnownSid(sid, WinLocalSystemSid) ||
++                     ::IsWellKnownSid(sid, WinBuiltinAdministratorsSid));
++    };
++    bool ok = is_admin_sid(owner) && dacl != nullptr;
++    if (ok) {
++      ACL_SIZE_INFORMATION acl_info = {};
++      if (!::GetAclInformation(dacl, &acl_info, sizeof(acl_info),
++                               AclSizeInformation)) {
++        ok = false;
++      } else {
++        constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
++                                     FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
++                                     DELETE | WRITE_DAC | WRITE_OWNER |
++                                     GENERIC_WRITE | GENERIC_ALL;
++        for (DWORD i = 0; i < acl_info.AceCount; ++i) {
++          LPVOID ace_ptr = nullptr;
++          if (!::GetAce(dacl, i, &ace_ptr) || !ace_ptr) {
++            ok = false;
++            break;
++          }
++          const auto* header = static_cast<const PACE_HEADER>(ace_ptr);
++          if (header->AceType == ACCESS_DENIED_ACE_TYPE ||
++              header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE) {
++            continue;
++          }
++          if (header->AceType != ACCESS_ALLOWED_ACE_TYPE &&
++              header->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
++            ok = false;
++            break;
++          }
++          const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(ace_ptr);
++          if ((allowed->Mask & kWriteMask) == 0) {
++            continue;
++          }
++          if (!is_admin_sid(const_cast<DWORD*>(&allowed->SidStart))) {
++            ok = false;
++            break;
++          }
++        }
++      }
++    }
 +    ::LocalFree(sd);
 +    return ok;
 +  };

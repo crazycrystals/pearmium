@@ -514,38 +514,34 @@ diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/
  #include "base/not_fatal_until.h"
  #include "base/time/time.h"
  #include "base/version.h"
-@@ -442,6 +447,37 @@
+@@ -442,6 +447,33 @@
      }
  
      NavigateParams params(browser, tab.url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
 +#if BUILDFLAG(ENABLE_CONTAINERS)
 +    if (base::FeatureList::IsEnabled(containers::features::kContainers) &&
 +        !profile_->IsOffTheRecord()) {
-+      static base::NoDestructor<std::string> cli_container_id;
-+      static bool cli_container_is_temp = false;
-+      static bool cli_container_resolved = false;
-+      if (!cli_container_resolved) {
-+        cli_container_resolved = true;
-+        const std::string cname =
-+            command_line_->GetSwitchValueUTF8("container");
-+        if (command_line_->HasSwitch("temporary-container")) {
-+          cli_container_is_temp = true;
-+          *cli_container_id =
-+              pearmium::containers_ui::RegisterTemporaryContainer(
-+                  profile_, cname.empty()
-+                                ? std::nullopt
-+                                : std::optional<std::string_view>(cname));
-+        } else if (!cname.empty()) {
-+          if (auto found = pearmium::containers_ui::FindContainerIdByName(
-+                  profile_, cname)) {
-+            *cli_container_id = std::move(*found);
-+          }
++      std::string cli_container_id;
++      bool cli_container_is_temp = false;
++      const std::string cname =
++          command_line_->GetSwitchValueUTF8("container");
++      if (command_line_->HasSwitch("temporary-container")) {
++        cli_container_is_temp = true;
++        cli_container_id =
++            pearmium::containers_ui::RegisterTemporaryContainer(
++                profile_, cname.empty()
++                              ? std::nullopt
++                              : std::optional<std::string_view>(cname));
++      } else if (!cname.empty()) {
++        if (auto found = pearmium::containers_ui::FindContainerIdByName(
++                profile_, cname)) {
++          cli_container_id = std::move(*found);
 +        }
 +      }
-+      if (!cli_container_id->empty()) {
++      if (!cli_container_id.empty()) {
 +        params.storage_partition_config =
 +            pearmium::containers_ui::MakeContainerPartitionConfig(
-+                profile_, *cli_container_id, cli_container_is_temp);
++                profile_, cli_container_id, cli_container_is_temp);
 +      }
 +    }
 +#endif

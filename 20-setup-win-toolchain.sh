@@ -165,18 +165,30 @@ if [ ! -f "$pear_d3d/arm64/d3dcompiler_47.dll" ]; then
   pear_d3dw="$PEAR_WIN/d3d-m$PEAR_WIN_MANIFEST"
   rm -rf "$pear_d3dw/x" && mkdir -p "$pear_d3dw/x"
   python3 - "$pear_d3dw" "$PEAR_WIN_SDK" "$PEAR_WIN_MANIFEST" <<'PY'
-import hashlib, json, os, subprocess, sys, urllib.request
+import hashlib, json, os, shutil, ssl, subprocess, sys, urllib.parse, urllib.request
 out, sdk, mv = sys.argv[1:]
-ch = json.load(urllib.request.urlopen(f"https://aka.ms/vs/{mv}/stable/channel"))
+ctx = ssl.create_default_context()
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+def fetch_json(u):
+    if urllib.parse.urlparse(u).scheme != "https":
+        raise SystemExit(f"refusing non-HTTPS URL: {u}")
+    with urllib.request.urlopen(u, timeout=120, context=ctx) as r:
+        return json.load(r)
+ch = fetch_json(f"https://aka.ms/vs/{mv}/stable/channel")
 url = [i for i in ch["channelItems"] if i.get("type") == "Manifest"][0]["payloads"][0]["url"]
-m = json.load(urllib.request.urlopen(url))
+m = fetch_json(url)
 pkg = [p for p in m["packages"] if p["id"] == f"Win11SDK_{sdk}"]
 assert len(pkg) == 1, f"Win11SDK_{sdk}: {len(pkg)} packages"
 pl = {q["fileName"].split("/")[-1]: q for q in pkg[0]["payloads"]}
 def get(n):
     q, f = pl[n], os.path.join(out, n)
     if not os.path.exists(f):
-        urllib.request.urlretrieve(q["url"], f)
+        if urllib.parse.urlparse(q["url"]).scheme != "https":
+            raise SystemExit(f"refusing non-HTTPS payload URL: {q['url']}")
+        tmp = f + ".tmp"
+        with urllib.request.urlopen(q["url"], timeout=300, context=ctx) as r, open(tmp, "wb") as wf:
+            shutil.copyfileobj(r, wf)
+        os.replace(tmp, f)
     assert hashlib.sha256(open(f, "rb").read()).hexdigest().lower() == q["sha256"].lower(), n
     return f
 msi = get("Windows SDK for Windows Store Apps Tools-x86_en-us.msi")

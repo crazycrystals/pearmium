@@ -64,9 +64,9 @@ pear_codesign_bundle() {
   pear_say "2/5 helper .app bundles"
   while IFS= read -r -d '' pear_helper; do
     local pear_e=""
-    case "$pear_helper" in
-      *"(Renderer).app") pear_e="$pear_entdir/helper-renderer-entitlements.plist" ;;
-      *"(GPU).app")      pear_e="$pear_entdir/helper-gpu-entitlements.plist" ;;
+    case "$(basename "$pear_helper")" in
+      *Renderer*) pear_e="$pear_entdir/helper-renderer-entitlements.plist" ;;
+      *GPU*)      pear_e="$pear_entdir/helper-gpu-entitlements.plist" ;;
     esac
     echo "      $(basename "$pear_helper")"
     _pear_sign_one "$pear_helper" "$pear_e" || { pear_warn "sign failed: $pear_helper"; return 1; }

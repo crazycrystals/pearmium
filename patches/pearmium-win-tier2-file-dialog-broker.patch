@@ -23,7 +23,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -11,7 +11,10 @@
+@@ -11,7 +11,11 @@
  #include <propsys.h>
  #include <sddl.h>
  #include <shlobj.h>
@@ -31,6 +31,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +#include <shlwapi.h>
  #include <shobjidl.h>
 +#include <wtsapi32.h>
++#include <atomic>
  #include <stdint.h>
  #include <userenv.h>
  #include <wrl/client.h>
@@ -78,7 +79,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1224 @@
+@@ -2063,9 +2082,1276 @@
    return S_OK;
  }
  
@@ -494,7 +495,30 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  if (final_src.rfind(L"\\\\?\\", 0) == 0) {
 +    final_src.erase(0, 4);
 +  }
-+  if (!IsStrictlyUnder(downloads_dir, base::FilePath(final_src))) {
++  base::FilePath canonical_downloads_dir = downloads_dir;
++  {
++    base::win::ScopedHandle dir_h(::CreateFileW(
++        downloads_dir.value().c_str(), FILE_READ_ATTRIBUTES,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++        nullptr));
++    if (!dir_h.is_valid()) {
++      return false;
++    }
++    wchar_t dir_buf[MAX_PATH * 4] = {};
++    DWORD dir_len = ::GetFinalPathNameByHandleW(
++        dir_h.get(), dir_buf, static_cast<DWORD>(std::size(dir_buf)),
++        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++    if (dir_len == 0 || dir_len >= std::size(dir_buf)) {
++      return false;
++    }
++    std::wstring canon_dir(dir_buf, dir_len);
++    if (canon_dir.rfind(L"\\?\", 0) == 0) {
++      canon_dir.erase(0, 4);
++    }
++    canonical_downloads_dir = base::FilePath(canon_dir);
++  }
++  if (!IsStrictlyUnder(canonical_downloads_dir, base::FilePath(final_src))) {
 +    return false;
 +  }
 +  std::string motw;
@@ -756,6 +780,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +
 +  std::wstring caller_sid;
 +  DWORD session_id = 0;
++  DWORD calling_pid = 0;
 +  std::string raw_req;
 +  base::FilePath req_path;
 +  base::FilePath broker_dir;
@@ -774,6 +799,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      WriteBrokerDiag(pear_root, "untrusted_caller", ::GetLastError());
 +      return E_ACCESSDENIED;
 +    }
++    calling_pid = calling_proc.Pid();
 +    if (!GetCallerTier2BrokerInfo(calling_proc, &caller_sid, &session_id)) {
 +      WriteBrokerDiag(pear_root, "caller_info", ::GetLastError());
 +      return E_ACCESSDENIED;
@@ -824,6 +850,19 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    if (type < 1 || type > 6) {
 +      return E_INVALIDARG;
 +    }
++    // Cap concurrent interactive file dialogs to prevent COM RPC thread-pool
++    // exhaustion from a compromised browser process.
++    static std::atomic<int> g_active_dialogs{0};
++    if (g_active_dialogs.fetch_add(1, std::memory_order_acq_rel) >= 2) {
++      g_active_dialogs.fetch_sub(1, std::memory_order_acq_rel);
++      return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
++    }
++    absl::Cleanup release_dialog_slot = [] {
++      g_active_dialogs.fetch_sub(1, std::memory_order_acq_rel);
++    };
++    // Stamp the verified calling browser PID into the private snapshot so
++    // RunBrokeredFileDialog only allows modal ownership on the caller's HWND.
++    request->Set("caller_pid", static_cast<int>(calling_pid));
 +    // Write a validated snapshot of the request into BrokerPrivate (unwritable
 +    // and unreadable by PearmiumBrowser) while impersonating user_token so
 +    // LocalSystem never writes or deletes inside a user-writable directory.
@@ -844,7 +883,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +    }
 +    const bool helper_ok = SpawnUserBrokerHelper(
 +        user_token.get(), private_req_path, *action, base::FilePath(),
-+        /*timeout_ms=*/2 * 60 * 60 * 1000);
++        /*timeout_ms=*/15 * 60 * 1000);
 +    {
 +      ScopedTokenImpersonation as_user(user_token.get());
 +      if (as_user.ok()) {
@@ -1125,6 +1164,12 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +          !IsAllowedOpenExtension(target)) {
 +        return false;
 +      }
++      base::win::ScopedHandle verify_h;
++      if (!OpenRegularFile(target, FILE_READ_ATTRIBUTES,
++                           FILE_SHARE_READ | FILE_SHARE_WRITE,
++                           /*require_single_link=*/true, &verify_h)) {
++        return false;
++      }
 +    }
 +    SHELLEXECUTEINFOW sei = {};
 +    sei.cbSize = sizeof(sei);
@@ -1159,12 +1204,20 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +  const int type = request->FindInt("type").value_or(0);
 +  const bool pick_folder = type == 1 || type == 2 || type == 3;
 +  HWND owner = nullptr;
-+  if (const std::string* owner_str = request->FindString("owner")) {
-+    unsigned owner_u32 = 0;
-+    if (base::StringToUint(*owner_str, &owner_u32)) {
-+      owner = reinterpret_cast<HWND>(base::win::Uint32ToHandle(owner_u32));
-+      if (!::IsWindow(owner)) {
-+        owner = nullptr;
++  const DWORD expected_caller_pid =
++      static_cast<DWORD>(request->FindInt("caller_pid").value_or(0));
++  if (expected_caller_pid != 0) {
++    if (const std::string* owner_str = request->FindString("owner")) {
++      unsigned owner_u32 = 0;
++      if (base::StringToUint(*owner_str, &owner_u32)) {
++        HWND candidate =
++            reinterpret_cast<HWND>(base::win::Uint32ToHandle(owner_u32));
++        DWORD owner_pid = 0;
++        if (::IsWindow(candidate) &&
++            ::GetWindowThreadProcessId(candidate, &owner_pid) != 0 &&
++            owner_pid == expected_caller_pid) {
++          owner = candidate;
++        }
 +      }
 +    }
 +  }

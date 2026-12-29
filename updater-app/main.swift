@@ -257,6 +257,14 @@ func statusLine() -> String {
 // MARK: - Running pear-updater.sh
 
 func runUpdater(_ extra: [String: String]) -> Int32 {
+  var dirSt = stat()
+  guard lstat(localDir, &dirSt) == 0,
+        (dirSt.st_mode & S_IFMT) == S_IFDIR,
+        dirSt.st_uid == getuid() || dirSt.st_uid == 0,
+        (dirSt.st_mode & 0o022) == 0 else {
+    warn("refusing unsafe updater directory (symlink, wrong owner, or group/world-writable)")
+    return 1
+  }
   var st = stat()
   guard lstat(updaterScript, &st) == 0,
         (st.st_mode & S_IFMT) == S_IFREG,
