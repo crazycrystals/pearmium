@@ -102,7 +102,7 @@ diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_c
  #include "base/check.h"
  #include "base/check_op.h"
  #include "base/feature_list.h"
-@@ -1512,7 +1513,14 @@
+@@ -1512,7 +1513,16 @@
      if (!read_pixels_successful) {
        SkIRect bounds =
            snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
@@ -110,7 +110,9 @@ diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_c
 +    } else if (IsHeliumCanvasNoiseEnabled()) {
 +      const auto* ctx = GetTopExecutionContext();
 +      const std::string site_key =
-+          ctx ? ctx->GetSecurityOrigin()->ToString().Utf8() : std::string();
++          (ctx && ctx->GetSecurityOrigin())
++              ? ctx->GetSecurityOrigin()->ToString().Utf8()
++              : std::string();
 +      ApplyHeliumCanvasNoise(
 +          image_data_pixmap,
 +          DeriveHeliumToken(HeliumNoiseFeature::kCanvas, site_key), sx, sy);

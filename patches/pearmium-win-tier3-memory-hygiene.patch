@@ -75,7 +75,7 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
 diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/elevator.cc
 --- a/chrome/elevation_service/elevator.cc
 +++ b/chrome/elevation_service/elevator.cc
-@@ -1809,6 +1809,77 @@
+@@ -1809,6 +1809,79 @@
    return S_OK;
  }
  
@@ -92,12 +92,14 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +      return;
 +    }
 +    locked_ = (::VirtualLock(ptr_, size_) != FALSE);
-+    if (HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
-+      using WerRegFn = HRESULT(WINAPI*)(const void*, DWORD);
-+      if (auto* reg_fn = reinterpret_cast<WerRegFn>(
-+              ::GetProcAddress(kernel32, "WerRegisterExcludedMemoryBlock"))) {
-+        wer_excluded_ =
-+            SUCCEEDED(reg_fn(ptr_, static_cast<DWORD>(size_)));
++    if (size_ <= static_cast<size_t>(MAXDWORD)) {
++      if (HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll")) {
++        using WerRegFn = HRESULT(WINAPI*)(const void*, DWORD);
++        if (auto* reg_fn = reinterpret_cast<WerRegFn>(
++                ::GetProcAddress(kernel32, "WerRegisterExcludedMemoryBlock"))) {
++          wer_excluded_ =
++              SUCCEEDED(reg_fn(ptr_, static_cast<DWORD>(size_)));
++        }
 +      }
 +    }
 +  }

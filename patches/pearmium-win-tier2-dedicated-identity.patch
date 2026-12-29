@@ -104,11 +104,13 @@ index f228a8d..6062fa6 100644
  #include "base/win/scoped_localalloc.h"
  #include "base/win/scoped_process_information.h"
  #include "base/win/security_descriptor.h"
-@@ -139,7 +146,8 @@ void OverrideFromServiceEnv(
+@@ -139,8 +146,9 @@ void OverrideFromServiceEnv(
  }
  
  std::optional<std::vector<wchar_t>> BuildSanitizedEnvironmentBlock(
+-    HANDLE target_token,
 -    LPVOID raw_env) {
++    HANDLE target_token,
 +    LPVOID raw_env,
 +    const std::vector<std::pair<std::wstring, std::wstring>>& extra_vars = {}) {
    if (!raw_env) {
@@ -556,8 +558,8 @@ index f228a8d..6062fa6 100644
 +#endif  // !BUILDFLAG(GOOGLE_CHROME_BRANDING)
 +
    std::optional<std::vector<wchar_t>> sanitized_env =
--      BuildSanitizedEnvironmentBlock(env);
-+      BuildSanitizedEnvironmentBlock(env, extra_env);
+-      BuildSanitizedEnvironmentBlock(primary_token->get(), env);
++      BuildSanitizedEnvironmentBlock(primary_token->get(), env, extra_env);
    if (!sanitized_env) {
      return kErrorCouldNotObtainUserEnvironment;
    }

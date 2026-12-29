@@ -75,7 +75,7 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
  template <typename ValueType>
  using FileErrorOr = base::FileErrorOr<ValueType>;
  
-@@ -128,6 +142,676 @@
+@@ -128,6 +142,690 @@
    base::TimeDelta time_to_sleep_;
  };
  
@@ -108,6 +108,20 @@ OURS. Applied AFTER pearmium-win-disable-v10-dpapi.patch.
 +
 +uint8_t* GetPearKeyStorage() {
 +  static uint8_t key[kPearKeySize] = {};
++#if BUILDFLAG(IS_WIN)
++  static const bool locked = []() {
++    ::VirtualLock(key, sizeof(key));
++    if (HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll")) {
++      using WerRegFn = HRESULT(WINAPI*)(const void*, DWORD);
++      if (auto* reg = reinterpret_cast<WerRegFn>(
++              ::GetProcAddress(k32, "WerRegisterExcludedMemoryBlock"))) {
++        reg(key, static_cast<DWORD>(sizeof(key)));
++      }
++    }
++    return true;
++  }();
++  (void)locked;
++#endif
 +  return key;
 +}
 +

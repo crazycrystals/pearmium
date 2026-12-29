@@ -125,7 +125,7 @@ index 1111111..2222222 100644
  
  #include "chrome/chrome_elf/nt_registry/nt_registry.h"
  #include "chrome/install_static/install_details.h"
-@@ -76,11 +77,125 @@ bool GetUserDataDirectoryUsingProcessCommandLine(
+@@ -76,13 +77,161 @@ bool GetUserDataDirectoryUsingProcessCommandLine(
                                    invalid_supplied_directory, policy_set);
  }
  
@@ -216,11 +216,48 @@ index 1111111..2222222 100644
 +  return found;
 +}
 +
++std::wstring GetCanonicalProgramDataDir() {
++  HANDLE key = INVALID_HANDLE_VALUE;
++  if (nt::OpenRegKey(
++          nt::HKLM,
++          L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
++          KEY_QUERY_VALUE, &key, nullptr)) {
++    std::wstring raw;
++    bool ok = nt::QueryRegValueSZ(key, L"ProgramData", &raw);
++    nt::CloseRegKey(key);
++    if (ok && !raw.empty()) {
++      // Expand %SystemDrive% using canonical Windows directory drive letter
++      // without trusting the mutable process environment block.
++      constexpr wchar_t kSysDriveToken[] = L"%SystemDrive%";
++      constexpr size_t kSysDriveLen =
++          (sizeof(kSysDriveToken) / sizeof(wchar_t)) - 1;
++      if (raw.size() >= kSysDriveLen &&
++          ::_wcsnicmp(raw.c_str(), kSysDriveToken, kSysDriveLen) == 0) {
++        wchar_t win_dir[MAX_PATH] = {};
++        UINT n = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
++        if (n >= 2 && win_dir[1] == L':') {
++          raw.replace(0, kSysDriveLen, win_dir, 2);
++        }
++      }
++      if (raw.find(L'%') == std::wstring::npos) {
++        return raw;
++      }
++    }
++  }
++  // Fallback: <SystemDrive>\ProgramData derived from GetWindowsDirectoryW.
++  wchar_t win_dir[MAX_PATH] = {};
++  UINT n = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
++  if (n >= 2 && win_dir[1] == L':') {
++    return std::wstring(win_dir, 2) + L"\\ProgramData";
++  }
++  return std::wstring();
++}
++
 +bool ReadValidatedTier2UserDataDir(std::wstring* result) {
 +  if (!CurrentProcessHasIsolationAttribute())
 +    return false;
 +  std::wstring candidate = GetEnvironmentString(L"PEARMIUM_TIER2_USER_DATA");
-+  std::wstring program_data = GetEnvironmentString(L"ProgramData");
++  std::wstring program_data = GetCanonicalProgramDataDir();
 +  if (candidate.empty() || program_data.empty())
 +    return false;
 +  if (candidate.find(L"..") != std::wstring::npos)

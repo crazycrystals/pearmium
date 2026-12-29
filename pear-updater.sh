@@ -247,9 +247,17 @@ pear_tls_diagnose() {
 PEAR_NOTIFIER="${PEAR_NOTIFIER:-$PEAR_LOCAL/Pearmium Updater.app/Contents/MacOS/Pearmium Updater}"
 
 # Pass notification text via argv (never interpolated into AppleScript source).
+pear_notifier_verified() {
+  local app_dir="${PEAR_NOTIFIER%/Contents/MacOS/Pearmium Updater}"
+  [ -x "$PEAR_NOTIFIER" ] && [ ! -L "$PEAR_NOTIFIER" ] && [ -d "$app_dir" ] && [ ! -L "$app_dir" ] || return 1
+  local req="identifier \"com.pear.pearmium.updater\" and certificate leaf = H\"$PEAR_EXPECT_LEAF\""
+  /usr/bin/codesign --verify --deep --strict "$app_dir" >/dev/null 2>&1 \
+    && /usr/bin/codesign --verify -R "=$req" "$app_dir" >/dev/null 2>&1
+}
+
 pear_notify() {
   local kind="$1" title="$2" body="$3" fallback="${4:-$3}" rc
-  if [ -x "$PEAR_NOTIFIER" ]; then
+  if pear_notifier_verified; then
     "$PEAR_NOTIFIER" --notify --kind "$kind" --title "$title" --body "$body" \
       --version "${PEAR_VERSION:-}" --app "${PEAR_INSTALLED_APP:-}"
     rc=$?
@@ -285,8 +293,11 @@ pear_poke_browser() {
   return 0
 }
 pear_ready_set() {
+  [ ! -L "$PEAR_READY" ] || rm -f "$PEAR_READY"
   [ "$(cat "$PEAR_READY" 2>/dev/null)" = "$1" ] && return 0
-  printf '%s\n' "$1" > "$PEAR_READY.tmp" && mv -f "$PEAR_READY.tmp" "$PEAR_READY" || return 0
+  local tmp
+  tmp=$(/usr/bin/mktemp "$PEAR_STAGE/update-ready.XXXXXX") || return 0
+  printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$PEAR_READY" || { rm -f "$tmp"; return 0; }
   pear_ready_log "marked $1 ready for the browser (stage/update-ready)"
   pear_poke_browser
 }
@@ -611,8 +622,12 @@ sys.exit(0 if ver(sys.argv[1]) >= ver(sys.argv[2]) else 1)
     exit 0
   fi
 fi
+if [ -z "$PEAR_BUILT_AT" ]; then
+  pear_warn "manifest missing required built_at field - refusing"
+  exit 1
+fi
 PEAR_LAST_BUILT_FILE="$PEAR_LOCAL/last-built-at"
-if [ -n "$PEAR_BUILT_AT" ] && [ -f "$PEAR_LAST_BUILT_FILE" ] && [ ! -L "$PEAR_LAST_BUILT_FILE" ] && [ "${PEAR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+if [ -f "$PEAR_LAST_BUILT_FILE" ] && [ ! -L "$PEAR_LAST_BUILT_FILE" ] && [ "${PEAR_ALLOW_DOWNGRADE:-0}" != "1" ]; then
   PEAR_PREV_BUILT=$(/bin/cat "$PEAR_LAST_BUILT_FILE" 2>/dev/null || true)
   if [ -n "$PEAR_PREV_BUILT" ] && ! /usr/bin/python3 -c '
 import datetime, sys
@@ -966,7 +981,8 @@ pear_say "profile dir pinned correctly on the build box: $PEAR_GOT_PROFILE"
 
 # ------------------------------------------------------- install
 PEAR_EXEC="${PEAR_APP_NAME%.app}"
-if pgrep -x "$PEAR_EXEC" > /dev/null 2>&1; then
+PEAR_EXEC_PATH="$PEAR_INSTALLED_APP/Contents/MacOS/$PEAR_EXEC"
+if pgrep -f "^${PEAR_EXEC_PATH}( |$)" > /dev/null 2>&1; then
   pear_say "$PEAR_EXEC is running - deferring swap until it exits (next run will retry)"
   pear_ready_set "$PEAR_VERSION"
   PEAR_DEFER_MARK="$PEAR_LOCAL/last-notified-deferred"
@@ -984,7 +1000,9 @@ if pgrep -x "$PEAR_EXEC" > /dev/null 2>&1; then
       pear_notify update-ready "Pearmium $PEAR_VERSION is ready" \
         "Click to restart Pearmium and install it. Your windows and tabs will reopen." \
         "$PEAR_VERSION is downloaded and verified. Quit $PEAR_EXEC to finish updating."
-      printf '%s\t%s' "$PEAR_VERSION" "$pear_now" > "$PEAR_DEFER_MARK"
+      pear_defer_tmp=$(/usr/bin/mktemp "$PEAR_LOCAL/last-notified-deferred.XXXXXX") \
+        && printf '%s\t%s' "$PEAR_VERSION" "$pear_now" > "$pear_defer_tmp" \
+        && mv -f "$pear_defer_tmp" "$PEAR_DEFER_MARK" || rm -f "${pear_defer_tmp:-}"
     else
       pear_say "reminded about $PEAR_VERSION $(( (pear_now - pear_mts) / 60 )) min ago - next reminder after $(( PEAR_REMIND_SECS / 3600 ))h"
     fi

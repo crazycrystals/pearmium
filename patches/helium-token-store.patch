@@ -206,19 +206,25 @@ diff --git a/content/browser/browsing_data/browsing_data_remover_impl.cc b/conte
  #include "base/logging.h"
  #include "base/metrics/histogram_functions.h"
  #include "base/metrics/histogram_macros.h"
-@@ -363,7 +364,17 @@
+@@ -363,7 +364,23 @@
    remove_mask_ = remove_mask;
    origin_type_mask_ = origin_type_mask;
    storage_partition_config_ = filter_builder->GetStoragePartitionConfig();
    failed_data_types_ = 0;
 +
-+  // Rotate session-scoped anti-fingerprinting noise tokens on data clear.
-+  if (auto* noise_store =
-+          HeliumNoiseTokenStore::FromBrowserContext(browser_context_)) {
-+    if (storage_partition_config_.has_value()) {
-+      noise_store->ClearForStoragePartition(*storage_partition_config_);
-+    } else {
-+      noise_store->ClearAll();
++  // Rotate session-scoped anti-fingerprinting noise tokens only when site/cookie
++  // storage is being cleared (not unrelated history/cache/bookmark deletions).
++  constexpr uint64_t kHeliumClearMask =
++      BrowsingDataRemover::DATA_TYPE_COOKIES |
++      BrowsingDataRemover::DATA_TYPE_DOM_STORAGE;
++  if ((remove_mask & kHeliumClearMask) != 0) {
++    if (auto* noise_store =
++            HeliumNoiseTokenStore::FromBrowserContext(browser_context_)) {
++      if (storage_partition_config_.has_value()) {
++        noise_store->ClearForStoragePartition(*storage_partition_config_);
++      } else {
++        noise_store->ClearAll();
++      }
 +    }
 +  }
  

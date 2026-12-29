@@ -79,7 +79,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
      return false;
    }
  
-@@ -2063,9 +2082,1276 @@
+@@ -2063,9 +2082,1407 @@
    return S_OK;
  }
  
@@ -421,12 +421,86 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +
 +// Must run while impersonating the interactive user. Deletes regular files
 +// older than the broker TTL and then any directories left empty.
-+void PruneStaleFilesAsUser(const base::FilePath& dir, int depth) {
-+  if (!RejectReparsePoint(dir)) {
++bool CanonicalizeHandlePath(HANDLE handle, base::FilePath* out_path) {
++  wchar_t buf[MAX_PATH * 4] = {};
++  DWORD len = ::GetFinalPathNameByHandleW(
++      handle, buf, static_cast<DWORD>(std::size(buf)),
++      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++  if (len == 0 || len >= std::size(buf)) {
++    return false;
++  }
++  std::wstring resolved(buf, len);
++  if (resolved.rfind(L"\\\\?\\", 0) == 0) {
++    resolved.erase(0, 4);
++  }
++  *out_path = base::FilePath(resolved);
++  return true;
++}
++
++void DeleteHandleIfSafe(const base::FilePath& canonical_root,
++                        const base::FilePath& target,
++                        bool expect_dir) {
++  base::win::ScopedHandle h(::CreateFileW(
++      target.value().c_str(), DELETE | FILE_READ_ATTRIBUTES,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++      nullptr));
++  if (!h.is_valid()) {
++    return;
++  }
++  FILE_ATTRIBUTE_TAG_INFO tag_info = {};
++  if (!::GetFileInformationByHandleEx(h.get(), FileAttributeTagInfo, &tag_info,
++                                      sizeof(tag_info))) {
++    return;
++  }
++  if ((tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
++    return;
++  }
++  const bool is_dir =
++      (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
++  if (is_dir != expect_dir) {
++    return;
++  }
++  base::FilePath final_target;
++  if (!CanonicalizeHandlePath(h.get(), &final_target) ||
++      !IsStrictlyUnder(canonical_root, final_target)) {
++    return;
++  }
++  FILE_DISPOSITION_INFO disp = {};
++  disp.DeleteFile = TRUE;
++  ::SetFileInformationByHandle(h.get(), FileDispositionInfo, &disp,
++                               sizeof(disp));
++}
++
++void PruneStaleFilesAsUserInner(const base::FilePath& canonical_root,
++                                const base::FilePath& dir,
++                                int depth) {
++  base::win::ScopedHandle dir_h(::CreateFileW(
++      dir.value().c_str(), FILE_READ_ATTRIBUTES,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++      nullptr));
++  if (!dir_h.is_valid()) {
++    return;
++  }
++  FILE_ATTRIBUTE_TAG_INFO dir_tag = {};
++  if (!::GetFileInformationByHandleEx(dir_h.get(), FileAttributeTagInfo,
++                                      &dir_tag, sizeof(dir_tag)) ||
++      (dir_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++      (dir_tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
++    return;
++  }
++  base::FilePath final_dir;
++  if (!CanonicalizeHandlePath(dir_h.get(), &final_dir)) {
++    return;
++  }
++  if (!base::FilePath::CompareEqualIgnoreCase(final_dir.value(),
++                                              canonical_root.value()) &&
++      !IsStrictlyUnder(canonical_root, final_dir)) {
 +    return;
 +  }
 +  WIN32_FIND_DATAW fd = {};
-+  HANDLE find = ::FindFirstFileExW(dir.Append(L"*").value().c_str(),
++  HANDLE find = ::FindFirstFileExW(final_dir.Append(L"*").value().c_str(),
 +                                   FindExInfoBasic, &fd, FindExSearchNameMatch,
 +                                   nullptr, 0);
 +  if (find == INVALID_HANDLE_VALUE) {
@@ -441,18 +515,41 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +        (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
 +      continue;
 +    }
-+    const base::FilePath child = dir.Append(fd.cFileName);
++    const base::FilePath child = final_dir.Append(fd.cFileName);
 +    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
 +      if (depth > 0) {
-+        PruneStaleFilesAsUser(child, depth - 1);
-+        ::RemoveDirectoryW(child.value().c_str());
++        PruneStaleFilesAsUserInner(canonical_root, child, depth - 1);
++        DeleteHandleIfSafe(canonical_root, child, /*expect_dir=*/true);
 +      }
 +    } else if (base::Time::FromFileTime(fd.ftLastWriteTime) < cutoff &&
 +               !base::EndsWith(name, L".crdownload",
 +                               base::CompareCase::INSENSITIVE_ASCII)) {
-+      ::DeleteFileW(child.value().c_str());
++      DeleteHandleIfSafe(canonical_root, child, /*expect_dir=*/false);
 +    }
 +  } while (::FindNextFileW(find, &fd));
++}
++
++void PruneStaleFilesAsUser(const base::FilePath& dir, int depth) {
++  base::win::ScopedHandle root_h(::CreateFileW(
++      dir.value().c_str(), FILE_READ_ATTRIBUTES,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++      nullptr));
++  if (!root_h.is_valid()) {
++    return;
++  }
++  FILE_ATTRIBUTE_TAG_INFO root_tag = {};
++  if (!::GetFileInformationByHandleEx(root_h.get(), FileAttributeTagInfo,
++                                      &root_tag, sizeof(root_tag)) ||
++      (root_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++      (root_tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
++    return;
++  }
++  base::FilePath canonical_root;
++  if (!CanonicalizeHandlePath(root_h.get(), &canonical_root)) {
++    return;
++  }
++  PruneStaleFilesAsUserInner(canonical_root, canonical_root, depth);
 +}
 +
 +base::FilePath GetUserDownloadsFolder(HANDLE user_token) {
@@ -534,8 +631,42 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
 +      }
 +    }
 +  }
-+  if (motw.find("ZoneId=") == std::string::npos) {
-+    motw = kDefaultMotw;
++  // Enforce at least Internet Zone (ZoneId >= 3) on browser-staged downloads
++  // so a compromised browser cannot downgrade MotW to Local Machine / Intranet.
++  {
++    bool valid_zone = false;
++    bool in_zone_transfer = false;
++    size_t pos = 0;
++    while (pos < motw.size()) {
++      size_t eol = motw.find('\n', pos);
++      std::string_view line =
++          (eol == std::string::npos)
++              ? std::string_view(motw).substr(pos)
++              : std::string_view(motw).substr(pos, eol - pos);
++      if (!line.empty() && line.back() == '\r') {
++        line.remove_suffix(1);
++      }
++      if (line == "[ZoneTransfer]") {
++        in_zone_transfer = true;
++      } else if (!line.empty() && line.front() == '[') {
++        in_zone_transfer = false;
++      } else if (in_zone_transfer && line.rfind("ZoneId=", 0) == 0) {
++        std::string_view val = line.substr(7);
++        if (val.size() == 1 && (val[0] == '3' || val[0] == '4')) {
++          valid_zone = true;
++        } else {
++          valid_zone = false;
++          break;
++        }
++      }
++      if (eol == std::string::npos) {
++        break;
++      }
++      pos = eol + 1;
++    }
++    if (!valid_zone) {
++      motw = kDefaultMotw;
++    }
 +  }
 +
 +  base::FilePath final_dest = chosen_dest;

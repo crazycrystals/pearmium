@@ -47,7 +47,7 @@ function Pear-InvokeLaunch([string]$subcmd, [string]$stdinText) {
   $psi.RedirectStandardInput = ($null -ne $stdinText)
   $p = [System.Diagnostics.Process]::Start($psi)
   if ($null -ne $stdinText) {
-    $bytes = [System.Text.Encoding]::ASCII.GetBytes($stdinText)
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($stdinText)
     $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
     $p.StandardInput.BaseStream.Flush()
     $p.StandardInput.Close()
@@ -743,7 +743,7 @@ function Pear-Install([string]$tree, [hashtable]$files, [string]$version, [hasht
   foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PEAR_APP 'updater') -File) {
     if ($f.Name -like '*.ps1' -or $f.Name -eq 'pear-launch.exe') {
       try {
-        if ($f.Name -eq 'pear-launch.exe') { Pear-VerifyPinnedAuthenticode $f.FullName }
+        Pear-VerifyPinnedAuthenticode $f.FullName
         Pear-ReplaceFile $f.FullName (Join-Path $PEAR_UPD $f.Name)
       }
       catch { Pear-Log "WARN: could not update $($f.Name): $($_.Exception.Message)" }

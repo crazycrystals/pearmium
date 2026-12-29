@@ -20,7 +20,7 @@ pear_codesign_bundle() {
   [ -d "$pear_app" ] || { pear_warn "no such bundle: $pear_app"; return 1; }
 
   # Use signing identity for stable cert-based designated requirement (preserves Keychain ACL)
-  # with hardened runtime OFF unless PEAR_HARDENED=1 so V8 JIT works without Developer ID.
+  # with hardened runtime ON by default (set PEAR_HARDENED=0 to disable).
   local pear_id pear_extra
   if [ -n "$pear_identity" ]; then
     pear_id="$pear_identity"
@@ -102,7 +102,7 @@ pear_verify_bundle() {
   pear_say "verifying signature"
   local pear_verify_rc=0
   /usr/bin/codesign --verify --deep --strict --verbose=2 "$pear_app" 2>&1 | sed 's/^/    /' || pear_verify_rc=1
-  if [ "$pear_verify_rc" -eq 0 ] && [ "${PIPESTATUS[0]:-0}" -eq 0 ]; then
+  if [ "$pear_verify_rc" -eq 0 ]; then
     pear_say "signature verifies"
   else
     pear_warn "codesign --verify reported issues (review output above)"

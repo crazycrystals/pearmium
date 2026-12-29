@@ -353,7 +353,7 @@ function Pear-ApplyMachineConfig([System.Collections.IDictionary]$cfg, [switch]$
 
   if ($t2 -ne $prevT2 -or ($t2 -eq 1 -and -not $prevT2Sid)) {
     $inst = Pear-GetInstallScript
-    if ($InvokeTier2Helper -and $inst -and (Test-Path -LiteralPath (Join-Path $PEAR_ROOT 'Application'))) {
+    if ($InvokeTier2Helper -and $inst -and (Test-Path -LiteralPath $PEAR_APP)) {
       $flag = if ($t2 -eq 1) { '-EnableDedicatedIdentity' } else { '-DisableDedicatedIdentity' }
       & $PEAR_PS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $inst $flag -NoPause | Out-Null
       if ($LASTEXITCODE -ne 0) {

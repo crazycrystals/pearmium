@@ -9,7 +9,7 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
  #include <vector>
  
  #include "base/at_exit.h"
-@@ -328,6 +329,187 @@
+@@ -328,6 +329,192 @@
                        kWerDisableSnapshotHang);
        }
      }
@@ -180,11 +180,16 @@ diff --git a/chrome/app/chrome_exe_main_win.cc b/chrome/app/chrome_exe_main_win.
 +                  e.unique_process_id != 4 /*System*/ &&
 +                  (e.granted_access & kWatchedAccess) &&
 +                  !is_verified_csrss(e.unique_process_id)) {
-+                LOG(WARNING)
-+                    << "Pearmium AntiDump: foreign sensitive process handle "
-+                       "(access=0x"
-+                    << std::hex << e.granted_access << std::dec
-+                    << ") from PID " << e.unique_process_id;
++                // Avoid Chromium LOG() from a detached thread that may outlive
++                // AtExitManager / logging teardown during browser shutdown.
++                wchar_t msg[192] = {};
++                ::swprintf_s(
++                    msg, std::size(msg),
++                    L"Pearmium AntiDump: foreign sensitive process handle "
++                    L"(access=0x%lx) from PID %llu\n",
++                    static_cast<unsigned long>(e.granted_access),
++                    static_cast<unsigned long long>(e.unique_process_id));
++                ::OutputDebugStringW(msg);
 +                if (mode >= 2) {
 +                  ::TerminateProcess(::GetCurrentProcess(), 0xDEAD0002);
 +                }

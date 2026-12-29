@@ -64,7 +64,7 @@ pear_fetch_win_cdm() {
   ls -lh "$inst"
 
   stage=$(mktemp -d "$PEAR_WV/work-$cpu.XXXXXX")
-  trap 'rm -rf "$stage"' RETURN
+  trap 'rm -rf "${stage:-}"' RETURN
 
   # Stage 1: standalone wrapper -> updater.7z (7z returns exit 1/2 warnings on PE headers)
   7z x -y -o"$stage/s1" "$inst" updater.7z > "$PEAR_WV/7z-$cpu-s1.log" 2>&1 || true
@@ -127,6 +127,8 @@ PYEOF
 
   rm -rf "$dst"
   mv "$dst_tmp" "$dst"
+  rm -rf "${stage:-}"
+  trap - RETURN
   echo "  [$cpu] ready: $dst"
 }
 

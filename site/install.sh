@@ -139,6 +139,7 @@ PEAR_ENV_SIG=$(pear_json_get "$PEAR_ENV_JSON" sig __REQ__) \
 PEAR_ENV_VER=$(pear_json_get "$PEAR_ENV_JSON" version "")
 
 PEAR_SIG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pear-sig.XXXXXX")
+trap 'rm -rf "${PEAR_SIG_DIR:-}" "${PEAR_TMP:-}"' EXIT INT TERM
 chmod 700 "$PEAR_SIG_DIR"
 printf '%s' "$PEAR_ENV_PAYLOAD" | /usr/bin/base64 -D > "$PEAR_SIG_DIR/payload.json" \
   || { rm -rf "$PEAR_SIG_DIR"; die "invalid base64 manifest payload"; }
@@ -157,6 +158,8 @@ PEAR_VERSION=$(pear_json_get "$PEAR_MANIFEST" version __REQ__) \
   || die "manifest is missing version"
 [ -z "$PEAR_ENV_VER" ] || [ "$PEAR_ENV_VER" = "$PEAR_VERSION" ] \
   || die "manifest envelope version disagrees with signed payload"
+PEAR_BUILT_AT=$(pear_json_get "$PEAR_MANIFEST" built_at __REQ__) \
+  || die "manifest is missing required built_at field"
 PEAR_EXPIRES_AT=$(pear_json_get "$PEAR_MANIFEST" expires_at __REQ__) \
   || die "manifest is missing required expires_at field"
 if ! /usr/bin/python3 -c '
@@ -398,30 +401,39 @@ PEAR_GOT_UPDATER_PLIST=$(/usr/bin/shasum -a 256 "$PEAR_TMP/com.pear.chromium.upd
 [ "$PEAR_GOT_UPDATER_PLIST" = "$PEAR_UPDATER_PLIST_SHA" ] \
   || die "com.pear.chromium.updater.plist sha256 mismatch (got $PEAR_GOT_UPDATER_PLIST, want $PEAR_UPDATER_PLIST_SHA)"
 
-cp -f "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh"
-chmod 700 "$PEAR_LOCAL/pear-updater.sh"
+pear_atomic_install() {
+  local src="$1" dst="$2" mode="$3" tmp
+  [ ! -L "$dst" ] || rm -f "$dst"
+  tmp=$(/usr/bin/mktemp "$(dirname "$dst")/.pear-tmp.XXXXXX") || die "mktemp failed for $dst"
+  cp -f "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst" \
+    || { rm -f "$tmp"; die "failed to install $dst"; }
+}
+pear_atomic_install "$PEAR_TMP/pear-updater.sh" "$PEAR_LOCAL/pear-updater.sh" 700
 
 PEAR_IDENTITY=""
-if [ -f "$PEAR_LOCAL/updater.conf" ]; then
+if [ -f "$PEAR_LOCAL/updater.conf" ] && [ ! -L "$PEAR_LOCAL/updater.conf" ]; then
   PEAR_IDENTITY=$(/usr/bin/sed -n 's/^PEAR_IDENTITY="\(.*\)"$/\1/p' "$PEAR_LOCAL/updater.conf" | tail -1)
   case "$PEAR_IDENTITY" in
     *'"'*|*'`'*|*'$'*|*'\\'*|*$PEAR_NL*) PEAR_IDENTITY="" ;;
   esac
 fi
-cat > "$PEAR_LOCAL/updater.conf" <<PEARCONF
+cat > "$PEAR_TMP/updater.conf.new" <<PEARCONF
 # Configuration for pear-updater.sh
 PEAR_BASEURL="$PEAR_BASEURL"
 PEAR_IDENTITY="$PEAR_IDENTITY"
 PEARCONF
-chmod 600 "$PEAR_LOCAL/updater.conf"
+pear_atomic_install "$PEAR_TMP/updater.conf.new" "$PEAR_LOCAL/updater.conf" 600
+
+printf '%s\n' "$PEAR_BUILT_AT" > "$PEAR_TMP/last-built-at.new"
+pear_atomic_install "$PEAR_TMP/last-built-at.new" "$PEAR_LOCAL/last-built-at" 600
 
 PEAR_LAUNCHER="$PEAR_LOCAL/Pearmium Updater"
-cat > "$PEAR_LAUNCHER" <<'PEARLAUNCH'
+cat > "$PEAR_TMP/Pearmium Updater.new" <<'PEARLAUNCH'
 #!/bin/bash
 # Pearmium Updater - run hourly by ~/Library/LaunchAgents/com.pear.chromium.updater.plist
 exec /bin/bash "$(dirname "$0")/pear-updater.sh"
 PEARLAUNCH
-chmod 700 "$PEAR_LAUNCHER"
+pear_atomic_install "$PEAR_TMP/Pearmium Updater.new" "$PEAR_LAUNCHER" 700
 
 PEAR_HELPER="$PEAR_LOCAL/Pearmium Updater.app"
 PEAR_HELPER_EXE="$PEAR_HELPER/Contents/MacOS/Pearmium Updater"
@@ -444,12 +456,13 @@ esac
 /usr/bin/sed \
   -e "s|PEAR_PROGRAM_PATH|$PEAR_PROGRAM|g" \
   -e "s|PEAR_LOG_PATH|$PEAR_LOCAL/launchd.log|g" \
-  "$PEAR_TMP/com.pear.chromium.updater.plist" > "$PEAR_PLIST"
+  "$PEAR_TMP/com.pear.chromium.updater.plist" > "$PEAR_TMP/launchagent.plist"
 if [ "$PEAR_PROGRAM" = "$PEAR_HELPER_EXE" ]; then
   /usr/libexec/PlistBuddy -c "Add :AssociatedBundleIdentifiers array" \
-    -c "Add :AssociatedBundleIdentifiers:0 string $PEAR_HELPER_ID" "$PEAR_PLIST" >/dev/null 2>&1 || true
+    -c "Add :AssociatedBundleIdentifiers:0 string $PEAR_HELPER_ID" "$PEAR_TMP/launchagent.plist" >/dev/null 2>&1 || true
 fi
-/usr/bin/plutil -lint "$PEAR_PLIST" >/dev/null || die "generated LaunchAgent plist invalid"
+/usr/bin/plutil -lint "$PEAR_TMP/launchagent.plist" >/dev/null || die "generated LaunchAgent plist invalid"
+pear_atomic_install "$PEAR_TMP/launchagent.plist" "$PEAR_PLIST" 644
 /bin/launchctl bootout "gui/$(/usr/bin/id -u)" "$PEAR_PLIST" >/dev/null 2>&1 \
   || /bin/launchctl unload "$PEAR_PLIST" >/dev/null 2>&1 || true
 /bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" "$PEAR_PLIST" >/dev/null 2>&1 \

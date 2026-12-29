@@ -201,8 +201,8 @@ diff --git a/chrome/browser/first_run/upgrade_util_win.cc b/chrome/browser/first
 +      } else {
 +        constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
 +                                     FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
-+                                     DELETE | WRITE_DAC | WRITE_OWNER |
-+                                     GENERIC_WRITE | GENERIC_ALL;
++                                     FILE_DELETE_CHILD | DELETE | WRITE_DAC |
++                                     WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
 +        for (DWORD i = 0; i < acl_info.AceCount; ++i) {
 +          LPVOID ace_ptr = nullptr;
 +          if (!::GetAce(dacl, i, &ace_ptr) || !ace_ptr) {

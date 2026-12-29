@@ -68,16 +68,22 @@ def sha256_file(p):
 def pe_has_signature(p):
     """True when the PE's certificate table (data directory 4) is non-empty."""
     with open(p, "rb") as f:
-        head = f.read(4096)
-    if head[:2] != b"MZ":
-        raise SystemExit("FATAL: %s is not a PE" % p)
-    pe = struct.unpack_from("<I", head, 0x3C)[0]
-    if head[pe:pe + 4] != b"PE\0\0":
+        dos = f.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            raise SystemExit("FATAL: %s is not a PE" % p)
+        pe = struct.unpack_from("<I", dos, 0x3C)[0]
+        f.seek(pe)
+        hdr = f.read(24 + 112 + 40)
+    if len(hdr) < 24 + 96 + 40 or hdr[:4] != b"PE\0\0":
         raise SystemExit("FATAL: %s has no PE header" % p)
-    opt = pe + 24
-    magic = struct.unpack_from("<H", head, opt)[0]
+    opt = 24
+    magic = struct.unpack_from("<H", hdr, opt)[0]
+    if magic not in (0x10B, 0x20B):
+        raise SystemExit("FATAL: %s has unsupported PE magic 0x%x" % (p, magic))
     dirs = opt + {0x10B: 96, 0x20B: 112}[magic]
-    _, size = struct.unpack_from("<II", head, dirs + 4 * 8)
+    if len(hdr) < dirs + 5 * 8:
+        raise SystemExit("FATAL: %s truncated PE optional header" % p)
+    _, size = struct.unpack_from("<II", hdr, dirs + 4 * 8)
     if size == 0:
         return False
     # Verify the existing signature cryptographically against system CAs first
@@ -107,10 +113,18 @@ def pe_has_signature(p):
 def load_signer():
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
-    key = serialization.load_pem_private_key(
-        open(os.path.join(PEAR_SIGNING, "pearmium-win.key"), "rb").read(), password=None)
+    key_path = os.path.join(PEAR_SIGNING, "pearmium-win.key")
+    st = os.stat(key_path)
+    if (st.st_mode & 0o077) != 0 or st.st_uid != os.getuid():
+        raise SystemExit(
+            "FATAL: %s must be owned by uid %d with mode 0600 or 0400 (got %o)"
+            % (key_path, os.getuid(), st.st_mode & 0o777)
+        )
+    with open(key_path, "rb") as kf:
+        key = serialization.load_pem_private_key(kf.read(), password=None)
     crt_path = os.path.join(PEAR_SIGNING, "pearmium-win.crt")
-    cert = x509.load_pem_x509_certificate(open(crt_path, "rb").read())
+    with open(crt_path, "rb") as cf:
+        cert = x509.load_pem_x509_certificate(cf.read())
     pub = serialization.PublicFormat.SubjectPublicKeyInfo
     if key.public_key().public_bytes(serialization.Encoding.DER, pub) != \
        cert.public_key().public_bytes(serialization.Encoding.DER, pub):

@@ -111,7 +111,7 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
    return true;
  }
  
-@@ -887,6 +914,439 @@
+@@ -887,6 +914,477 @@
              << " to " << dst_user_data_dir;
  }
  
@@ -244,6 +244,40 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +      src_info.nNumberOfLinks != 1) {
 +    return false;
 +  }
++  // Pin canonical final path of the opened icon handle strictly under
++  // canonical user_data_dir to prevent directory-junction TOCTOU under SYSTEM.
++  {
++    base::win::ScopedHandle root_h(::CreateFileW(
++        user_data_dir.value().c_str(), FILE_READ_ATTRIBUTES,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++        OPEN_EXISTING,
++        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
++    if (!root_h.is_valid()) {
++      return false;
++    }
++    wchar_t root_buf[MAX_PATH * 4] = {};
++    wchar_t src_buf[MAX_PATH * 4] = {};
++    DWORD root_len = ::GetFinalPathNameByHandleW(
++        root_h.get(), root_buf, static_cast<DWORD>(std::size(root_buf)),
++        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++    DWORD src_len = ::GetFinalPathNameByHandleW(
++        src_handle.get(), src_buf, static_cast<DWORD>(std::size(src_buf)),
++        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
++    if (root_len == 0 || root_len >= std::size(root_buf) ||
++        src_len == 0 || src_len >= std::size(src_buf)) {
++      return false;
++    }
++    std::wstring canon_root(root_buf, root_len);
++    std::wstring canon_src(src_buf, src_len);
++    if (!canon_root.empty() && canon_root.back() != L'\\') {
++      canon_root.push_back(L'\\');
++    }
++    if (canon_src.size() <= canon_root.size() ||
++        ::_wcsnicmp(canon_src.c_str(), canon_root.c_str(),
++                    canon_root.size()) != 0) {
++      return false;
++    }
++  }
 +  const uint64_t src_size =
 +      (static_cast<uint64_t>(src_info.nFileSizeHigh) << 32) |
 +      src_info.nFileSizeLow;
@@ -262,6 +296,8 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +  for (;;) {
 +    DWORD nread = 0;
 +    if (!::ReadFile(src_handle.get(), buf, sizeof(buf), &nread, nullptr)) {
++      dst_handle.Close();
++      ::DeleteFileW(dst_ico.value().c_str());
 +      return false;
 +    }
 +    if (nread == 0) {
@@ -276,6 +312,8 @@ OURS. Applied AFTER pearmium-win-tier2-ux-and-migration.patch.
 +    DWORD nwritten = 0;
 +    if (!::WriteFile(dst_handle.get(), buf, nread, &nwritten, nullptr) ||
 +        nwritten != nread) {
++      dst_handle.Close();
++      ::DeleteFileW(dst_ico.value().c_str());
 +      return false;
 +    }
 +  }

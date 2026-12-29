@@ -23,13 +23,93 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
  #include <ntsecapi.h>
  #include <oleauto.h>
  #include <propsys.h>
-@@ -1859,6 +1861,376 @@
+@@ -914,6 +916,14 @@
+   return true;
+ }
+ 
++bool IsTpmPcrBindingRequired();
++bool HasTpmPcrMagic(const BYTE* data, size_t len);
++bool MaybeSealWithTpmPcr(const BYTE* plain, DWORD plain_len, std::string* out);
++bool UnsealWithTpmPcr(const BYTE* sealed,
++                      size_t sealed_len,
++                      std::vector<BYTE>* out_plain,
++                      DWORD* out_error);
++
+ bool RewrapAppBoundKeyForTier2(const base::FilePath& local_state_path,
+                                HANDLE caller_token,
+                                HANDLE browser_token) {
+@@ -942,15 +951,23 @@
+   DATA_BLOB sys_in = {};
+   sys_in.cbData =
+       base::checked_cast<DWORD>(raw_key->size() - sizeof(kAppBoundPrefix));
+   sys_in.pbData = raw_key->data() + sizeof(kAppBoundPrefix);
+-  static constexpr uint8_t kTpmPcrMagic[] = {'P', 'M', 'T', 'P',
+-                                             'M', '0', '1', '\0'};
+-  if (sys_in.cbData >= sizeof(kTpmPcrMagic) &&
+-      std::equal(std::begin(kTpmPcrMagic), std::end(kTpmPcrMagic),
+-                 sys_in.pbData)) {
+-    LOG(ERROR)
+-        << "Tier 2 migration: APPB key is Tier 3 TPM PCR-sealed (PMTPM01); "
+-           "unwrap via TPM PCR key before SYSTEM CryptUnprotectData.";
+-    return false;
++  std::vector<BYTE> tpm_unsealed;
++  absl::Cleanup zero_tpm_unsealed = [&tpm_unsealed] {
++    if (!tpm_unsealed.empty()) {
++      ::SecureZeroMemory(tpm_unsealed.data(), tpm_unsealed.size());
++    }
++  };
++  if (HasTpmPcrMagic(sys_in.pbData, sys_in.cbData)) {
++    DWORD tpm_error = 0;
++    if (!UnsealWithTpmPcr(sys_in.pbData, sys_in.cbData, &tpm_unsealed,
++                          &tpm_error)) {
++      LOG(ERROR)
++          << "Tier 2 migration: UnsealWithTpmPcr failed (error=" << tpm_error
++          << ").";
++      return false;
++    }
++    sys_in.pbData = tpm_unsealed.data();
++    sys_in.cbData = base::checked_cast<DWORD>(tpm_unsealed.size());
+   }
+   DATA_BLOB user_blob = {};
+@@ -1019,9 +1039,21 @@
+   base::win::ScopedLocalAlloc sys_out_freer(sys_out.pbData);
+ 
+-  std::vector<uint8_t> wrapped(sizeof(kAppBoundPrefix) + sys_out.cbData);
++  std::string tpm_sealed;
++  const BYTE* final_payload = sys_out.pbData;
++  size_t final_payload_len = sys_out.cbData;
++  if (MaybeSealWithTpmPcr(sys_out.pbData, sys_out.cbData, &tpm_sealed)) {
++    final_payload = reinterpret_cast<const BYTE*>(tpm_sealed.data());
++    final_payload_len = tpm_sealed.size();
++  } else if (IsTpmPcrBindingRequired()) {
++    LOG(ERROR)
++        << "Tier 2 migration: TpmPcrBindingRequired is set but TPM sealing failed.";
++    return false;
++  }
++
++  std::vector<uint8_t> wrapped(sizeof(kAppBoundPrefix) + final_payload_len);
+   std::copy(std::begin(kAppBoundPrefix), std::end(kAppBoundPrefix),
+             wrapped.begin());
+   UNSAFE_TODO(::memcpy(wrapped.data() + sizeof(kAppBoundPrefix),
+-                       sys_out.pbData, sys_out.cbData));
++                       final_payload, final_payload_len));
+   dict->SetByDottedPath("os_crypt.app_bound_encrypted_key",
+                         base::Base64Encode(wrapped));
+@@ -1859,6 +1861,390 @@
    bool wer_excluded_ = false;
  };
  
 +constexpr char kTpmPcrMagic[8] = {'P', 'M', 'T', 'P', 'M', '0', '1', '\0'};
-+constexpr wchar_t kTpmPcrKeyName[] = L"PearmiumAppBoundPcrKey_v1";
 +constexpr DWORD kDefaultTpmPcrMask = 0x80;  // PCR 7 (Secure Boot state).
++std::wstring BuildTpmPcrKeyName(DWORD pcr_mask) {
++  if (pcr_mask == kDefaultTpmPcrMask) {
++    return L"PearmiumAppBoundPcrKey_v1";
++  }
++  wchar_t buf[64] = {};
++  ::swprintf_s(buf, std::size(buf), L"PearmiumAppBoundPcrKey_v1_%08lx",
++               static_cast<unsigned long>(pcr_mask));
++  return std::wstring(buf);
++}
 +constexpr DWORD kAesGcmNonceSize = 12;
 +constexpr DWORD kAesGcmTagSize = 16;
 +constexpr DWORD kAes256KeySize = 32;
@@ -83,8 +163,9 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +                                         0))) {
 +    return false;
 +  }
++  const std::wstring key_name = BuildTpmPcrKeyName(pcr_mask);
 +  NCRYPT_KEY_HANDLE key = 0;
-+  SECURITY_STATUS st = ::NCryptOpenKey(prov, &key, kTpmPcrKeyName, 0,
++  SECURITY_STATUS st = ::NCryptOpenKey(prov, &key, key_name.c_str(), 0,
 +                                       NCRYPT_MACHINE_KEY_FLAG |
 +                                           NCRYPT_SILENT_FLAG);
 +  if (SUCCEEDED(st) && key) {
@@ -105,7 +186,7 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  }
 +  if (FAILED(st) && create_if_missing) {
 +    st = ::NCryptCreatePersistedKey(
-+        prov, &key, NCRYPT_RSA_ALGORITHM, kTpmPcrKeyName, 0,
++        prov, &key, NCRYPT_RSA_ALGORITHM, key_name.c_str(), 0,
 +        NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
 +    if (SUCCEEDED(st)) {
 +      DWORD key_len = 2048;
@@ -146,30 +227,32 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +  if (!IsTpmPcrBindingEnabled()) {
 +    return false;
 +  }
-+  static const bool available = []() {
-+    NCRYPT_PROV_HANDLE prov = 0;
-+    NCRYPT_KEY_HANDLE key = 0;
-+    bool ok = OpenOrCreateTpmPcrKey(&prov, &key, ReadConfiguredTpmPcrMask(),
-+                                    /*create_if_missing=*/false);
-+    if (key) {
-+      ::NCryptFreeObject(key);
-+    }
-+    if (prov) {
-+      ::NCryptFreeObject(prov);
-+    }
-+    if (!ok) {
-+      NCRYPT_PROV_HANDLE p2 = 0;
-+      if (SUCCEEDED(::NCryptOpenStorageProvider(
-+              &p2, MS_PLATFORM_CRYPTO_PROVIDER, 0))) {
-+        ::NCryptFreeObject(p2);
-+        return true;
-+      }
-+      LOG(INFO) << "Pearmium Tier 3: TPM 2.0 PCP unavailable; using DPAPI-only v20 envelope.";
-+      return false;
-+    }
++  NCRYPT_PROV_HANDLE prov = 0;
++  NCRYPT_KEY_HANDLE key = 0;
++  const DWORD configured_mask = ReadConfiguredTpmPcrMask();
++  bool ok = OpenOrCreateTpmPcrKey(&prov, &key, configured_mask,
++                                  /*create_if_missing=*/false);
++  if (key) {
++    ::NCryptFreeObject(key);
++  }
++  if (prov) {
++    ::NCryptFreeObject(prov);
++  }
++  if (ok) {
 +    return true;
-+  }();
-+  return available;
++  }
++  NCRYPT_PROV_HANDLE p2 = 0;
++  if (SUCCEEDED(::NCryptOpenStorageProvider(
++          &p2, MS_PLATFORM_CRYPTO_PROVIDER, 0))) {
++    ::NCryptFreeObject(p2);
++    return true;
++  }
++  static bool logged_unavailable = false;
++  if (!logged_unavailable) {
++    logged_unavailable = true;
++    LOG(INFO) << "Pearmium Tier 3: TPM 2.0 PCP unavailable; using DPAPI-only v20 envelope.";
++  }
++  return false;
 +}
 +
 +bool AesGcmCrypt(bool encrypt,
@@ -359,6 +442,9 @@ diff --git a/chrome/elevation_service/elevator.cc b/chrome/elevation_service/ele
 +    return false;
 +  }
 +
++  if (pcr_mask == 0) {
++    return false;
++  }
 +  NCRYPT_PROV_HANDLE prov = 0;
 +  NCRYPT_KEY_HANDLE key = 0;
 +  if (!OpenOrCreateTpmPcrKey(&prov, &key, pcr_mask,

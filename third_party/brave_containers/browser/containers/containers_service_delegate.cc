@@ -19,6 +19,7 @@
 #include "base/task/thread_pool.h"
 #include "base/types/to_address.h"
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
+#include "brave/components/containers/core/browser/temporary_container.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/tab_contents/tab_contents_iterator.h"
 #include "chrome/common/buildflags.h"
@@ -180,6 +181,7 @@ ContainersServiceDelegate::~ContainersServiceDelegate() = default;
 
 void ContainersServiceDelegate::GetReferencedContainerIds(
     OnReferencedContainerIdsReadyCallback callback) {
+  CHECK(!on_referenced_container_ids_loaded_);
   on_referenced_container_ids_loaded_ = std::move(callback);
 
   // Last-session and tab-restore work proceeds in parallel; each path calls
@@ -194,11 +196,12 @@ void ContainersServiceDelegate::GetReferencedContainerIds(
 void ContainersServiceDelegate::DeleteContainerStorage(
     const std::string& id,
     DeleteContainerStorageCallback callback) {
+  const bool in_memory =
+      profile_->IsOffTheRecord() || containers::IsTemporaryContainerId(id);
   const content::StoragePartitionConfig config =
       content::StoragePartitionConfig::Create(
           base::to_address(profile_),
-          containers::kContainersStoragePartitionDomain, id,
-          profile_->IsOffTheRecord());
+          containers::kContainersStoragePartitionDomain, id, in_memory);
 
   // Get the path to the storage partition for the container. Chromium keeps all
   // storage partitions in the profile directory even if they are not used. We

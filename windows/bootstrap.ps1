@@ -127,9 +127,36 @@ try {
     & $icacls $child.FullName /reset /T /C /Q /L | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed on $($child.FullName) (exit $LASTEXITCODE)" }
   }
-  if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage -Force | Out-Null }
+  $stageSddl = "${ownerTag}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+  if (-not (Test-Path -LiteralPath $stage)) {
+    $stageSec = New-Object System.Security.AccessControl.DirectorySecurity
+    $stageSec.SetSecurityDescriptorSddlForm($stageSddl)
+    [void][System.IO.Directory]::CreateDirectory($stage, $stageSec)
+  }
   if (((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw "refusing reparse point: $stage"
+  }
+  $stageAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $stageAcl.SetSecurityDescriptorSddlForm($stageSddl)
+  Set-Acl -LiteralPath $stage -AclObject $stageAcl
+
+  # Anti-rollback check against existing state.json (unless PEAR_ALLOW_DOWNGRADE=1).
+  $stateFile = Join-Path $data 'state.json'
+  if ($env:PEAR_ALLOW_DOWNGRADE -ne '1' -and (Test-Path -LiteralPath $stateFile) -and $p.built_at) {
+    if (((Get-Item -LiteralPath $stateFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+      try {
+        $prevState = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+        if ($prevState.last_built_at) {
+          $curBuilt = [DateTimeOffset]::Parse([string]$p.built_at, [Globalization.CultureInfo]::InvariantCulture)
+          $prevBuilt = [DateTimeOffset]::Parse([string]$prevState.last_built_at, [Globalization.CultureInfo]::InvariantCulture)
+          if ($curBuilt -lt $prevBuilt) {
+            throw "REFUSING ROLLBACK: manifest built_at ($($p.built_at)) is older than installed ($($prevState.last_built_at))"
+          }
+        }
+      } catch {
+        if ($_.Exception.Message -like 'REFUSING ROLLBACK:*') { throw }
+      }
+    }
   }
   $zip = Join-Path $stage $p.filename
   if (-not ((Test-Path -LiteralPath $zip) -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $p.sha256)) {
@@ -163,6 +190,15 @@ try {
       $dst = Join-Path $boot $rel.Replace('/', '\')
       [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
       if ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want) { throw "$rel does not match the signed list" }
+      if ($f -eq 'pear-launch.exe') {
+        $sig = Get-AuthenticodeSignature -LiteralPath $dst
+        if ($null -eq $sig -or $null -eq $sig.SignerCertificate -or
+            ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid -and
+             $sig.Status -ne [System.Management.Automation.SignatureStatus]::UnknownError) -or
+            ($sig.SignerCertificate.Thumbprint -ine $cert.Thumbprint)) {
+          throw "$rel Authenticode signature does not match pinned signer certificate"
+        }
+      }
     }
   } finally { $z.Dispose() }
 
