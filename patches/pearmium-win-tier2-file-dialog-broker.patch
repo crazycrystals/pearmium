@@ -1662,7 +1662,7 @@ OURS. Applied AFTER pearmium-win-tier2-multiuser-isolation.patch.
  
 --- a/chrome/elevation_service/BUILD.gn
 +++ b/chrome/elevation_service/BUILD.gn
-@@ -85,8 +85,10 @@
+@@ -85,7 +85,9 @@
      "ole32.lib",
      "rpcrt4.lib",
      "shell32.lib",
